@@ -1,10 +1,23 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, queueSyncAction, generateUUID, clearLocalDb, populateLocalDb } from '../clientDb.js';
-import { Plus, Trash2, Tag, Compass, Folder, Settings, Server, Key, DollarSign, X, RefreshCw, Sparkles, Check, MoreVertical, Clock, Users, Home, MapPin, Search, User, Edit2, ChevronDown, Archive, Map as MapIcon, Copy, Sliders, ShieldCheck, LogOut, AlertTriangle, Link, Unlink, Mail, Bell, MessageSquarePlus, Send } from 'lucide-react';
+import { Plus, Trash2, Tag, Compass, Folder, Settings, Server, Key, DollarSign, X, RefreshCw, Sparkles, Check, MoreVertical, Clock, Users, Home, MapPin, Search, User, Edit2, ChevronDown, Archive, Map as MapIcon, Copy, Sliders, ShieldCheck, LogOut, AlertTriangle, Link, Unlink, Mail, Bell, MessageSquarePlus, Send, Info } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
+import MapView from './MapView.jsx';
 import ImmichLocationImportModal from './ImmichLocationImportModal.jsx';
+import GlobalTravelFootprintModal from './GlobalTravelFootprintModal.jsx';
 import { resetGoogleMapsAuthFailure } from '../utils/googleMapsLoader.js';
+import { 
+  DATE_FORMAT_OPTIONS, 
+  TIME_FORMAT_OPTIONS, 
+  getSavedDateFormat, 
+  getSavedTimeFormat,
+  setAppDateFormat,
+  setAppTimeFormat,
+  formatAppDate,
+  formatAppDateTime,
+  formatAppTime
+} from '../utils/dateFormatter.js';
 
 const POPULAR_CURRENCIES = [
   { code: 'USD', name: 'US Dollar', symbol: '$' },
@@ -352,7 +365,7 @@ function RecorderTrackMapModal({ points = [], onClose }) {
         });
         L.marker([startP.lat, startP.lon], { icon: startIcon })
           .addTo(map)
-          .bindPopup(`<b>Start Point</b><br/>${new Date(startP.timestamp * 1000).toLocaleString()}<br/>Acc: ±${Math.round(startP.accuracy || 0)}m`);
+          .bindPopup(`<b>Start Point</b><br/>${formatAppDateTime(startP.timestamp)}<br/>Acc: ±${Math.round(startP.accuracy || 0)}m`);
       }
 
       // End Marker (Red / Accent)
@@ -366,7 +379,7 @@ function RecorderTrackMapModal({ points = [], onClose }) {
         });
         L.marker([endP.lat, endP.lon], { icon: endIcon })
           .addTo(map)
-          .bindPopup(`<b>Latest / End Point</b><br/>${new Date(endP.timestamp * 1000).toLocaleString()}<br/>Acc: ±${Math.round(endP.accuracy || 0)}m`);
+          .bindPopup(`<b>Latest / End Point</b><br/>${formatAppDateTime(endP.timestamp)}<br/>Acc: ±${Math.round(endP.accuracy || 0)}m`);
       }
 
       // Intermediate small circle dots for sampled points
@@ -380,7 +393,7 @@ function RecorderTrackMapModal({ points = [], onClose }) {
             fillColor: '#8b5cf6',
             fillOpacity: 0.8,
             weight: 1
-          }).addTo(map).bindPopup(`${new Date(pt.timestamp * 1000).toLocaleString()}<br/>Lat: ${pt.lat.toFixed(5)}, Lon: ${pt.lon.toFixed(5)}`);
+          }).addTo(map).bindPopup(`${formatAppDateTime(pt.timestamp)}<br/>Lat: ${pt.lat.toFixed(5)}, Lon: ${pt.lon.toFixed(5)}`);
         }
       }
 
@@ -523,7 +536,7 @@ function RecorderTrackMapModal({ points = [], onClose }) {
                   {sortedPoints.map((p, idx) => (
                     <tr key={idx} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', color: 'var(--text-primary)' }}>
                       <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
-                        {new Date(p.timestamp * 1000).toLocaleString()}
+                        {formatAppDateTime(p.timestamp)}
                       </td>
                       <td style={{ padding: '8px 12px', fontFamily: 'monospace' }}>{p.lat.toFixed(5)}</td>
                       <td style={{ padding: '8px 12px', fontFamily: 'monospace' }}>{p.lon.toFixed(5)}</td>
@@ -550,9 +563,465 @@ function RecorderTrackMapModal({ points = [], onClose }) {
           color: 'var(--text-secondary)'
         }}>
           <div>
-            <span>🟢 Start: <b>{points.length > 0 ? new Date(sortedPoints[sortedPoints.length - 1].timestamp * 1000).toLocaleTimeString() : 'N/A'}</b></span>
+            <span>🟢 Start: <b>{points.length > 0 ? formatAppTime(sortedPoints[sortedPoints.length - 1].timestamp) : 'N/A'}</b></span>
             <span style={{ margin: '0 10px' }}>•</span>
-            <span>🔴 End: <b>{points.length > 0 ? new Date(sortedPoints[0].timestamp * 1000).toLocaleTimeString() : 'N/A'}</b></span>
+            <span>🔴 End: <b>{points.length > 0 ? formatAppTime(sortedPoints[0].timestamp) : 'N/A'}</b></span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onClose}
+            style={{ fontSize: '0.8rem', padding: '4px 14px' }}
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function OwnTracksSetupGuideModal({ webhookUrl, onClose }) {
+  const [copied, setCopied] = useState(false);
+  const [platform, setPlatform] = useState('ios'); // 'ios' | 'android'
+
+  const handleCopy = () => {
+    if (!webhookUrl) return;
+    navigator.clipboard.writeText(webhookUrl).catch(() => {
+      const el = document.createElement('textarea');
+      el.value = webhookUrl;
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+    });
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2500);
+  };
+
+  return (
+    <div style={{
+      position: 'fixed',
+      inset: 0,
+      background: 'rgba(0, 0, 0, 0.75)',
+      backdropFilter: 'blur(8px)',
+      zIndex: 2000,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '20px'
+    }}>
+      <div style={{
+        background: 'var(--bg-surface-elevated, #1a1a24)',
+        border: '1px solid var(--border-glass)',
+        borderRadius: '16px',
+        width: '100%',
+        maxWidth: '640px',
+        maxHeight: '90vh',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        boxShadow: '0 24px 48px rgba(0,0,0,0.5)'
+      }}>
+        {/* Header */}
+        <div style={{
+          padding: '16px 20px',
+          borderBottom: '1px solid var(--border-glass)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          background: 'var(--bg-surface)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{
+              background: 'rgba(59, 130, 246, 0.15)',
+              borderRadius: '8px',
+              padding: '6px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: 'var(--accent-primary)'
+            }}>
+              <Info size={18} />
+            </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--text-primary)' }}>OwnTracks Setup Guide</h3>
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                How to configure background GPS tracking on your mobile device
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            style={{
+              background: 'none',
+              border: 'none',
+              color: 'var(--text-muted)',
+              cursor: 'pointer',
+              padding: '4px'
+            }}
+          >
+            <X size={20} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div style={{ flex: 1, overflowY: 'auto', padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px', fontSize: '0.86rem', lineHeight: 1.6 }}>
+          {/* Webhook copy box */}
+          <div style={{
+            background: 'var(--bg-app)',
+            border: '1px solid var(--border-glass)',
+            borderRadius: '8px',
+            padding: '12px 14px'
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>YOUR WEBHOOK TARGET URL</span>
+              <button
+                type="button"
+                onClick={handleCopy}
+                style={{
+                  background: copied ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255,255,255,0.06)',
+                  border: `1px solid ${copied ? '#10b981' : 'var(--border-glass)'}`,
+                  color: copied ? '#34d399' : 'var(--text-secondary)',
+                  borderRadius: '5px',
+                  padding: '3px 8px',
+                  fontSize: '0.72rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px'
+                }}
+              >
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copied ? 'Copied!' : 'Copy URL'}</span>
+              </button>
+            </div>
+            <div style={{ fontFamily: 'monospace', fontSize: '0.78rem', wordBreak: 'break-all', color: 'var(--accent-primary-hover)' }}>
+              {webhookUrl}
+            </div>
+          </div>
+
+          {/* Platform toggle */}
+          <div style={{ display: 'flex', gap: '8px', background: 'var(--bg-surface)', padding: '4px', borderRadius: '8px', border: '1px solid var(--border-glass)' }}>
+            <button
+              type="button"
+              onClick={() => setPlatform('ios')}
+              style={{
+                flex: 1,
+                padding: '7px 12px',
+                borderRadius: '6px',
+                border: 'none',
+                background: platform === 'ios' ? 'var(--accent-primary)' : 'transparent',
+                color: platform === 'ios' ? '#000' : 'var(--text-secondary)',
+                fontWeight: 600,
+                fontSize: '0.82rem',
+                cursor: 'pointer'
+              }}
+            >
+              🍎 Apple iOS Setup
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlatform('android')}
+              style={{
+                flex: 1,
+                padding: '7px 12px',
+                borderRadius: '6px',
+                border: 'none',
+                background: platform === 'android' ? 'var(--accent-primary)' : 'transparent',
+                color: platform === 'android' ? '#000' : 'var(--text-secondary)',
+                fontWeight: 600,
+                fontSize: '0.82rem',
+                cursor: 'pointer'
+              }}
+            >
+              🤖 Android Setup
+            </button>
+          </div>
+
+          {/* Step by step instructions */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>1</span>
+              <div>
+                <strong>Install OwnTracks</strong> from the {platform === 'ios' ? 'Apple App Store' : 'Google Play Store'}.
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>2</span>
+              <div>
+                Open OwnTracks and navigate to {platform === 'ios' ? <span><b>Settings / Preferences</b> (tap the <b>(i)</b> icon in the top-left)</span> : <span><b>Preferences</b> from the left navigation drawer</span>}.
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>3</span>
+              <div>
+                Tap <b>Connection</b> and set <b>Mode</b> to <b>HTTP</b>.
+                <div style={{ fontSize: '0.78rem', color: '#f59e0b', marginTop: '2px' }}>
+                  ⚠️ Important: Do not select MQTT. TravelBuff operates via standard HTTP webhooks.
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>4</span>
+              <div>
+                In the <b>Host / URL</b> field, paste the <b>Webhook Target URL</b> shown above.
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>5</span>
+              <div>
+                Under <b>Identification / Authentication</b>:
+                <ul style={{ margin: '4px 0 0 16px', padding: 0, fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  <li>Leave <b>Username</b> and <b>Password</b> empty (the token in your webhook URL authenticates your account).</li>
+                  <li>Set <b>Tracker ID</b> to any 2 characters (e.g. <code>TB</code>).</li>
+                  <li>Set <b>Device ID</b> to a friendly name (e.g. <code>phone</code>).</li>
+                </ul>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <span style={{ width: '22px', height: '22px', borderRadius: '50%', background: '#10b981', color: '#000', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '0.75rem' }}>6</span>
+              <div>
+                <b>Test your connection:</b> Return to the map screen in OwnTracks and tap the <b>Share / Upload location arrow</b> icon to publish an immediate ping. Watch the <b>Live Listener</b> in TravelBuff light up green!
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div style={{
+          padding: '12px 20px',
+          borderTop: '1px solid var(--border-glass)',
+          background: 'var(--bg-surface)',
+          display: 'flex',
+          justifyContent: 'flex-end'
+        }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onClose}
+            style={{ fontSize: '0.82rem', padding: '6px 18px' }}
+          >
+            Got it, thanks!
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RecentGpsLogsModal({ points = [], loading = false, onClose, onClearLogs, onRefresh }) {
+  const [activeTab, setActiveTab] = useState('map'); // 'map' | 'table'
+
+  const sortedPoints = useMemo(() => {
+    return [...points].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  }, [points]);
+
+  return (
+    <div style={{
+      position: 'fixed',
+      inset: 0,
+      background: 'rgba(0, 0, 0, 0.75)',
+      backdropFilter: 'blur(8px)',
+      zIndex: 2000,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '20px'
+    }}>
+      <div style={{
+        background: 'var(--bg-surface-elevated, #1a1a24)',
+        border: '1px solid var(--border-glass)',
+        borderRadius: '16px',
+        width: '100%',
+        maxWidth: '900px',
+        height: '85vh',
+        maxHeight: '750px',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        boxShadow: '0 24px 48px rgba(0,0,0,0.5)'
+      }}>
+        {/* Modal Header */}
+        <div style={{
+          padding: '16px 20px',
+          borderBottom: '1px solid var(--border-glass)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          background: 'var(--bg-surface)'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <MapIcon size={20} style={{ color: 'var(--accent-primary)' }} />
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--text-primary)' }}>Recent OwnTracks GPS Logs & Path</h3>
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                {loading ? 'Loading recent coordinates...' : `${points.length} latest GPS coordinates logged`}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div style={{ display: 'flex', background: 'var(--bg-app)', padding: '2px', borderRadius: '6px', border: '1px solid var(--border-glass)' }}>
+              <button
+                type="button"
+                onClick={() => setActiveTab('map')}
+                style={{
+                  background: activeTab === 'map' ? 'var(--accent-primary)' : 'transparent',
+                  color: activeTab === 'map' ? '#000' : 'var(--text-secondary)',
+                  border: 'none',
+                  borderRadius: '4px',
+                  padding: '4px 10px',
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Trail Map
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('table')}
+                style={{
+                  background: activeTab === 'table' ? 'var(--accent-primary)' : 'transparent',
+                  color: activeTab === 'table' ? '#000' : 'var(--text-secondary)',
+                  border: 'none',
+                  borderRadius: '4px',
+                  padding: '4px 10px',
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Table ({points.length})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onRefresh}
+              title="Refresh logs"
+              style={{
+                background: 'none',
+                border: '1px solid var(--border-glass)',
+                color: 'var(--text-secondary)',
+                cursor: 'pointer',
+                padding: '5px 8px',
+                borderRadius: '6px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                fontSize: '0.75rem'
+              }}
+            >
+              <RefreshCw size={13} className={loading ? 'sync-spinner' : ''} />
+              <span>Refresh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'var(--text-muted)',
+                cursor: 'pointer',
+                padding: '4px'
+              }}
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+
+        {/* Modal Body */}
+        <div style={{ flex: 1, position: 'relative', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          {loading ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', color: 'var(--text-secondary)' }}>
+              <RefreshCw size={20} className="sync-spinner" />
+              <span>Fetching latest GPS coordinates...</span>
+            </div>
+          ) : points.length === 0 ? (
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+              <MapPin size={36} style={{ color: 'var(--text-muted)', marginBottom: '10px' }} />
+              <strong style={{ color: 'var(--text-primary)', marginBottom: '4px' }}>No GPS logs recorded yet</strong>
+              <p style={{ fontSize: '0.82rem', maxWidth: '420px', margin: 0 }}>
+                Configure your OwnTracks mobile app with the Webhook URL and tap "Send location" to view your trail here.
+              </p>
+            </div>
+          ) : activeTab === 'map' ? (
+            <div style={{ width: '100%', height: '100%', minHeight: '350px' }}>
+              <MapView gpsTrackPoints={points} />
+            </div>
+          ) : (
+            <div style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid var(--border-glass)', color: 'var(--text-secondary)', textAlign: 'left' }}>
+                    <th style={{ padding: '8px 12px' }}>Time</th>
+                    <th style={{ padding: '8px 12px' }}>Latitude</th>
+                    <th style={{ padding: '8px 12px' }}>Longitude</th>
+                    <th style={{ padding: '8px 12px' }}>Accuracy</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedPoints.map((p, idx) => (
+                    <tr key={idx} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', color: 'var(--text-primary)' }}>
+                      <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
+                        {new Date((p.timestamp || Math.floor(Date.now()/1000)) * 1000).toLocaleString()}
+                      </td>
+                      <td style={{ padding: '8px 12px', fontFamily: 'monospace' }}>{(p.latitude ?? p.lat)?.toFixed(5)}</td>
+                      <td style={{ padding: '8px 12px', fontFamily: 'monospace' }}>{(p.longitude ?? p.lon)?.toFixed(5)}</td>
+                      <td style={{ padding: '8px 12px', color: 'var(--text-secondary)' }}>
+                        {p.accuracy ? `±${Math.round(p.accuracy)}m` : 'N/A'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Modal Footer */}
+        <div style={{
+          padding: '10px 20px',
+          borderTop: '1px solid var(--border-glass)',
+          background: 'var(--bg-surface)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          fontSize: '0.78rem',
+          color: 'var(--text-secondary)'
+        }}>
+          <div>
+            {points.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearLogs}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#f87171',
+                  cursor: 'pointer',
+                  fontSize: '0.78rem',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  padding: 0
+                }}
+              >
+                <Trash2 size={13} />
+                <span>Clear All Logs</span>
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -826,7 +1295,13 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [immichKey, setImmichKey] = useState('');
   const [immichAltUrl, setImmichAltUrl] = useState('');
   const [baseCurrency, setBaseCurrency] = useState('USD');
+  const [dateFormat, setDateFormat] = useState(() => getSavedDateFormat());
+  const [timeFormat, setTimeFormat] = useState(() => getSavedTimeFormat());
+  const [showFootprintModal, setShowFootprintModal] = useState(false);
+  const [footprintData, setFootprintData] = useState(null);
+  const [loadingFootprint, setLoadingFootprint] = useState(false);
   const [owntracksKey, setOwnTracksKey] = useState('');
+  const [owntracksBaseUrl, setOwnTracksBaseUrl] = useState('');
   const [owntracksMode, setOwnTracksMode] = useState('webhook'); // 'webhook' | 'recorder'
   const [owntracksRecorderUrl, setOwnTracksRecorderUrl] = useState('');
   const [owntracksRecorderUser, setOwnTracksRecorderUser] = useState('');
@@ -841,12 +1316,16 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [recorderSyncedPoints, setRecorderSyncedPoints] = useState([]);
   const [showRecorderMapModal, setShowRecorderMapModal] = useState(false);
 
-  // Webhook live test state
+  // Webhook live test & inspector state
   const [showWebhookTestModal, setShowWebhookTestModal] = useState(false);
   const [webhookLivePing, setWebhookLivePing] = useState(null);
   const [webhookStatusData, setWebhookStatusData] = useState(null);
   const [webhookStatusLoading, setWebhookStatusLoading] = useState(false);
   const [webhookCopied, setWebhookCopied] = useState(false);
+  const [showOwnTracksSetupModal, setShowOwnTracksSetupModal] = useState(false);
+  const [showRecentLogsModal, setShowRecentLogsModal] = useState(false);
+  const [recentLogs, setRecentLogs] = useState([]);
+  const [loadingRecentLogs, setLoadingRecentLogs] = useState(false);
   
   // AI Settings state
   const [aiProvider, setAiProvider] = useState('Gemini');
@@ -1603,7 +2082,16 @@ export default function SettingsComponent({ token, userId, username, displayName
           setImmichKey(data.config.immich_key || '');
           setImmichAltUrl(data.config.immich_alt_url || '');
           setBaseCurrency(data.config.base_currency || 'USD');
+          if (data.config.date_format) {
+            setDateFormat(data.config.date_format);
+            setAppDateFormat(data.config.date_format);
+          }
+          if (data.config.time_format) {
+            setTimeFormat(data.config.time_format);
+            setAppTimeFormat(data.config.time_format);
+          }
           setOwnTracksKey(data.config.owntracks_key || '');
+          setOwnTracksBaseUrl(data.config.owntracks_base_url || '');
           setOwnTracksMode(data.config.owntracks_mode || 'webhook');
           setOwnTracksRecorderUrl(data.config.owntracks_recorder_url || '');
           setOwnTracksRecorderUser(data.config.owntracks_recorder_user || '');
@@ -1753,6 +2241,9 @@ export default function SettingsComponent({ token, userId, username, displayName
         owntracks_recorder_auth_type: fieldsToUpdate.owntracks_recorder_auth_type !== undefined ? fieldsToUpdate.owntracks_recorder_auth_type : current.owntracks_recorder_auth_type || 'none',
         owntracks_recorder_username: fieldsToUpdate.owntracks_recorder_username !== undefined ? fieldsToUpdate.owntracks_recorder_username : current.owntracks_recorder_username || '',
         owntracks_recorder_password: fieldsToUpdate.owntracks_recorder_password !== undefined ? fieldsToUpdate.owntracks_recorder_password : current.owntracks_recorder_password || '',
+        owntracks_base_url: fieldsToUpdate.owntracks_base_url !== undefined ? fieldsToUpdate.owntracks_base_url : current.owntracks_base_url || '',
+        date_format: fieldsToUpdate.date_format !== undefined ? fieldsToUpdate.date_format : current.date_format || 'YYYY-MM-DD',
+        time_format: fieldsToUpdate.time_format !== undefined ? fieldsToUpdate.time_format : current.time_format || '24h',
         ai_settings: current.ai_settings || '{}'
       };
 
@@ -1897,6 +2388,61 @@ export default function SettingsComponent({ token, userId, username, displayName
     } catch (err) {
       setRecorderSyncStatus('error');
       setRecorderSyncMsg(err.message || 'Network error syncing from OwnTracks Recorder.');
+    }
+  };
+
+  const handleOpenRecentLogsModal = async () => {
+    setShowRecentLogsModal(true);
+    setLoadingRecentLogs(true);
+    try {
+      const res = await fetch('/api/owntracks/history?limit=150', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.points) {
+        setRecentLogs(data.points);
+      }
+    } catch (err) {
+      console.error('Failed to load recent OwnTracks logs:', err);
+    } finally {
+      setLoadingRecentLogs(false);
+    }
+  };
+
+  const handleOpenFootprintModal = async () => {
+    setShowFootprintModal(true);
+    setLoadingFootprint(true);
+    try {
+      const res = await fetch('/api/owntracks/footprint', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setFootprintData(data);
+      }
+    } catch (err) {
+      console.error('Failed to load travel footprint:', err);
+    } finally {
+      setLoadingFootprint(false);
+    }
+  };
+
+  const handleClearAllGpsLogs = async () => {
+    if (!window.confirm('Are you sure you want to delete all recorded OwnTracks GPS points? This action cannot be undone.')) {
+      return;
+    }
+    try {
+      const res = await fetch('/api/owntracks/logs', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        setRecentLogs([]);
+        setWebhookStatusData(prev => ({ ...(prev || {}), totalPoints: 0, latestPing: null }));
+        alert('All GPS logs have been cleared.');
+      }
+    } catch (err) {
+      alert('Failed to clear logs: ' + err.message);
     }
   };
 
@@ -2119,7 +2665,10 @@ export default function SettingsComponent({ token, userId, username, displayName
   };
 
   // Compile full OwnTracks webhook link
-  const ownTracksWebhookUrl = `${window.location.origin}/api/owntracks/webhook/${owntracksKey}`;
+  const effectiveOrigin = (owntracksBaseUrl && owntracksBaseUrl.trim())
+    ? owntracksBaseUrl.trim().replace(/\/+$/, '')
+    : window.location.origin;
+  const ownTracksWebhookUrl = `${effectiveOrigin}/api/owntracks/webhook/${owntracksKey}`;
 
   return (
     <div className="container settings-container">
@@ -2304,6 +2853,54 @@ export default function SettingsComponent({ token, userId, username, displayName
                   handleSaveField('general', { base_currency: val });
                 }}
               />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginTop: '16px' }}>
+              <div className="form-group" style={{ margin: 0 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Clock size={14} /> Date Display Format
+                </label>
+                <select
+                  className="form-control"
+                  value={dateFormat}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDateFormat(val);
+                    setAppDateFormat(val);
+                    handleSaveField('general', { date_format: val });
+                  }}
+                >
+                  {DATE_FORMAT_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Used across travel footprint, telemetry, and itineraries
+                </span>
+              </div>
+
+              <div className="form-group" style={{ margin: 0 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Clock size={14} /> Time Format
+                </label>
+                <select
+                  className="form-control"
+                  value={timeFormat}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTimeFormat(val);
+                    setAppTimeFormat(val);
+                    handleSaveField('general', { time_format: val });
+                  }}
+                >
+                  {TIME_FORMAT_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  12-hour (AM/PM) or 24-hour time clock
+                </span>
+              </div>
             </div>
 
             {typeof window !== 'undefined' && 
@@ -2999,21 +3596,9 @@ export default function SettingsComponent({ token, userId, username, displayName
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <h4 style={{ color: 'var(--accent-secondary)', fontSize: '0.95rem', margin: 0 }}>OwnTracks GPS Tracking</h4>
-                  <span style={{
-                    fontSize: '0.65rem',
-                    fontWeight: 800,
-                    letterSpacing: '0.05em',
-                    padding: '2px 6px',
-                    borderRadius: '4px',
-                    background: '#f97316',
-                    color: '#000',
-                    textTransform: 'uppercase'
-                  }}>
-                    Alpha
-                  </span>
                 </div>
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-                  Capture real-time and historical travel mileage & GPS telemetry (Alpha feature).
+                  Capture real-time and historical travel mileage & GPS telemetry via mobile webhook or OwnTracks Recorder.
                 </p>
               </div>
 
@@ -3064,11 +3649,54 @@ export default function SettingsComponent({ token, userId, username, displayName
 
             {owntracksMode === 'webhook' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {/* Custom Base URL Field */}
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
+                    Custom Base URL / Public Hostname (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    className="form-control"
+                    placeholder="e.g. https://travel.example.com (overrides window.location.origin)"
+                    value={owntracksBaseUrl}
+                    onChange={(e) => setOwnTracksBaseUrl(e.target.value)}
+                    onBlur={() => saveFieldConfig({ owntracks_base_url: owntracksBaseUrl.trim() })}
+                    style={{ fontSize: '0.85rem' }}
+                  />
+                  <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '4px', marginBottom: 0 }}>
+                    Set a static public URL for your reverse proxy or tunnel. When left blank, it defaults to the current browser origin.
+                  </p>
+                </div>
+
                 <div className="form-group" style={{ marginBottom: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                    <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
-                      OwnTracks Webhook Target URL
-                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
+                        OwnTracks Webhook Target URL
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowOwnTracksSetupModal(true)}
+                        title="How to setup the OwnTracks app"
+                        style={{
+                          background: 'rgba(59, 130, 246, 0.15)',
+                          border: '1px solid rgba(59, 130, 246, 0.3)',
+                          color: 'var(--accent-primary)',
+                          borderRadius: '50%',
+                          width: '20px',
+                          height: '20px',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          padding: 0
+                        }}
+                      >
+                        <Info size={12} />
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
@@ -3121,7 +3749,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                   </p>
                 </div>
 
-                {/* Status Indicator & Test Connection Button */}
+                {/* Status Indicator & Test / Inspect Buttons */}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', paddingTop: '6px', borderTop: '1px solid var(--border-glass)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem' }}>
                     <span style={{
@@ -3135,7 +3763,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                     <span>
                       {webhookStatusData?.latestPing ? (
                         <>
-                          <strong style={{ color: 'var(--text-primary)' }}>Active:</strong> Last ping received {new Date(webhookStatusData.latestPing.timestamp * 1000).toLocaleString()} ({webhookStatusData.totalPoints} points recorded)
+                          <strong style={{ color: 'var(--text-primary)' }}>Active:</strong> Last ping received {formatAppDateTime(webhookStatusData.latestPing.timestamp)} ({webhookStatusData.totalPoints} points recorded)
                         </>
                       ) : (
                         <span style={{ color: 'var(--text-secondary)' }}>No GPS pings received yet</span>
@@ -3143,17 +3771,37 @@ export default function SettingsComponent({ token, userId, username, displayName
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => {
-                      setShowWebhookTestModal(true);
-                      setWebhookLivePing(null);
-                    }}
-                    style={{ fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 14px' }}
-                  >
-                    <span>🧪 Test Connection (Live Listener)</span>
-                  </button>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setShowWebhookTestModal(true);
+                        setWebhookLivePing(null);
+                      }}
+                      style={{ fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 14px' }}
+                    >
+                      <span>🧪 Test Connection</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleOpenRecentLogsModal}
+                      style={{ fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 14px' }}
+                    >
+                      <span>🗺️ View Recent Logs & Path</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleOpenFootprintModal}
+                      style={{ fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 14px' }}
+                      title="View global travel history and GPS footprint on a world map"
+                    >
+                      <Compass size={14} style={{ color: 'var(--accent-primary)' }} />
+                      <span>🌍 My Travel Footprint</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Interactive Live Test Modal / Panel */}
@@ -3260,35 +3908,8 @@ export default function SettingsComponent({ token, userId, username, displayName
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <div style={{
-                  padding: '8px 12px',
-                  background: 'rgba(249, 115, 22, 0.1)',
-                  border: '1px solid rgba(249, 115, 22, 0.3)',
-                  borderRadius: '6px',
-                  fontSize: '0.8rem',
-                  color: 'var(--text-primary)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px'
-                }}>
-                  <span style={{
-                    fontSize: '0.68rem',
-                    fontWeight: 800,
-                    padding: '2px 6px',
-                    borderRadius: '4px',
-                    background: '#f97316',
-                    color: '#000',
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.05em'
-                  }}>
-                    Alpha Feature
-                  </span>
-                  <span style={{ color: 'var(--text-secondary)' }}>
-                    OwnTracks Recorder integration is in Alpha.
-                  </span>
-                </div>
-                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>
-                  Pull locations from a self-hosted <b>OwnTracks Recorder</b> (<code>ot-recorder</code>) instance.
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: 0 }}>
+                  Pull GPS coordinate logs directly from a self-hosted <b>OwnTracks Recorder</b> (<code>ot-recorder</code>) instance.
                 </p>
 
                 <div className="form-group" style={{ margin: 0 }}>
@@ -3420,6 +4041,17 @@ export default function SettingsComponent({ token, userId, username, displayName
                       <span>🗺️ View Synced Track ({recorderSyncedPoints.length} pts)</span>
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleOpenFootprintModal}
+                    style={{ fontSize: '0.85rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    title="View global travel history and GPS footprint on a world map"
+                  >
+                    <Compass size={14} style={{ color: 'var(--accent-primary)' }} />
+                    <span>🌍 My Travel Footprint</span>
+                  </button>
                 </div>
 
                 {/* Test Feedback */}
@@ -3481,6 +4113,36 @@ export default function SettingsComponent({ token, userId, username, displayName
             <RecorderTrackMapModal
               points={recorderSyncedPoints}
               onClose={() => setShowRecorderMapModal(false)}
+            />
+          )}
+
+          {/* OwnTracks Mobile Setup Guide Modal */}
+          {showOwnTracksSetupModal && (
+            <OwnTracksSetupGuideModal
+              webhookUrl={ownTracksWebhookUrl}
+              onClose={() => setShowOwnTracksSetupModal(false)}
+            />
+          )}
+
+          {/* Recent GPS Logs Inspector Modal (Option B) */}
+          {showRecentLogsModal && (
+            <RecentGpsLogsModal
+              points={recentLogs}
+              loading={loadingRecentLogs}
+              onClose={() => setShowRecentLogsModal(false)}
+              onRefresh={handleOpenRecentLogsModal}
+              onClearLogs={handleClearAllGpsLogs}
+            />
+          )}
+
+          {/* Global Travel Footprint Modal */}
+          {showFootprintModal && (
+            <GlobalTravelFootprintModal
+              footprintData={footprintData}
+              loading={loadingFootprint}
+              token={token}
+              onFootprintUpdated={setFootprintData}
+              onClose={() => setShowFootprintModal(false)}
             />
           )}
 
@@ -3818,7 +4480,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                   Source: {guide.url || 'Manual Paste'}
                 </p>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                  <span>Saved: {new Date(guide.created_at || Date.now()).toLocaleDateString()}</span>
+                  <span>Saved: {formatAppDate(guide.created_at || Date.now())}</span>
                   <span>Size: {(guide.content ? (guide.content.length / 1024).toFixed(1) : '0.0')} KB</span>
                 </div>
               </div>
@@ -4370,7 +5032,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                                 )}
                               </td>
                               <td style={{ padding: '12px 14px', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
-                                {u.created_at ? new Date(u.created_at).toLocaleDateString() : 'N/A'}
+                                {u.created_at ? formatAppDate(u.created_at) : 'N/A'}
                               </td>
                               <td style={{ padding: '12px 14px', textAlign: 'right' }}>
                                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>

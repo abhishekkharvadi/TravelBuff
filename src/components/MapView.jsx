@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { trackApiCall } from '../utils/apiTracker.js';
 import { getDayColor } from '../utils/dayColors.js';
+import { calculateGpsOffRouteStatus } from '../utils/geoUtils.js';
 
 const loadGoogleMapsScript = (apiKey) => {
   return new Promise((resolve, reject) => {
@@ -74,20 +75,35 @@ const checkIsDark = () => {
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
 };
 
-export default function MapView({ points = [], drawLine = false, isVisible = true }) {
+export default function MapView({ 
+  points = [], 
+  drawLine = false, 
+  isVisible = true, 
+  gpsTrackPoints = [],
+  cameraMode = 'auto',
+  highlightedPointId = null,
+  onMarkerClick = null
+}) {
   const mapContainerRef = useRef(null);
   
   // Leaflet refs
   const mapInstanceRef = useRef(null);
   const leafletMarkersRef = useRef({});
   const polylineRef = useRef(null);
+  const leafletGpsPolylineRef = useRef(null);
 
   // Google Maps refs
   const googleMapInstanceRef = useRef(null);
   const googleMarkersRef = useRef({});
+  const googleInfoWindowsRef = useRef({});
   const googlePolylinesRef = useRef([]);
+  const googleGpsPolylineRef = useRef(null);
   const tileLayerRef = useRef(null);
   const prevPointsSigRef = useRef('');
+  const onMarkerClickRef = useRef(onMarkerClick);
+  useEffect(() => {
+    onMarkerClickRef.current = onMarkerClick;
+  }, [onMarkerClick]);
 
   const [isDark, setIsDark] = useState(checkIsDark);
   const [isGoogleMapsReady, setIsGoogleMapsReady] = useState(false);
@@ -267,7 +283,10 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
       engine: (isGoogleMapsReady && window.google?.maps) ? 'Google Maps' : 'Leaflet'
     });
 
-    const pointsSig = validPoints.map(p => `${p.id}-${p.latitude}-${p.longitude}`).join(',');
+    const gpsSampleSig = (gpsTrackPoints || []).length > 0 
+      ? `_gps_${gpsTrackPoints.length}_${gpsTrackPoints[0]?.latitude ?? gpsTrackPoints[0]?.lat}_${gpsTrackPoints[gpsTrackPoints.length - 1]?.latitude ?? gpsTrackPoints[gpsTrackPoints.length - 1]?.lat}` 
+      : '_no_gps';
+    const pointsSig = `${validPoints.map(p => `${p.id}-${p.latitude}-${p.longitude}`).join(',')}_cam_${cameraMode}${gpsSampleSig}`;
     const hasPointsChanged = pointsSig !== prevPointsSigRef.current;
 
     // Helper: Map categories to emojis/markers
@@ -316,6 +335,7 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
             if (!currentPointIds.has(id)) {
               googleMarkersRef.current[id].setMap(null);
               delete googleMarkersRef.current[id];
+              delete googleInfoWindowsRef.current[id];
             }
           });
 
@@ -407,9 +427,13 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
 
               marker.addEventListener('gmp-click', () => {
                 infoWindow.open(googleMap, marker);
+                if (typeof onMarkerClickRef.current === 'function') {
+                  onMarkerClickRef.current(p);
+                }
               });
 
               googleMarkersRef.current[p.id] = marker;
+              googleInfoWindowsRef.current[p.id] = infoWindow;
             }
           });
 
@@ -546,19 +570,71 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
             });
           }
 
+          // Render GPS Track polyline on Google Map
+          if (googleGpsPolylineRef.current) {
+            googleGpsPolylineRef.current.setMap(null);
+            googleGpsPolylineRef.current = null;
+          }
+
+          const validGpsCoords = (gpsTrackPoints || []).map(p => {
+            const lat = parseFloat(p.latitude ?? p.lat);
+            const lng = parseFloat(p.longitude ?? p.lon ?? p.lng);
+            return (!isNaN(lat) && !isNaN(lng)) ? { lat, lng } : null;
+          }).filter(Boolean);
+
+          if (validGpsCoords.length > 0) {
+            const gpsPoly = new window.google.maps.Polyline({
+              path: validGpsCoords,
+              geodesic: true,
+              strokeColor: '#06b6d4',
+              strokeOpacity: 0.9,
+              strokeWeight: 4,
+              map: googleMap
+            });
+            googleGpsPolylineRef.current = gpsPoly;
+          }
+
+          // Determine target coordinates for camera bounds
+          let googleTargetCoords = [];
+          const plannedCoords = validPoints.map(p => ({ lat: parseFloat(p.latitude), lng: parseFloat(p.longitude) }));
+
+          if (cameraMode === 'route') {
+            googleTargetCoords = plannedCoords;
+          } else if (cameraMode === 'gps') {
+            googleTargetCoords = validGpsCoords;
+          } else if (cameraMode === 'both') {
+            googleTargetCoords = [...plannedCoords, ...validGpsCoords];
+          } else {
+            // 'auto' mode: proximity-aware
+            if (plannedCoords.length > 0 && validGpsCoords.length > 0) {
+              const offRoute = calculateGpsOffRouteStatus(validPoints, validGpsCoords, 50);
+              if (!offRoute.isOffRoute) {
+                // Within 50 km: auto-fit both
+                googleTargetCoords = [...plannedCoords, ...validGpsCoords];
+              } else {
+                // Remote/off-route: keep route in focus
+                googleTargetCoords = plannedCoords;
+              }
+            } else if (plannedCoords.length > 0) {
+              googleTargetCoords = plannedCoords;
+            } else if (validGpsCoords.length > 0) {
+              googleTargetCoords = validGpsCoords;
+            }
+          }
+
           // Auto-fit Google bounds
-          if (validPoints.length > 0 && (hasPointsChanged || isJustInitialized)) {
-            if (validPoints.length === 1) {
-              googleMap.setCenter({ lat: parseFloat(validPoints[0].latitude), lng: parseFloat(validPoints[0].longitude) });
+          if (googleTargetCoords.length > 0 && (hasPointsChanged || isJustInitialized)) {
+            if (googleTargetCoords.length === 1) {
+              googleMap.setCenter(googleTargetCoords[0]);
               googleMap.setZoom(13);
             } else {
               const bounds = new window.google.maps.LatLngBounds();
-              validPoints.forEach(p => {
-                bounds.extend({ lat: parseFloat(p.latitude), lng: parseFloat(p.longitude) });
-              });
-              googleMap.fitBounds(bounds);
+              googleTargetCoords.forEach(c => bounds.extend(c));
+              googleMap.fitBounds(bounds, 30);
             }
           }
+
+          prevPointsSigRef.current = pointsSig;
         } catch (initErr) {
           console.error('Google Maps update error:', initErr);
         }
@@ -619,9 +695,30 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
         polylineRef.current = null;
       }
 
-      if (validPoints.length === 0) return;
+      // Render GPS Track polyline on Leaflet
+      if (leafletGpsPolylineRef.current) {
+        map.removeLayer(leafletGpsPolylineRef.current);
+        leafletGpsPolylineRef.current = null;
+      }
 
-      const innerColor = isDark ? '#1e1e2c' : '#ffffff';
+      const validGpsCoords = (gpsTrackPoints || []).map(p => {
+        const lat = parseFloat(p.latitude ?? p.lat);
+        const lng = parseFloat(p.longitude ?? p.lon ?? p.lng);
+        return (!isNaN(lat) && !isNaN(lng)) ? [lat, lng] : null;
+      }).filter(Boolean);
+
+      if (validGpsCoords.length > 0) {
+        const gpsLine = L.polyline(validGpsCoords, {
+          color: '#06b6d4',
+          weight: 4,
+          opacity: 0.9,
+          lineJoin: 'round'
+        }).addTo(map);
+        leafletGpsPolylineRef.current = gpsLine;
+      }
+
+      if (validPoints.length > 0) {
+        const innerColor = isDark ? '#1e1e2c' : '#ffffff';
       const labelTextColor = isDark ? '#ffffff' : '#111111';
       const popupBg = isDark ? '#1e1e2c' : '#ffffff';
       const popupTitleColor = isDark ? '#f3f4f6' : '#111111';
@@ -690,6 +787,11 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
           marker = L.marker([latVal, lngVal], { icon })
             .addTo(map)
             .bindPopup(popupHtml);
+          marker.on('click', () => {
+            if (typeof onMarkerClickRef.current === 'function') {
+              onMarkerClickRef.current(p);
+            }
+          });
           leafletMarkersRef.current[p.id] = marker;
         }
       });
@@ -795,22 +897,56 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
 
         drawActualRoutes();
       }
+    }
 
       // Auto-zoom to fit bounds Leaflet
-      if (validPoints.length > 0 && (hasPointsChanged || isLeafletJustInitialized)) {
-        const markerArray = Object.values(leafletMarkersRef.current);
-        if (markerArray.length > 0) {
-          if (markerArray.length === 1) {
-            const lat = parseFloat(validPoints[0].latitude);
-            const lng = parseFloat(validPoints[0].longitude);
-            if (!isNaN(lat) && !isNaN(lng)) {
-              map.setView([lat, lng], 13);
-            }
+      const markerArray = Object.values(leafletMarkersRef.current);
+      let leafletTargetLatLngs = [];
+
+      if (cameraMode === 'route') {
+        leafletTargetLatLngs = markerArray.map(m => m.getLatLng());
+      } else if (cameraMode === 'gps') {
+        leafletTargetLatLngs = validGpsCoords;
+      } else if (cameraMode === 'both') {
+        leafletTargetLatLngs = [
+          ...markerArray.map(m => m.getLatLng()),
+          ...validGpsCoords
+        ];
+      } else {
+        // 'auto' mode: proximity-aware
+        if (markerArray.length > 0 && validGpsCoords.length > 0) {
+          const offRoute = calculateGpsOffRouteStatus(validPoints, validGpsCoords, 50);
+          if (!offRoute.isOffRoute) {
+            leafletTargetLatLngs = [
+              ...markerArray.map(m => m.getLatLng()),
+              ...validGpsCoords
+            ];
           } else {
-            const group = new L.featureGroup(markerArray);
-            if (group.getBounds().isValid()) {
-              map.fitBounds(group.getBounds().pad(0.15));
-            }
+            leafletTargetLatLngs = markerArray.map(m => m.getLatLng());
+          }
+        } else if (markerArray.length > 0) {
+          leafletTargetLatLngs = markerArray.map(m => m.getLatLng());
+        } else if (validGpsCoords.length > 0) {
+          leafletTargetLatLngs = validGpsCoords;
+        }
+      }
+
+      if (leafletTargetLatLngs.length > 0 && (hasPointsChanged || isLeafletJustInitialized)) {
+        try {
+          map.invalidateSize();
+        } catch (_) {}
+
+        if (leafletTargetLatLngs.length === 1) {
+          const pt = leafletTargetLatLngs[0];
+          const lat = pt.lat !== undefined ? pt.lat : pt[0];
+          const lng = pt.lng !== undefined ? pt.lng : pt[1];
+          if (!isNaN(lat) && !isNaN(lng)) {
+            map.setView([lat, lng], 13);
+          }
+        } else {
+          const bounds = L.latLngBounds(leafletTargetLatLngs);
+          if (bounds.isValid()) {
+            map.fitBounds(bounds, { padding: [30, 30], maxZoom: 16, animate: true });
           }
         }
       }
@@ -821,7 +957,47 @@ export default function MapView({ points = [], drawLine = false, isVisible = tru
     return () => {
       active = false;
     };
-  }, [points, drawLine, isGoogleMapsReady, isDark]);
+  }, [points, drawLine, isGoogleMapsReady, isDark, gpsTrackPoints, cameraMode]);
+
+  // Two-way highlight & smooth pan when a stop is selected from the Itinerary list
+  useEffect(() => {
+    if (!highlightedPointId) return;
+    const targetId = String(highlightedPointId);
+
+    // Leaflet highlight & pan
+    if (mapInstanceRef.current) {
+      Object.entries(leafletMarkersRef.current).forEach(([id, marker]) => {
+        const el = marker?.getElement?.();
+        if (el) {
+          el.classList.toggle('map-marker-highlighted', String(id) === targetId);
+        }
+      });
+      const matchedLeaflet = leafletMarkersRef.current[targetId];
+      if (matchedLeaflet) {
+        try {
+          mapInstanceRef.current.panTo(matchedLeaflet.getLatLng(), { animate: true });
+          matchedLeaflet.openPopup();
+        } catch (_) {}
+      }
+    }
+
+    // Google Maps highlight & pan
+    if (googleMapInstanceRef.current) {
+      Object.entries(googleMarkersRef.current).forEach(([id, marker]) => {
+        if (marker?.content?.classList) {
+          marker.content.classList.toggle('map-marker-highlighted', String(id) === targetId);
+        }
+      });
+      const matchedGoogle = googleMarkersRef.current[targetId];
+      if (matchedGoogle && matchedGoogle.position) {
+        try {
+          googleMapInstanceRef.current.panTo(matchedGoogle.position);
+          const iw = googleInfoWindowsRef.current[targetId];
+          if (iw) iw.open(googleMapInstanceRef.current, matchedGoogle);
+        } catch (_) {}
+      }
+    }
+  }, [highlightedPointId]);
 
   // Clean up on unmount
   useEffect(() => {

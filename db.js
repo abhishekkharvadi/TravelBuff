@@ -1,7 +1,9 @@
-import sqlite3 from 'sqlite3';
+import * as nodeSqlite from 'node:sqlite';
 import path, { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+
+const SqliteDatabase = nodeSqlite.Database ?? nodeSqlite.DatabaseSync;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -12,42 +14,47 @@ if (!fs.existsSync(DB_DIR)) {
 }
 
 const DB_PATH = path.join(DB_DIR, 'travelbuff.db');
-const dbInstance = new sqlite3.Database(DB_PATH);
-dbInstance.run('PRAGMA foreign_keys = ON;');
+const dbInstance = new SqliteDatabase(DB_PATH);
+dbInstance.exec('PRAGMA foreign_keys = ON;');
+dbInstance.exec('PRAGMA busy_timeout = 5000;');
+
+// Normalize bind parameters for node:sqlite (matches legacy sqlite3 coercions)
+function normalizeParams(params) {
+  if (params === undefined || params === null) return [];
+  const list = Array.isArray(params) ? params : [params];
+  return list.map((val) => {
+    if (val === undefined || val === null) return null;
+    if (typeof val === 'boolean') return val ? 1 : 0;
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.getTime();
+    if (typeof val === 'number' && Number.isNaN(val)) return null;
+    return val;
+  });
+}
+
+// Convert null-prototype row objects returned by node:sqlite into standard plain objects
+function normalizeRow(row) {
+  return row === undefined ? undefined : { ...row };
+}
 
 // Promise Wrappers for SQLite
 export const db = {
-  run: (sql, params = []) => {
-    return new Promise((resolve, reject) => {
-      dbInstance.run(sql, params, function (err) {
-        if (err) return reject(err);
-        resolve({ id: this.lastID, changes: this.changes });
-      });
-    });
+  run: async (sql, params = []) => {
+    const result = dbInstance.prepare(sql).run(...normalizeParams(params));
+    return {
+      id: Number(result.lastInsertRowid),
+      changes: Number(result.changes)
+    };
   },
-  get: (sql, params = []) => {
-    return new Promise((resolve, reject) => {
-      dbInstance.get(sql, params, (err, row) => {
-        if (err) return reject(err);
-        resolve(row);
-      });
-    });
+  get: async (sql, params = []) => {
+    const row = dbInstance.prepare(sql).get(...normalizeParams(params));
+    return normalizeRow(row);
   },
-  all: (sql, params = []) => {
-    return new Promise((resolve, reject) => {
-      dbInstance.all(sql, params, (err, rows) => {
-        if (err) return reject(err);
-        resolve(rows);
-      });
-    });
+  all: async (sql, params = []) => {
+    const rows = dbInstance.prepare(sql).all(...normalizeParams(params));
+    return rows.map((row) => ({ ...row }));
   },
-  exec: (sql) => {
-    return new Promise((resolve, reject) => {
-      dbInstance.exec(sql, (err) => {
-        if (err) return reject(err);
-        resolve();
-      });
-    });
+  exec: async (sql) => {
+    dbInstance.exec(sql);
   }
 };
 
@@ -85,6 +92,9 @@ export async function initDatabase() {
       owntracks_recorder_auth_type TEXT DEFAULT 'none',
       owntracks_recorder_username TEXT,
       owntracks_recorder_password TEXT,
+      owntracks_base_url TEXT,
+      date_format TEXT DEFAULT 'YYYY-MM-DD',
+      time_format TEXT DEFAULT '24h',
       base_currency TEXT DEFAULT 'USD',
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -168,6 +178,7 @@ export async function initDatabase() {
       name TEXT NOT NULL,
       rules TEXT,
       manual_location_ids TEXT,
+      cover_image TEXT,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -363,7 +374,7 @@ export async function initDatabase() {
   await db.run('ALTER TABLE users ADD COLUMN email TEXT').catch(() => {});
   await db.run('ALTER TABLE users ADD COLUMN email_notifications_enabled INTEGER DEFAULT 1').catch(() => {});
   await db.run('ALTER TABLE users ADD COLUMN trip_reminder_days INTEGER DEFAULT 3').catch(() => {});
-  await db.run('ALTER TABLE saved_markdowns ADD COLUMN status TEXT DEFAULT "pending"').catch(() => {});
+  await db.run("ALTER TABLE saved_markdowns ADD COLUMN status TEXT DEFAULT 'pending'").catch(() => {});
   await db.run('ALTER TABLE saved_markdowns ADD COLUMN parsed_items_state TEXT').catch(() => {});
   await db.run('ALTER TABLE saved_markdowns ADD COLUMN import_context TEXT').catch(() => {});
   await db.run('ALTER TABLE places ADD COLUMN address TEXT').catch(() => {});
@@ -380,8 +391,8 @@ export async function initDatabase() {
   await db.run('ALTER TABLE trips ADD COLUMN length INTEGER DEFAULT 1').catch(() => {});
   await db.run('ALTER TABLE locations ADD COLUMN local_file_data TEXT').catch(() => {});
   await db.run('ALTER TABLE places ADD COLUMN local_file_data TEXT').catch(() => {});
-  await db.run('ALTER TABLE locations ADD COLUMN photo_sync_status TEXT DEFAULT "pending"').catch(() => {});
-  await db.run('ALTER TABLE places ADD COLUMN photo_sync_status TEXT DEFAULT "pending"').catch(() => {});
+  await db.run("ALTER TABLE locations ADD COLUMN photo_sync_status TEXT DEFAULT 'pending'").catch(() => {});
+  await db.run("ALTER TABLE places ADD COLUMN photo_sync_status TEXT DEFAULT 'pending'").catch(() => {});
   await db.run('ALTER TABLE locations ADD COLUMN parent_id TEXT DEFAULT NULL').catch(() => {});
   await db.run('ALTER TABLE locations ADD COLUMN is_folder INTEGER DEFAULT 0').catch(() => {});
   await db.run('ALTER TABLE reservations ADD COLUMN completed INTEGER DEFAULT 0').catch(() => {});
@@ -400,6 +411,7 @@ export async function initDatabase() {
   await db.run('ALTER TABLE trips ADD COLUMN stop_address_id TEXT').catch(() => {});
   await db.run('ALTER TABLE locations ADD COLUMN is_archived INTEGER DEFAULT 0').catch(() => {});
   await db.run('ALTER TABLE places ADD COLUMN is_archived INTEGER DEFAULT 0').catch(() => {});
+  await db.run('ALTER TABLE collections ADD COLUMN cover_image TEXT').catch(() => {});
   await db.run('ALTER TABLE itinerary_items ADD COLUMN custom_name TEXT').catch(() => {});
   await db.run('ALTER TABLE itinerary_items ADD COLUMN custom_category TEXT').catch(() => {});
   await db.run('ALTER TABLE itinerary_items ADD COLUMN custom_lat REAL').catch(() => {});
@@ -411,6 +423,9 @@ export async function initDatabase() {
   await db.run("ALTER TABLE user_configs ADD COLUMN owntracks_recorder_auth_type TEXT DEFAULT 'none'").catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_username TEXT').catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_password TEXT').catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_base_url TEXT').catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN date_format TEXT DEFAULT 'YYYY-MM-DD'").catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN time_format TEXT DEFAULT '24h'").catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN last_seen_version TEXT').catch(() => {});
 
   // Auto-promote earliest registered user to Admin if no admin exists yet
@@ -497,9 +512,20 @@ export async function initDatabase() {
       }
     }
 
-    if (prunedPhotos > 0 || prunedLocs > 0 || prunedPlaces > 0) {
+    const colRows = await db.all(
+      `SELECT id, cover_image FROM collections WHERE cover_image LIKE '/uploads/%' OR cover_image LIKE 'uploads/%'`
+    );
+    let prunedCols = 0;
+    for (const row of colRows) {
+      if (isMissingLocalUpload(row.cover_image)) {
+        await db.run(`UPDATE collections SET cover_image = NULL WHERE id = ?`, [row.id]);
+        prunedCols++;
+      }
+    }
+
+    if (prunedPhotos > 0 || prunedLocs > 0 || prunedPlaces > 0 || prunedCols > 0) {
       console.log(
-        `[Integrity] Pruned missing local upload pointers: ${prunedPhotos} entity_photos, ${prunedLocs} locations, ${prunedPlaces} places.`
+        `[Integrity] Pruned missing local upload pointers: ${prunedPhotos} entity_photos, ${prunedLocs} locations, ${prunedPlaces} places, ${prunedCols} collections.`
       );
     }
   } catch (err) {

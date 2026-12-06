@@ -1,9 +1,12 @@
 {
   "name": "travelbuff",
-  "version": "7.9.0",
+  "version": "7.10.0",
   "description": "Self-hosted travel log, planning and trip app",
   "main": "server.js",
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "audit": "osv-scanner scan source -L package-lock.json",
     "postinstall": "node -e \"try{require.resolve('vite'); require('child_process').execSync('npm run build',{stdio:'inherit'})}catch(e){}\"",
@@ -33,10 +36,9 @@
     "playwright": "^1.61.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "sqlite3": "^6.0.1",
     "tesseract.js": "^5.1.0",
     "turndown": "^7.2.4",
-    "ws": "^8.21.1"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/react": "^18.3.3",
@@ -46,14 +48,6 @@
     "cross-env": "^10.1.0",
     "nodemon": "^3.1.2",
     "vite": "^7.3.7"
-  },
-  "optionalDependencies": {
-    "@esbuild/linux-arm64": "0.28.2",
-    "@esbuild/linux-x64": "0.28.2",
-    "@rollup/rollup-linux-arm64-gnu": "4.63.1",
-    "@rollup/rollup-linux-x64-gnu": "4.63.1",
-    "@rollup/rollup-linux-arm64-musl": "4.63.1",
-    "@rollup/rollup-linux-x64-musl": "4.63.1"
   },
   "overrides": {
     "qs": "^6.16.1",
@@ -67,6 +61,7 @@
     "source-map-js": "^1.2.2",
     "follow-redirects": "^1.16.2",
     "body-parser": "^1.20.9",
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.8",
+    "cross-spawn": "^7.1.0"
   }
 }

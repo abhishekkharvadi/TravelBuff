@@ -33,6 +33,12 @@ import {
   initTripReminderScheduler
 } from './emailService.js';
 import { processMarkdownImport, geocode } from './importService.js';
+import {
+  isNonScenicWikiImage,
+  isFlagOrEmblemImage,
+  scoreScenicCandidate,
+  isLikelyFlatVectorPng
+} from './utils/wikiPhotoFilter.js';
 import axios from 'axios';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1001,6 +1007,9 @@ app.post('/api/config', authenticateToken, async (req, res) => {
     owntracks_recorder_auth_type,
     owntracks_recorder_username,
     owntracks_recorder_password,
+    owntracks_base_url,
+    date_format,
+    time_format,
     last_seen_version
   } = req.body;
   try {
@@ -1018,6 +1027,9 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         owntracks_recorder_auth_type = COALESCE(?, owntracks_recorder_auth_type, 'none'),
         owntracks_recorder_username = COALESCE(?, owntracks_recorder_username),
         owntracks_recorder_password = COALESCE(?, owntracks_recorder_password),
+        owntracks_base_url = COALESCE(?, owntracks_base_url),
+        date_format = COALESCE(?, date_format, 'YYYY-MM-DD'),
+        time_format = COALESCE(?, time_format, '24h'),
         last_seen_version = COALESCE(?, last_seen_version)
        WHERE user_id = ?`,
       [
@@ -1033,6 +1045,9 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         owntracks_recorder_auth_type !== undefined ? owntracks_recorder_auth_type : null,
         owntracks_recorder_username !== undefined ? owntracks_recorder_username : null,
         owntracks_recorder_password !== undefined ? owntracks_recorder_password : null,
+        owntracks_base_url !== undefined ? owntracks_base_url : null,
+        date_format !== undefined ? date_format : null,
+        time_format !== undefined ? time_format : null,
         last_seen_version !== undefined ? last_seen_version : null,
         req.user.id
       ]
@@ -1229,6 +1244,114 @@ app.get('/api/owntracks/status', authenticateToken, async (req, res) => {
   }
 });
 
+// OwnTracks History API (Option B)
+app.get('/api/owntracks/history', authenticateToken, async (req, res) => {
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 150, 10), 500);
+  try {
+    const logs = await db.all(
+      'SELECT id, latitude, longitude, accuracy, timestamp, created_at FROM gps_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?',
+      [req.user.id, limit]
+    );
+    res.json({
+      total: logs.length,
+      points: logs.reverse()
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// OwnTracks Purge Logs API (Option B utility)
+app.delete('/api/owntracks/logs', authenticateToken, async (req, res) => {
+  try {
+    await db.run('DELETE FROM gps_logs WHERE user_id = ?', [req.user.id]);
+    res.json({ success: true, message: 'All GPS logs cleared successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// OwnTracks Global Travel Footprint (Option D)
+app.get('/api/owntracks/footprint', authenticateToken, async (req, res) => {
+  try {
+    const [logs, config] = await Promise.all([
+      db.all(
+        'SELECT latitude, longitude, timestamp, accuracy FROM gps_logs WHERE user_id = ? ORDER BY timestamp ASC',
+        [req.user.id]
+      ),
+      db.get(
+        'SELECT owntracks_mode, owntracks_recorder_url, owntracks_recorder_user, owntracks_recorder_device FROM user_configs WHERE user_id = ?',
+        [req.user.id]
+      )
+    ]);
+
+    const recorderConfigured = Boolean(
+      config?.owntracks_recorder_url &&
+      config?.owntracks_recorder_user &&
+      config?.owntracks_recorder_device
+    );
+
+    // Filter reasonable accuracy
+    const filtered = logs.filter(log => !log.accuracy || log.accuracy <= 100);
+
+    // Calculate distance and distinct dates
+    let totalDistanceKm = 0;
+    const activeDatesSet = new Set();
+
+    for (let i = 0; i < filtered.length; i++) {
+      const p = filtered[i];
+      activeDatesSet.add(new Date(p.timestamp * 1000).toISOString().split('T')[0]);
+      if (i > 0) {
+        const prev = filtered[i - 1];
+        const dist = calculateHaversineDistance(prev.latitude, prev.longitude, p.latitude, p.longitude);
+        const hoursDiff = (p.timestamp - prev.timestamp) / 3600;
+        if (hoursDiff <= 0 || dist / hoursDiff <= 500) {
+          totalDistanceKm += dist;
+        }
+      }
+    }
+
+    // Downsample if over 600 points for smooth map rendering
+    let downsampled = filtered;
+    if (filtered.length > 600) {
+      downsampled = [];
+      let lastKept = null;
+      for (let i = 0; i < filtered.length; i++) {
+        const pt = filtered[i];
+        if (!lastKept) {
+          downsampled.push(pt);
+          lastKept = pt;
+          continue;
+        }
+        // Keep point if distance > 0.1km (100m) or if last point
+        const distFromLast = calculateHaversineDistance(lastKept.latitude, lastKept.longitude, pt.latitude, pt.longitude);
+        if (distFromLast >= 0.1 || i === filtered.length - 1) {
+          downsampled.push(pt);
+          lastKept = pt;
+        }
+      }
+    }
+
+    res.json({
+      totalPoints: filtered.length,
+      renderedPoints: downsampled.length,
+      owntracks: {
+        mode: config?.owntracks_mode || 'webhook',
+        recorderConfigured
+      },
+      stats: {
+        totalDistanceKm: Math.round(totalDistanceKm * 10) / 10,
+        activeDays: activeDatesSet.size,
+        earliestTimestamp: filtered.length > 0 ? filtered[0].timestamp : null,
+        latestTimestamp: filtered.length > 0 ? filtered[filtered.length - 1].timestamp : null
+      },
+      points: downsampled
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // OwnTracks Recorder Helper & Sync
 // ==========================================
@@ -1335,51 +1458,121 @@ app.post('/api/owntracks/recorder/test', authenticateToken, async (req, res) => 
 
 // Manual Sync from OwnTracks Recorder
 app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => {
-  const { fromDate, toDate, tripId } = req.body;
+  const { fromDate, toDate, tripId, mode, sinceLast, range } = req.body || {};
   try {
     const config = await db.get('SELECT * FROM user_configs WHERE user_id = ?', [req.user.id]);
-    if (!config || !config.owntracks_recorder_url) {
-      return res.status(400).json({ error: 'OwnTracks Recorder is not configured for your account.' });
+    if (!config || !config.owntracks_recorder_url || !config.owntracks_recorder_user || !config.owntracks_recorder_device) {
+      return res.status(400).json({ error: 'OwnTracks Recorder URL, User, and Device are not configured for your account.' });
     }
 
+    const nowUnix = Math.floor(Date.now() / 1000);
     let startUnix = null;
-    let endUnix = null;
+    let endUnix = nowUnix;
+    let syncScopeLabel = 'last 7 days';
 
     if (tripId) {
       const trip = await db.get('SELECT start_date, end_date FROM trips WHERE id = ? AND user_id = ?', [tripId, req.user.id]);
       if (trip && trip.start_date && trip.end_date) {
         startUnix = Math.floor(new Date(trip.start_date + 'T00:00:00').getTime() / 1000);
         endUnix = Math.floor(new Date(trip.end_date + 'T23:59:59').getTime() / 1000);
+        syncScopeLabel = 'trip dates';
       }
     } else if (fromDate && toDate) {
       startUnix = Math.floor(new Date(fromDate + 'T00:00:00').getTime() / 1000);
       endUnix = Math.floor(new Date(toDate + 'T23:59:59').getTime() / 1000);
+      syncScopeLabel = `${fromDate} to ${toDate}`;
+    } else if (range === 'all') {
+      startUnix = null;
+      endUnix = nowUnix;
+      syncScopeLabel = 'all available history';
+    } else if (range === '7d' || range === '30d' || range === '90d') {
+      const days = parseInt(range, 10);
+      startUnix = nowUnix - (days * 24 * 60 * 60);
+      endUnix = nowUnix;
+      syncScopeLabel = `last ${days} days`;
+    } else if (mode === 'latest' || sinceLast === true) {
+      const latestRow = await db.get(
+        'SELECT MAX(timestamp) AS latestTs FROM gps_logs WHERE user_id = ?',
+        [req.user.id]
+      );
+      if (latestRow && latestRow.latestTs != null && !Number.isNaN(Number(latestRow.latestTs))) {
+        // 60-second safety overlap; deduplicated by (user_id, timestamp)
+        startUnix = Math.max(0, Number(latestRow.latestTs) - 60);
+        syncScopeLabel = 'since last tracked location';
+      } else {
+        startUnix = nowUnix - (30 * 24 * 60 * 60);
+        syncScopeLabel = 'last 30 days';
+      }
     } else {
-      // Default: Last 7 days
-      endUnix = Math.floor(Date.now() / 1000);
-      startUnix = endUnix - (7 * 24 * 60 * 60);
+      // Legacy default: Last 7 days
+      startUnix = nowUnix - (7 * 24 * 60 * 60);
     }
 
     const points = await fetchOwnTracksRecorderPoints(config, { fromUnix: startUnix, toUnix: endUnix });
-    let insertedCount = 0;
+    const normalizedPoints = [];
+    let minTs = Infinity;
+    let maxTs = -Infinity;
 
     for (const pt of points) {
-      const lat = pt.lat;
-      const lon = pt.lon;
-      const tst = pt.tst || Math.floor(Date.now() / 1000);
-      const acc = pt.acc || null;
+      const lat = Number(pt.lat);
+      const lon = Number(pt.lon);
+      if (pt.lat === undefined || pt.lon === undefined || Number.isNaN(lat) || Number.isNaN(lon)) {
+        continue;
+      }
+      const tst = pt.tst != null && !Number.isNaN(Number(pt.tst))
+        ? Math.floor(Number(pt.tst))
+        : nowUnix;
+      const acc = pt.acc != null && !Number.isNaN(Number(pt.acc)) ? Number(pt.acc) : null;
+      if (tst < minTs) minTs = tst;
+      if (tst > maxTs) maxTs = tst;
+      normalizedPoints.push({ lat, lon, acc, tst });
+    }
 
-      if (lat !== undefined && lon !== undefined) {
-        // Check if point with identical user and timestamp already exists to prevent duplicate rows
-        const existing = await db.get('SELECT id FROM gps_logs WHERE user_id = ? AND timestamp = ?', [req.user.id, tst]);
-        if (!existing) {
-          const id = crypto.randomUUID();
+    const seenTimestamps = new Set();
+    if (normalizedPoints.length > 0) {
+      const existingRows = await db.all(
+        'SELECT timestamp FROM gps_logs WHERE user_id = ? AND timestamp >= ? AND timestamp <= ?',
+        [req.user.id, minTs, maxTs]
+      );
+      for (const row of existingRows) {
+        seenTimestamps.add(Number(row.timestamp));
+      }
+    }
+
+    const rowsToInsert = [];
+    for (const pt of normalizedPoints) {
+      if (!seenTimestamps.has(pt.tst)) {
+        seenTimestamps.add(pt.tst);
+        rowsToInsert.push(pt);
+      }
+    }
+
+    let insertedCount = 0;
+    if (rowsToInsert.length > 0) {
+      const savepointName = `ot_sync_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+      await db.exec(`SAVEPOINT ${savepointName}`);
+      try {
+        const chunkSize = 100;
+        for (let i = 0; i < rowsToInsert.length; i += chunkSize) {
+          const chunk = rowsToInsert.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+          const params = [];
+          for (const pt of chunk) {
+            params.push(crypto.randomUUID(), req.user.id, pt.lat, pt.lon, pt.acc, pt.tst);
+          }
           await db.run(
-            'INSERT INTO gps_logs (id, user_id, latitude, longitude, accuracy, timestamp) VALUES (?, ?, ?, ?, ?, ?)',
-            [id, req.user.id, lat, lon, acc, tst]
+            `INSERT INTO gps_logs (id, user_id, latitude, longitude, accuracy, timestamp) VALUES ${placeholders}`,
+            params
           );
-          insertedCount++;
+          insertedCount += chunk.length;
         }
+        await db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      } catch (insertErr) {
+        try {
+          await db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          await db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        } catch (_) {}
+        throw insertErr;
       }
     }
 
@@ -1391,13 +1584,16 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
       success: true,
       totalFetched: points.length,
       insertedCount,
-      points: points.map(pt => ({
+      syncScope: syncScopeLabel,
+      points: normalizedPoints.map(pt => ({
         lat: pt.lat,
         lon: pt.lon,
-        accuracy: pt.acc || null,
-        timestamp: pt.tst || Math.floor(Date.now() / 1000)
+        accuracy: pt.acc,
+        timestamp: pt.tst
       })),
-      message: `Synced ${insertedCount} new location points from OwnTracks Recorder (${points.length} received).`
+      message: insertedCount > 0
+        ? `Synced ${insertedCount} new location ${insertedCount === 1 ? 'point' : 'points'} from OwnTracks Recorder (${points.length} received · ${syncScopeLabel}).`
+        : `Already up to date — no new location points found (${points.length} checked · ${syncScopeLabel}).`
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1600,16 +1796,23 @@ function calculateHaversineDistance(lat1, lon1, lat2, lon2) {
 
 app.get('/api/trips/:tripId/owntracks-distance', authenticateToken, async (req, res) => {
   const { tripId } = req.params;
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
   try {
     const trip = await db.get('SELECT * FROM trips WHERE id = ? AND user_id = ?', [tripId, req.user.id]);
     if (!trip) return res.status(404).json({ error: 'Trip not found' });
-    if (!trip.start_date || !trip.end_date) {
+    const effectiveStart = (typeof req.query.startDate === 'string' && isoDateRe.test(req.query.startDate))
+      ? req.query.startDate
+      : trip.start_date;
+    const effectiveEnd = (typeof req.query.endDate === 'string' && isoDateRe.test(req.query.endDate))
+      ? req.query.endDate
+      : trip.end_date;
+    if (!effectiveStart || !effectiveEnd) {
       return res.status(400).json({ error: 'Trip start and end dates are required to retrieve distance' });
     }
 
     // Convert trip dates to unix timestamps
-    const startUnix = Math.floor(new Date(trip.start_date + 'T00:00:00').getTime() / 1000);
-    const endUnix = Math.floor(new Date(trip.end_date + 'T23:59:59').getTime() / 1000);
+    const startUnix = Math.floor(new Date(effectiveStart + 'T00:00:00').getTime() / 1000);
+    const endUnix = Math.floor(new Date(effectiveEnd + 'T23:59:59').getTime() / 1000);
 
     // If user is in Recorder pull mode, attempt to pull latest points from the Recorder for this trip
     const config = await db.get('SELECT * FROM user_configs WHERE user_id = ?', [req.user.id]);
@@ -1647,8 +1850,8 @@ app.get('/api/trips/:tripId/owntracks-distance', authenticateToken, async (req, 
 
     // Group logs by local date and compute distance
     const distanceByDay = {};
-    let currentDate = trip.start_date;
-    const endStr = trip.end_date;
+    let currentDate = effectiveStart;
+    const endStr = effectiveEnd;
 
     const datesList = [];
     let d = new Date(currentDate);
@@ -1690,6 +1893,83 @@ app.get('/api/trips/:tripId/owntracks-distance', authenticateToken, async (req, 
     });
 
     res.json({ totalKm: Object.values(distanceByDay).reduce((a, b) => a + b, 0), distanceByDay });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/trips/:tripId/gps-tracks', authenticateToken, async (req, res) => {
+  const { tripId } = req.params;
+  const { date, filterNoise, startDate, endDate } = req.query; // dates in YYYY-MM-DD
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+  try {
+    const trip = await db.get('SELECT * FROM trips WHERE id = ? AND user_id = ?', [tripId, req.user.id]);
+    if (!trip) return res.status(404).json({ error: 'Trip not found' });
+    const effectiveStart = (typeof startDate === 'string' && isoDateRe.test(startDate))
+      ? startDate
+      : trip.start_date;
+    const effectiveEnd = (typeof endDate === 'string' && isoDateRe.test(endDate))
+      ? endDate
+      : trip.end_date;
+    if (!date && (!effectiveStart || !effectiveEnd)) {
+      return res.status(400).json({ error: 'Trip start and end dates are required' });
+    }
+
+    let startUnix, endUnix;
+    if (date) {
+      startUnix = Math.floor(new Date(date + 'T00:00:00').getTime() / 1000);
+      endUnix = Math.floor(new Date(date + 'T23:59:59').getTime() / 1000);
+    } else {
+      startUnix = Math.floor(new Date(effectiveStart + 'T00:00:00').getTime() / 1000);
+      endUnix = Math.floor(new Date(effectiveEnd + 'T23:59:59').getTime() / 1000);
+    }
+
+    // Auto-pull from Recorder if in Recorder mode
+    const config = await db.get('SELECT * FROM user_configs WHERE user_id = ?', [req.user.id]);
+    let newPointsPulled = 0;
+    if (config && config.owntracks_mode === 'recorder' && config.owntracks_recorder_url) {
+      try {
+        const points = await fetchOwnTracksRecorderPoints(config, { fromUnix: startUnix, toUnix: endUnix });
+        for (const pt of points) {
+          const lat = pt.lat;
+          const lon = pt.lon;
+          const tst = pt.tst || Math.floor(Date.now() / 1000);
+          const acc = pt.acc || null;
+          if (lat !== undefined && lon !== undefined) {
+            const existing = await db.get('SELECT id FROM gps_logs WHERE user_id = ? AND timestamp = ?', [req.user.id, tst]);
+            if (!existing) {
+              const id = crypto.randomUUID();
+              await db.run(
+                'INSERT INTO gps_logs (id, user_id, latitude, longitude, accuracy, timestamp) VALUES (?, ?, ?, ?, ?, ?)',
+                [id, req.user.id, lat, lon, acc, tst]
+              );
+              newPointsPulled++;
+            }
+          }
+        }
+      } catch (recErr) {
+        console.warn('[OwnTracks Recorder] Auto-pull during gps-tracks query warning:', recErr.message);
+      }
+    }
+
+    const logs = await db.all(
+      `SELECT id, latitude, longitude, timestamp, accuracy FROM gps_logs 
+       WHERE user_id = ? AND timestamp >= ? AND timestamp <= ? 
+       ORDER BY timestamp ASC`,
+      [req.user.id, startUnix, endUnix]
+    );
+
+    const applyFilter = filterNoise !== 'false';
+    const points = applyFilter ? logs.filter(log => !log.accuracy || log.accuracy <= 100) : logs;
+
+    res.json({
+      tripId,
+      date: date || null,
+      totalPoints: points.length,
+      rawCount: logs.length,
+      newPointsPulled,
+      points
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1745,12 +2025,41 @@ app.post('/api/log-error', (req, res) => {
 });
 
 // Shared Multi-Stage Resolution Engine (Used by API and Scheduler)
-async function resolvePhotoAndDescription({ query, locationContext, latitude, longitude, googleMapsApiKey, loggerPrefix = 'Search-Photo' }) {
+async function resolvePhotoAndDescription({ query, locationContext, latitude, longitude, googleMapsApiKey, loggerPrefix = 'Search-Photo', allowFlagFallback = true }) {
   if (!query) return { fileUrl: null, description: null, message: 'Query is required' };
-  const headers = { 'User-Agent': 'TravelBuffPersonalApp/1.2 (contact-abhishek@example.com; Developer Test Instance)' };
-  let imageUrl = null;
+  const WIKIMEDIA_USER_AGENT = 'TravelBuff/7.10.0 (https://github.com/abhishekkharvadi/TravelBuff; self-hosted travel planner)';
+  const headers = { 'User-Agent': WIKIMEDIA_USER_AGENT };
   let description = null;
-  let source = 'wikimedia';
+  const scenicCandidates = [];
+  const seenCandidateUrls = new Set();
+  let lastResortFlagUrl = null;
+
+  // Rewrite Wikimedia /thumb/.../<width>px-<file> URL to a standard cached bucket width (e.g. 500px, 960px)
+  const toWikimediaThumbWidth = (rawUrl, widthPx) => {
+    if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.includes('/thumb/')) return null;
+    const rewritten = rawUrl.replace(/\/(\d+)px-([^/]+)$/, `/${widthPx}px-$2`);
+    return rewritten !== rawUrl ? rewritten : null;
+  };
+
+  const addScenicCandidate = (url, { originalUrl = null, source = 'wikimedia' } = {}) => {
+    if (!url || typeof url !== 'string') return;
+    if (seenCandidateUrls.has(url)) return;
+    seenCandidateUrls.add(url);
+    const fallbackUrls = [];
+    const thumb500 = toWikimediaThumbWidth(url, 500);
+    if (thumb500 && thumb500 !== url) fallbackUrls.push(thumb500);
+    if (originalUrl && originalUrl !== url && !fallbackUrls.includes(originalUrl)) {
+      fallbackUrls.push(originalUrl);
+    }
+    scenicCandidates.push({ url, fallbackUrls, source });
+  };
+
+  const recordFlagFallback = (url, title) => {
+    if (lastResortFlagUrl || !url) return;
+    if (isFlagOrEmblemImage(title) || isFlagOrEmblemImage(url)) {
+      lastResortFlagUrl = url;
+    }
+  };
 
   // Helper to detect if a Wikipedia page represents a person, media, or non-place entity
   const isPersonOrNonPlaceEntity = (page) => {
@@ -1906,27 +2215,100 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
     return (matchCount / words.length) >= 0.75;
   };
 
+  // Helper: Batch-inspect Wikimedia Commons imageinfo and return top-ranked scenic photographs
+  // Uses standard 960px Wikimedia cached thumbnail bucket to avoid on-the-fly rendering HTTP 429s
+  const pickTopCommonsImageUrls = async (fileTitles = [], limit = 3) => {
+    const cleanTitles = Array.from(
+      new Set(
+        (fileTitles || [])
+          .filter(Boolean)
+          .map(t => (t.startsWith('File:') || t.startsWith('Image:') ? t : `File:${t}`))
+          .filter(t => !isNonScenicWikiImage(t))
+      )
+    ).slice(0, 10);
+
+    if (cleanTitles.length === 0) return [];
+
+    try {
+      const infoUrl = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(cleanTitles.join('|'))}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=960&format=json&origin=*`;
+      const infoRes = await fetch(infoUrl, { headers, signal: AbortSignal.timeout(8000) });
+      if (!infoRes.ok) return [];
+      const infoData = await infoRes.json();
+      const pages = infoData?.query?.pages || {};
+
+      const ranked = [];
+
+      for (const page of Object.values(pages)) {
+        const ii = page?.imageinfo?.[0];
+        if (!ii) continue;
+        const candidateUrl = ii.thumburl || ii.url;
+        if (!candidateUrl) continue;
+        const score = scoreScenicCandidate({
+          title: page.title || '',
+          url: candidateUrl,
+          mime: ii.mime || '',
+          width: ii.width || ii.thumbwidth || 0,
+          height: ii.height || ii.thumbheight || 0
+        });
+        if (score > 0) {
+          const originalUrl = ii.url && ii.url !== candidateUrl && (!ii.size || ii.size <= 5 * 1024 * 1024)
+            ? ii.url
+            : null;
+          ranked.push({ url: candidateUrl, originalUrl, score });
+        }
+      }
+
+      ranked.sort((a, b) => b.score - a.score);
+      return ranked.slice(0, limit);
+    } catch (err) {
+      console.error(`[${loggerPrefix}] Commons batch imageinfo failed:`, err.message || err);
+      return [];
+    }
+  };
+
+  // Helper: When a Wikipedia article's lead image is a flag/coat-of-arms/map, inspect scenic photos embedded on that same article
+  const fetchScenicArticlePhotos = async (wikiPageTitle) => {
+    if (!wikiPageTitle) return [];
+    try {
+      const imgsUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(wikiPageTitle)}&prop=images&imlimit=30&format=json&origin=*&redirects=1`;
+      const imgsRes = await fetch(imgsUrl, { headers, signal: AbortSignal.timeout(8000) });
+      if (!imgsRes.ok) return [];
+      const imgsData = await imgsRes.json();
+      const pages = imgsData?.query?.pages || {};
+      const pageId = Object.keys(pages)[0];
+      const rawImgs = pages[pageId]?.images || [];
+      const photoTitles = rawImgs
+        .map(img => img?.title || '')
+        .filter(t => /\.(?:jpe?g|webp|png)$/i.test(t) && !isNonScenicWikiImage(t));
+
+      // Prefer .jpg/.jpeg/.webp over .png when selecting candidates for batch inspection
+      photoTitles.sort((a, b) => {
+        const aJpg = /\.(?:jpe?g|webp)$/i.test(a) ? 0 : 1;
+        const bJpg = /\.(?:jpe?g|webp)$/i.test(b) ? 0 : 1;
+        return aJpg - bJpg;
+      });
+
+      return await pickTopCommonsImageUrls(photoTitles, 3);
+    } catch (err) {
+      console.error(`[${loggerPrefix}] Article scenic images lookup failed for "${wikiPageTitle}":`, err.message || err);
+      return [];
+    }
+  };
+
   // 1. Geosearch (Coordinates-Based)
   if (latitude && longitude) {
     try {
-      const geoUrl = `https://commons.wikimedia.org/w/api.php?action=query&list=geosearch&gscoord=${latitude}|${longitude}&gsradius=10000&gslimit=15&format=json&origin=*`;
+      const geoUrl = `https://commons.wikimedia.org/w/api.php?action=query&list=geosearch&gscoord=${latitude}|${longitude}&gsradius=10000&gslimit=20&format=json&origin=*`;
       const geoRes = await fetch(geoUrl, { headers, signal: AbortSignal.timeout(8000) });
       if (geoRes.ok) {
         const geoData = await geoRes.json();
         const geoItems = geoData?.query?.geosearch || [];
-        const validGeo = geoItems.find(item => {
-          const title = (item.title || '').toLowerCase();
-          return title.endsWith('.jpg') || title.endsWith('.jpeg') || title.endsWith('.png') || title.endsWith('.webp');
-        });
-        if (validGeo) {
-          const infoUrl = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(validGeo.title)}&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`;
-          const infoRes = await fetch(infoUrl, { headers, signal: AbortSignal.timeout(8000) });
-          if (infoRes.ok) {
-            const infoData = await infoRes.json();
-            const pages = infoData?.query?.pages || {};
-            const pageId = Object.keys(pages)[0];
-            imageUrl = pages[pageId]?.imageinfo?.[0]?.thumburl || pages[pageId]?.imageinfo?.[0]?.url;
-          }
+        const validGeoTitles = geoItems
+          .map(item => item.title || '')
+          .filter(title => /\.(?:jpe?g|png|webp)$/i.test(title) && !isNonScenicWikiImage(title));
+        if (validGeoTitles.length > 0) {
+          const topGeo = await pickTopCommonsImageUrls(validGeoTitles, 3);
+          topGeo.forEach(c => addScenicCandidate(c.url, { originalUrl: c.originalUrl, source: 'wikimedia' }));
         }
       }
     } catch (err) {
@@ -1937,7 +2319,7 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
   const tryFetchWikiTitle = async (searchTitle) => {
     try {
       const cleanTitle = searchTitle.trim();
-      const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(cleanTitle)}&prop=pageimages|extracts|pageprops|categories|coordinates&cllimit=50&coprimary=all&pithumbsize=640&exintro=1&explaintext=1&exlimit=1&format=json&origin=*&redirects=1`;
+      const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(cleanTitle)}&prop=pageimages|extracts|pageprops|categories|coordinates&cllimit=50&coprimary=all&pithumbsize=960&exintro=1&explaintext=1&exlimit=1&format=json&origin=*&redirects=1`;
       const wikiRes = await fetch(wikiUrl, { headers, signal: AbortSignal.timeout(8000) });
       if (wikiRes.ok) {
         const wikiData = await wikiRes.json();
@@ -1953,9 +2335,22 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
           }
 
           const extractText = page.extract || '';
+          const rawThumb = page.thumbnail?.source || null;
+          const leadFile = page.pageimage || '';
+          let validImgs = [];
+
+          // Reject country/state flags, coats of arms, seals, locator maps, and rendered SVG thumbnails
+          if (rawThumb && (isNonScenicWikiImage(rawThumb) || (leadFile && isNonScenicWikiImage(leadFile)))) {
+            recordFlagFallback(rawThumb, leadFile || rawThumb);
+            console.log(`[${loggerPrefix}] Skipping non-scenic Wikipedia lead image "${leadFile || rawThumb}" for "${page.title}" — searching article photos...`);
+            validImgs = await fetchScenicArticlePhotos(page.title);
+          } else if (rawThumb) {
+            validImgs = [{ url: rawThumb, originalUrl: null }];
+          }
+
           return {
             title: page.title,
-            img: page.thumbnail?.source || null,
+            imgs: validImgs,
             desc: extractText.split('\n')[0]?.trim() || null
           };
         }
@@ -1971,14 +2366,16 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
   for (const variant of searchVariants) {
     const wikiResult = await tryFetchWikiTitle(variant);
     if (wikiResult && !wikiResult.isDisambig) {
-      if (wikiResult.img && !imageUrl) imageUrl = wikiResult.img;
+      if (wikiResult.imgs && wikiResult.imgs.length > 0 && scenicCandidates.length < 3) {
+        wikiResult.imgs.forEach(c => addScenicCandidate(c.url, { originalUrl: c.originalUrl, source: 'wikimedia' }));
+      }
       if (wikiResult.desc && !description) description = wikiResult.desc;
-      if (imageUrl && description) break;
+      if (scenicCandidates.length > 0 && description) break;
     }
   }
 
   // 3. Wikipedia Fuzzy Full-Text Search API (list=search) + Server-Side Regex Matching
-  if (!imageUrl) {
+  if (scenicCandidates.length === 0) {
     for (const variant of searchVariants.slice(0, 4)) {
       try {
         const srUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(variant)}&format=json&origin=*`;
@@ -1989,8 +2386,8 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
           for (const cand of candidates.slice(0, 5)) {
             if (isRegexTitleMatch(query, cand.title)) {
               const res = await tryFetchWikiTitle(cand.title);
-              if (res && res.img) {
-                imageUrl = res.img;
+              if (res && res.imgs && res.imgs.length > 0) {
+                res.imgs.forEach(c => addScenicCandidate(c.url, { originalUrl: c.originalUrl, source: 'wikimedia' }));
                 if (res.desc && !description) description = res.desc;
                 console.log(`[${loggerPrefix}] Fuzzy Search + Regex matched candidate "${cand.title}" for input "${query}"`);
                 break;
@@ -1998,38 +2395,35 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
             }
           }
         }
-        if (imageUrl) break;
+        if (scenicCandidates.length > 0) break;
       } catch (err) {
         console.error(`[${loggerPrefix}] Wikipedia Fuzzy search failed for "${variant}":`, err.message || err);
       }
     }
   }
 
-  // 4. Fallback: Wikimedia Commons Text Search
-  if (!imageUrl) {
-    for (const variant of searchVariants.slice(0, 3)) {
+  // 4. Fallback: Wikimedia Commons Scenic Text Search (filtering flags/maps/SVGs)
+  if (scenicCandidates.length === 0) {
+    const commonsQueries = [];
+    for (const variant of searchVariants.slice(0, 2)) {
+      commonsQueries.push(`${variant} landmark OR skyline OR landscape OR view`);
+      commonsQueries.push(variant);
+    }
+    for (const cq of commonsQueries) {
       try {
-        const searchUrl = `https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(variant)}&srnamespace=6&format=json&origin=*`;
+        const searchUrl = `https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cq)}&srnamespace=6&srlimit=15&format=json&origin=*`;
         const searchRes = await fetch(searchUrl, { headers, signal: AbortSignal.timeout(8000) });
         if (searchRes.ok) {
           const searchData = await searchRes.json();
           const searchItems = searchData?.query?.search || [];
-          const validImage = searchItems.find(item => {
-            const title = (item.title || '').toLowerCase();
-            return title.endsWith('.jpg') || title.endsWith('.jpeg') || title.endsWith('.png') || title.endsWith('.webp');
-          });
+          const validTitles = searchItems
+            .map(item => item.title || '')
+            .filter(title => /\.(?:jpe?g|webp|png)$/i.test(title) && !isNonScenicWikiImage(title));
 
-          if (validImage) {
-            const fileTitle = validImage.title;
-            const infoUrl = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(fileTitle)}&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`;
-            const infoRes = await fetch(infoUrl, { headers, signal: AbortSignal.timeout(8000) });
-            if (infoRes.ok) {
-              const infoData = await infoRes.json();
-              const pages = infoData?.query?.pages || {};
-              const pageId = Object.keys(pages)[0];
-              imageUrl = pages[pageId]?.imageinfo?.[0]?.thumburl || pages[pageId]?.imageinfo?.[0]?.url;
-              if (imageUrl) break;
-            }
+          if (validTitles.length > 0) {
+            const topCommons = await pickTopCommonsImageUrls(validTitles, 3);
+            topCommons.forEach(c => addScenicCandidate(c.url, { originalUrl: c.originalUrl, source: 'wikimedia' }));
+            if (scenicCandidates.length > 0) break;
           }
         }
       } catch (err) {
@@ -2040,7 +2434,7 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
 
   // 5. Tier 2 Fallback: Google Maps Places API
   const apiKeyToUse = googleMapsApiKey || process.env.GOOGLE_MAPS_API_KEY;
-  if (!imageUrl && apiKeyToUse) {
+  if (scenicCandidates.length === 0 && apiKeyToUse) {
     for (const gQuery of searchVariants.slice(0, 2)) {
       try {
         const gUrl = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(gQuery)}&key=${apiKeyToUse}`;
@@ -2050,8 +2444,10 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
           const candidate = gData?.results?.[0];
           if (candidate && candidate.photos && candidate.photos.length > 0) {
             const photoRef = candidate.photos[0].photo_reference;
-            imageUrl = `https://maps.googleapis.com/maps/api/place/photo?maxwidth=800&photo_reference=${photoRef}&key=${apiKeyToUse}`;
-            source = 'google_maps';
+            addScenicCandidate(
+              `https://maps.googleapis.com/maps/api/place/photo?maxwidth=960&photo_reference=${photoRef}&key=${apiKeyToUse}`,
+              { source: 'google_maps' }
+            );
             break;
           }
         }
@@ -2061,39 +2457,138 @@ async function resolvePhotoAndDescription({ query, locationContext, latitude, lo
     }
   }
 
-  if (!imageUrl) {
-    const logName = locationContext ? `${query} (${locationContext})` : query;
-    console.warn(`[${loggerPrefix}] No image resolved for "${logName}"`);
-    const checkedSources = apiKeyToUse ? 'Wikipedia, Commons or Google Maps' : 'Wikipedia or Commons';
-    return { fileUrl: null, description, message: `No public cover image found on ${checkedSources}` };
+  // Helper: Download a single URL with compliant Wikimedia User-Agent and single HTTP 429/503 retry
+  const fetchImageBuffer = async (targetUrl) => {
+    const downloadHeaders = {
+      'User-Agent': WIKIMEDIA_USER_AGENT,
+      'Accept': 'image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8'
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await fetch(targetUrl, {
+        headers: downloadHeaders,
+        signal: AbortSignal.timeout(10000)
+      });
+
+      if ((response.status === 429 || response.status === 503) && attempt === 0) {
+        const retryAfterSec = parseInt(response.headers.get('retry-after') || '', 10);
+        const delayMs = Number.isFinite(retryAfterSec)
+          ? Math.min(Math.max(retryAfterSec * 1000, 1000), 3000)
+          : 1500;
+        console.warn(`[${loggerPrefix}] HTTP ${response.status} downloading image for "${query}"; retrying in ${delayMs}ms...`);
+        await new Promise(r => setTimeout(r, delayMs));
+        continue;
+      }
+
+      if (!response.ok) {
+        return { ok: false, status: response.status };
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType && !contentType.toLowerCase().startsWith('image/')) {
+        return { ok: false, status: response.status, error: `Unexpected content-type: ${contentType}` };
+      }
+
+      const arrayBuffer = await response.arrayBuffer();
+      if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+        return { ok: false, status: response.status, error: 'Empty image response' };
+      }
+
+      return { ok: true, contentType, buffer: Buffer.from(arrayBuffer) };
+    }
+
+    return { ok: false, status: 429 };
+  };
+
+  const tryDownloadCandidate = async (candidate) => {
+    const urlsToTry = [candidate.url, ...(candidate.fallbackUrls || [])].filter(Boolean);
+    let lastStatus = null;
+    let lastError = null;
+    for (const targetUrl of urlsToTry) {
+      try {
+        const dl = await fetchImageBuffer(targetUrl);
+        if (dl.ok) return { ok: true, ...dl, source: candidate.source };
+        lastStatus = dl.status || lastStatus;
+        lastError = dl.error || lastError;
+      } catch (err) {
+        lastError = err.message || String(err);
+      }
+    }
+    return { ok: false, status: lastStatus, error: lastError };
+  };
+
+  // Attempt downloading up to top 3 ranked scenic candidates first
+  let downloaded = null;
+  let lastDownloadStatus = null;
+  let lastDownloadError = null;
+  let encounteredRateLimit = false;
+
+  for (const cand of scenicCandidates.slice(0, 3)) {
+    const attempt = await tryDownloadCandidate(cand);
+    if (attempt.ok) {
+      downloaded = attempt;
+      break;
+    }
+    if (attempt.status === 429 || attempt.status === 503) encounteredRateLimit = true;
+    lastDownloadStatus = attempt.status || lastDownloadStatus;
+    lastDownloadError = attempt.error || lastDownloadError;
   }
 
-  // Download Image Locally
-  try {
-    const response = await fetch(imageUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
-      signal: AbortSignal.timeout(10000)
+  // Last-Resort Fallback: Only if NO scenic alternates were available (and not merely blocked by a transient 429),
+  // silently fall back to the official flag/emblem captured from Wikipedia when allowFlagFallback is enabled.
+  if (!downloaded && allowFlagFallback && lastResortFlagUrl && (scenicCandidates.length === 0 || !encounteredRateLimit)) {
+    console.log(`[${loggerPrefix}] No scenic alternate available for "${query}" — falling back to official flag/emblem as last resort.`);
+    const thumb500 = toWikimediaThumbWidth(lastResortFlagUrl, 500);
+    const flagAttempt = await tryDownloadCandidate({
+      url: lastResortFlagUrl,
+      fallbackUrls: thumb500 ? [thumb500] : [],
+      source: 'wikimedia_flag_fallback'
     });
-    if (!response.ok) {
-      return { fileUrl: null, description, message: `Failed to download image (HTTP ${response.status})` };
+    if (flagAttempt.ok) {
+      downloaded = flagAttempt;
+    } else {
+      lastDownloadStatus = flagAttempt.status || lastDownloadStatus;
+      lastDownloadError = flagAttempt.error || lastDownloadError;
     }
-    const contentType = response.headers.get('content-type') || '';
+  }
+
+  if (!downloaded) {
+    const logName = locationContext ? `${query} (${locationContext})` : query;
+    if (scenicCandidates.length === 0 && (!allowFlagFallback || !lastResortFlagUrl)) {
+      console.warn(`[${loggerPrefix}] No image resolved for "${logName}"`);
+      const checkedSources = apiKeyToUse ? 'Wikipedia, Commons or Google Maps' : 'Wikipedia or Commons';
+      return { fileUrl: null, description, message: `No public cover image found on ${checkedSources}` };
+    }
+    if (lastDownloadStatus) {
+      console.warn(`[${loggerPrefix}] Failed to download image (HTTP ${lastDownloadStatus}) for "${logName}"`);
+      return { fileUrl: null, description, message: `Failed to download image (HTTP ${lastDownloadStatus})` };
+    }
+    console.error(`[${loggerPrefix}] Failed downloading resolved image for "${logName}":`, lastDownloadError);
+    return { fileUrl: null, description, message: lastDownloadError || 'Failed to download cover image', error: lastDownloadError };
+  }
+
+  // Persist Downloaded Image Locally
+  try {
+    const contentType = downloaded.contentType || '';
     let ext = '.jpg';
     if (contentType.includes('image/png')) ext = '.png';
     else if (contentType.includes('image/webp')) ext = '.webp';
     else if (contentType.includes('image/gif')) ext = '.gif';
 
-    const prefix = source === 'google_maps' ? 'gmap' : 'wiki';
+    const prefix = downloaded.source === 'google_maps'
+      ? 'gmap'
+      : downloaded.source === 'wikimedia_flag_fallback'
+        ? 'flag'
+        : 'wiki';
     const filename = `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 8)}${ext}`;
     if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
     const filePath = join(UPLOADS_DIR, filename);
 
-    const arrayBuffer = await response.arrayBuffer();
-    fs.writeFileSync(filePath, Buffer.from(arrayBuffer));
-    console.log(`[${loggerPrefix}] Successfully downloaded image for "${query}" to /uploads/${filename}`);
-    return { fileUrl: `/uploads/${filename}`, description, source };
+    fs.writeFileSync(filePath, downloaded.buffer);
+    console.log(`[${loggerPrefix}] Successfully downloaded image for "${query}" to /uploads/${filename} (${downloaded.source})`);
+    return { fileUrl: `/uploads/${filename}`, description, source: downloaded.source };
   } catch (err) {
-    console.error(`[${loggerPrefix}] Failed downloading resolved image for "${query}":`, err.message || err);
+    console.error(`[${loggerPrefix}] Failed saving resolved image for "${query}":`, err.message || err);
     return { fileUrl: null, description, error: err.message };
   }
 }
@@ -4389,13 +4884,25 @@ app.get('/api/collections', authenticateToken, async (req, res) => {
   }
 });
 
+// Helper: Safely serialize collection JSON columns without double-stringifying
+function serializeCollectionJsonField(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return null;
+    return trimmed;
+  }
+  return JSON.stringify(val);
+}
+
 app.post('/api/collections', authenticateToken, async (req, res) => {
-  const { id, name, rules, manual_location_ids } = req.body;
+  const { id, name, rules, manual_location_ids, cover_image } = req.body;
   const colId = id || crypto.randomUUID();
+  const normalizedCover = typeof cover_image === 'string' && cover_image.trim() ? cover_image.trim() : null;
   try {
     await db.run(
-      'INSERT INTO collections (id, user_id, name, rules, manual_location_ids) VALUES (?, ?, ?, ?, ?)',
-      [colId, req.user.id, name, rules ? JSON.stringify(rules) : null, manual_location_ids ? JSON.stringify(manual_location_ids) : null]
+      'INSERT INTO collections (id, user_id, name, rules, manual_location_ids, cover_image) VALUES (?, ?, ?, ?, ?, ?)',
+      [colId, req.user.id, name, serializeCollectionJsonField(rules), serializeCollectionJsonField(manual_location_ids), normalizedCover]
     );
     const result = await db.get('SELECT * FROM collections WHERE id = ?', [colId]);
     res.json(result);
@@ -4406,12 +4913,21 @@ app.post('/api/collections', authenticateToken, async (req, res) => {
 
 app.put('/api/collections/:id', authenticateToken, async (req, res) => {
   const { id } = req.params;
-  const { name, rules, manual_location_ids } = req.body;
+  const { name, rules, manual_location_ids, cover_image } = req.body;
+  const hasCoverField = Object.prototype.hasOwnProperty.call(req.body, 'cover_image');
+  const normalizedCover = typeof cover_image === 'string' && cover_image.trim() ? cover_image.trim() : null;
   try {
-    await db.run(
-      'UPDATE collections SET name = ?, rules = ?, manual_location_ids = ? WHERE id = ? AND user_id = ?',
-      [name, rules ? JSON.stringify(rules) : null, manual_location_ids ? JSON.stringify(manual_location_ids) : null, id, req.user.id]
-    );
+    if (hasCoverField) {
+      await db.run(
+        'UPDATE collections SET name = ?, rules = ?, manual_location_ids = ?, cover_image = ? WHERE id = ? AND user_id = ?',
+        [name, serializeCollectionJsonField(rules), serializeCollectionJsonField(manual_location_ids), normalizedCover, id, req.user.id]
+      );
+    } else {
+      await db.run(
+        'UPDATE collections SET name = ?, rules = ?, manual_location_ids = ? WHERE id = ? AND user_id = ?',
+        [name, serializeCollectionJsonField(rules), serializeCollectionJsonField(manual_location_ids), id, req.user.id]
+      );
+    }
     const result = await db.get('SELECT * FROM collections WHERE id = ?', [id]);
     res.json(result);
   } catch (err) {
@@ -6089,6 +6605,25 @@ app.get('/api/backup/export', authenticateToken, async (req, res) => {
         if (e.receipt_path) filesToBackup.add(e.receipt_path);
       });
     }
+    if (backup.data.collections) {
+      backup.data.collections.forEach(c => {
+        if (typeof c.cover_image === 'string' && (c.cover_image.startsWith('/uploads/') || c.cover_image.startsWith('uploads/'))) {
+          filesToBackup.add(c.cover_image);
+        }
+      });
+    }
+    if (backup.data.trips) {
+      backup.data.trips.forEach(t => {
+        if (typeof t.notes === 'string' && t.notes.includes('coverImage')) {
+          try {
+            const notesObj = JSON.parse(t.notes);
+            if (notesObj && typeof notesObj.coverImage === 'string' && (notesObj.coverImage.startsWith('/uploads/') || notesObj.coverImage.startsWith('uploads/'))) {
+              filesToBackup.add(notesObj.coverImage);
+            }
+          } catch (_) {}
+        }
+      });
+    }
 
     for (const relPath of filesToBackup) {
       const filename = basename(relPath);
@@ -6759,6 +7294,70 @@ async function runBackgroundPhotoSyncRetry() {
   }
 }
 
+// Non-destructive startup background pass: detects previously auto-downloaded Wikipedia SVG->PNG flags
+// (wiki-*.png < 45 KB & < 0.18 bytes/pixel) and fetches real scenic photographs without deleting user files.
+async function refreshExistingFlagLocationCovers() {
+  try {
+    const candidates = await db.all(
+      `SELECT id, user_id, name, latitude, longitude, local_file_data
+       FROM locations
+       WHERE COALESCE(is_archived, 0) = 0
+         AND local_file_data LIKE '/uploads/wiki-%.png'`
+    );
+    if (!candidates || candidates.length === 0) return;
+
+    const flagLocs = candidates.filter(loc => {
+      const filename = basename(String(loc.local_file_data || ''));
+      if (!filename) return false;
+      return isLikelyFlatVectorPng(join(UPLOADS_DIR, filename));
+    });
+
+    if (flagLocs.length === 0) return;
+    console.log(`[FlagRefresh] Detected ${flagLocs.length} location cover(s) with flat vector/flag PNGs; refreshing with scenic photos...`);
+
+    const touchedUserIds = new Set();
+    for (let i = 0; i < flagLocs.length; i += 1) {
+      const loc = flagLocs[i];
+      if (i > 0) {
+        await new Promise(r => setTimeout(r, 3000));
+      }
+      try {
+        // Strip "(Copy)" suffix for cleaner scenic photo search while preserving exact DB name
+        const cleanQuery = String(loc.name || '').replace(/\s*\(Copy\)\s*$/i, '').trim();
+        const result = await resolvePhotoAndDescription({
+          query: cleanQuery || loc.name,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          loggerPrefix: 'FlagRefresh',
+          allowFlagFallback: false
+        });
+
+        if (result && result.fileUrl) {
+          await db.run(
+            `UPDATE locations SET local_file_data = ?, photo_sync_status = 'completed' WHERE id = ?`,
+            [result.fileUrl, loc.id]
+          );
+          await db.run(`UPDATE entity_photos SET is_featured = 0 WHERE entity_id = ?`, [loc.id]);
+          await db.run(
+            `INSERT INTO entity_photos (id, entity_id, file_path, is_featured, created_at) VALUES (?, ?, ?, 1, ?)`,
+            [crypto.randomUUID(), loc.id, result.fileUrl, new Date().toISOString()]
+          );
+          touchedUserIds.add(loc.user_id);
+          console.log(`[FlagRefresh] Replaced flag cover for "${loc.name}" -> ${result.fileUrl}`);
+        }
+      } catch (itemErr) {
+        console.warn(`[FlagRefresh] Could not refresh cover for "${loc.name}":`, itemErr.message || itemErr);
+      }
+    }
+
+    for (const uid of touchedUserIds) {
+      notifyUserClients(uid);
+    }
+  } catch (err) {
+    console.error('[FlagRefresh] Startup flag cover refresh error:', err.message || err);
+  }
+}
+
 // ==========================================
 // Boot Server
 // ==========================================
@@ -6771,6 +7370,9 @@ async function runBackgroundPhotoSyncRetry() {
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`TravelBuff server is listening on port ${PORT}`);
       
+      // Replace any previously auto-downloaded Wikipedia flag PNGs with real scenic photography
+      setTimeout(refreshExistingFlagLocationCovers, 3000);
+
       // Delay initial scheduler run by 30 seconds to allow standard boot tasks to finish
       setTimeout(runBackgroundPhotoSyncRetry, 30000);
       

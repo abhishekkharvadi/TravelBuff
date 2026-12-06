@@ -382,6 +382,7 @@ export async function populateLocalDb(token) {
     { url: '/api/trips', table: 'trips' },
     { url: '/api/places', table: 'places' },
     { url: '/api/locations', table: 'locations' },
+    { url: '/api/collections', table: 'collections' },
     { url: '/api/photos', table: 'entity_photos' },
     { url: '/api/tags', table: 'tags' },
     { url: '/api/entity-tags', table: 'entity_tags' },
@@ -405,8 +406,44 @@ export async function populateLocalDb(token) {
         const { pendingIds, pendingDeleteIds } = await getFreshPendingSets();
         
         if (item.table === 'entity_tags') {
+          const pendingActions = await db.sync_queue.toArray();
+          const pendingEntityTagKeys = new Set();
+          const pendingDeleteEntityTagKeys = new Set();
+          for (const act of pendingActions) {
+            if (act.table === 'entity_tags' && act.data && act.data.entity_id != null && act.data.tag_id != null) {
+              const pairKey = `${act.data.entity_id}::${act.data.tag_id}`;
+              pendingEntityTagKeys.add(pairKey);
+              if (act.action === 'delete') {
+                pendingDeleteEntityTagKeys.add(pairKey);
+              }
+            }
+          }
+
           await db.transaction('rw', [db.entity_tags], async () => {
-            await db.entity_tags.bulkPut(rows);
+            const localRows = await db.entity_tags.toArray();
+            const serverKeys = new Set(
+              (rows || [])
+                .filter(r => r && r.entity_id != null && r.tag_id != null)
+                .map(r => `${r.entity_id}::${r.tag_id}`)
+            );
+            const rowsToPut = (rows || []).filter(r => {
+              if (!r || r.entity_id == null || r.tag_id == null) return false;
+              return !pendingDeleteEntityTagKeys.has(`${r.entity_id}::${r.tag_id}`);
+            });
+            const keysToDelete = localRows
+              .filter(r => r && r.entity_id != null && r.tag_id != null)
+              .filter(r => {
+                const pairKey = `${r.entity_id}::${r.tag_id}`;
+                return !serverKeys.has(pairKey) && !pendingEntityTagKeys.has(pairKey);
+              })
+              .map(r => [r.entity_id, r.tag_id]);
+
+            if (rowsToPut.length > 0) {
+              await db.entity_tags.bulkPut(rowsToPut);
+            }
+            if (keysToDelete.length > 0) {
+              await db.entity_tags.bulkDelete(keysToDelete);
+            }
           });
         } else {
           // Atomic non-destructive update: put updated rows first, delete missing rows second

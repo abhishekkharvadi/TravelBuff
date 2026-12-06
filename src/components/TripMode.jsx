@@ -11,6 +11,8 @@ import { performSync } from '../sync.js';
 import { getDayColor } from '../utils/dayColors.js';
 import JourneyTransitBanner from './JourneyTransitBanner.jsx';
 import { getFeaturedPhotoUrl } from '../utils/photoResolver.js';
+import MapView from './MapView.jsx';
+import { formatAppDate, onDateFormatChange } from '../utils/dateFormatter.js';
 
 const formatDuration = (mins) => {
   if (!mins || isNaN(mins) || mins <= 0) return '';
@@ -101,6 +103,11 @@ export default function TripMode({ token }) {
   const [currentDayStr, setCurrentDayStr] = useState('');
   const [activePdfUrl, setActivePdfUrl] = useState(null);
   
+  const [, setDateFormatTick] = useState(0);
+  useEffect(() => {
+    return onDateFormatChange(() => setDateFormatTick(t => t + 1));
+  }, []);
+
   // Default user settings currency
   const [userBaseCurrency, setUserBaseCurrency] = useState(localStorage.getItem('base_currency') || 'USD');
 
@@ -151,10 +158,13 @@ export default function TripMode({ token }) {
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
   
-  // OwnTracks distance
+  // OwnTracks distance & trail
   const [ownTracksLoading, setOwnTracksLoading] = useState(false);
   const [ownTracksDistance, setOwnTracksDistance] = useState(null);
   const [distanceByDay, setDistanceByDay] = useState({});
+  const [showDayTrailModal, setShowDayTrailModal] = useState(false);
+  const [dayTrailPoints, setDayTrailPoints] = useState([]);
+  const [loadingDayTrail, setLoadingDayTrail] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
 
   const showToast = (msg) => {
@@ -351,6 +361,25 @@ export default function TripMode({ token }) {
       console.error('OwnTracks fetch error:', err);
     } finally {
       setOwnTracksLoading(false);
+    }
+  };
+
+  const handleViewDayTrail = async () => {
+    if (!activeTrip) return;
+    setShowDayTrailModal(true);
+    setLoadingDayTrail(true);
+    try {
+      const res = await fetch(`/api/trips/${activeTrip.id}/gps-tracks?date=${displayDayStr}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.points) {
+        setDayTrailPoints(data.points);
+      }
+    } catch (err) {
+      console.error('Failed to load day GPS trail:', err);
+    } finally {
+      setLoadingDayTrail(false);
     }
   };
 
@@ -714,16 +743,19 @@ export default function TripMode({ token }) {
     for (let i = 1; i <= len; i++) {
       let dateStr = `Day ${i}`;
       let actualDate = '';
+      let formattedActualDate = '';
       if (trip.start_date && trip.start_date !== 'null' && !isNaN(Date.parse(trip.start_date))) {
         const startDateObj = new Date(trip.start_date);
         startDateObj.setDate(startDateObj.getDate() + (i - 1));
         actualDate = startDateObj.toISOString().split('T')[0];
-        dateStr = `Day ${i} (${actualDate})`;
+        formattedActualDate = formatAppDate(actualDate);
+        dateStr = `Day ${i} (${formattedActualDate})`;
       }
       days.push({
         dayNumber: i,
         label: dateStr,
-        date: actualDate || `Day ${i}`
+        date: actualDate || `Day ${i}`,
+        formattedDate: formattedActualDate
       });
     }
     return days;
@@ -731,7 +763,7 @@ export default function TripMode({ token }) {
 
   const formatStartDate = (date) => {
     if (!date || date === 'null' || date === 'undefined') return 'No Date Set';
-    return date;
+    return formatAppDate(date);
   };
 
   const currentTrip = useMemo(() => {
@@ -1826,15 +1858,26 @@ export default function TripMode({ token }) {
                   {distanceByDay[displayDayStr] !== undefined ? `${distanceByDay[displayDayStr]} km` : (ownTracksDistance !== null ? `${ownTracksDistance} km (Total)` : 'Not pulled')}
                 </span>
               </div>
-              <button 
-                onClick={handlePullOwnTracks} 
-                disabled={ownTracksLoading}
-                className="photo-action-btn"
-                style={{ background: 'var(--accent-primary)', width: 'auto', padding: '6px 12px', color: '#000', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px' }}
-              >
-                {ownTracksLoading ? <RefreshCw size={12} className="sync-spinner" /> : <Navigation size={12} />}
-                <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>Pull GPS</span>
-              </button>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button 
+                  onClick={handleViewDayTrail} 
+                  className="photo-action-btn"
+                  style={{ background: 'rgba(6, 182, 212, 0.2)', border: '1px solid #06b6d4', width: 'auto', padding: '6px 12px', color: '#06b6d4', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                  title="View GPS Breadcrumb Trail on Map"
+                >
+                  <MapPin size={12} />
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>Trail Map</span>
+                </button>
+                <button 
+                  onClick={handlePullOwnTracks} 
+                  disabled={ownTracksLoading}
+                  className="photo-action-btn"
+                  style={{ background: 'var(--accent-primary)', width: 'auto', padding: '6px 12px', color: '#000', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {ownTracksLoading ? <RefreshCw size={12} className="sync-spinner" /> : <Navigation size={12} />}
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>Pull GPS</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2648,6 +2691,111 @@ export default function TripMode({ token }) {
             style={{ width: '100%', height: '100%', border: 'none' }} 
             title="PDF Document Viewer"
           />
+        </div>
+      )}
+
+      {/* OwnTracks Day Trail Modal */}
+      {showDayTrailModal && (
+        <div style={{
+          position: 'fixed',
+          inset: 0,
+          background: 'rgba(0, 0, 0, 0.75)',
+          backdropFilter: 'blur(8px)',
+          zIndex: 2000,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '20px'
+        }}>
+          <div style={{
+            background: 'var(--bg-surface-elevated, #1a1a24)',
+            border: '1px solid var(--border-glass)',
+            borderRadius: '16px',
+            width: '100%',
+            maxWidth: '850px',
+            height: '80vh',
+            maxHeight: '700px',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+            boxShadow: '0 24px 48px rgba(0,0,0,0.5)'
+          }}>
+            <div style={{
+              padding: '16px 20px',
+              borderBottom: '1px solid var(--border-glass)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              background: 'var(--bg-surface)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <MapPin size={20} style={{ color: 'var(--accent-primary)' }} />
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--text-primary)' }}>
+                    GPS Trail: {displayDayStr}
+                  </h3>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    {loadingDayTrail ? 'Loading coordinates...' : `${dayTrailPoints.length} points recorded`}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDayTrailModal(false)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--text-muted)',
+                  cursor: 'pointer',
+                  padding: '4px'
+                }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
+              {loadingDayTrail ? (
+                <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', color: 'var(--text-secondary)' }}>
+                  <RefreshCw size={20} className="sync-spinner" />
+                  <span>Loading GPS coordinates for today...</span>
+                </div>
+              ) : dayTrailPoints.length === 0 ? (
+                <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <MapPin size={36} style={{ color: 'var(--text-muted)', marginBottom: '10px' }} />
+                  <strong style={{ color: 'var(--text-primary)', marginBottom: '4px' }}>No GPS coordinates recorded for this day</strong>
+                  <p style={{ fontSize: '0.82rem', maxWidth: '420px', margin: 0 }}>
+                    Coordinates sent from your OwnTracks app during this trip day will automatically be mapped here.
+                  </p>
+                </div>
+              ) : (
+                <div style={{ width: '100%', height: '100%' }}>
+                  <MapView gpsTrackPoints={dayTrailPoints} />
+                </div>
+              )}
+            </div>
+
+            <div style={{
+              padding: '10px 20px',
+              borderTop: '1px solid var(--border-glass)',
+              background: 'var(--bg-surface)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                {distanceByDay[displayDayStr] !== undefined ? `Distance logged: ${distanceByDay[displayDayStr]} km` : ''}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowDayTrailModal(false)}
+                style={{ fontSize: '0.8rem', padding: '4px 14px' }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

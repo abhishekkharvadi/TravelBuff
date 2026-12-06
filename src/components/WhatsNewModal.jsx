@@ -1,8 +1,50 @@
 import React from 'react';
-import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone } from 'lucide-react';
+import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
+  {
+    icon: <Compass size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Unified Left Filter Sidebar, Photo-Led Galleries & Cinematic Detail Cover Heroes',
+    badge: 'v7.10.0',
+    badgeColor: '#7c3aed',
+    desc: 'A major visual refresh across Trips, Locations, and Collections: filter effortlessly from a sticky Left Filter Sidebar with built-in searchable filter dropdowns (collapsible drawer on mobile) without stretching cards on widescreen monitors, browse cleaner photo-led Collections and Trips cards with 1-click Cover Pickers, highlight your active journey in the Trips Spotlight Card, and open any Trip, Location, Folder, or Collection into a scroll-away Cinematic Cover Hero Banner.'
+  },
+  {
+    icon: <Camera size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Trip Immich Photo Albums & Location Association',
+    badge: 'v7.10.0',
+    badgeColor: '#0891b2',
+    desc: 'Link your self-hosted Immich photo albums or shared album links directly to any trip plan. Automatically associates photos and visit dates with all visited destinations in one click, preserving multiple historical albums per location with intelligent deduplication.'
+  },
+  {
+    icon: <ArrowUpDown size={22} style={{ color: '#f59e0b' }} />,
+    title: 'Hybrid Trip Overview & Split-Screen Itinerary Workspace',
+    badge: 'v7.10.0',
+    badgeColor: '#d97706',
+    desc: 'Redesigned the Specific Trip Plan into a clutter-free 6-tab workspace featuring an Executive Bento Overview (Budget Progress Ring, Next Booking, GPS summary, an always-expanded "Planned vs. Left to Plan" Trip Readiness Checklist that evolves into Post-Trip Wrap-Up, and 1-click Trip Mode), a dynamic Day-by-Day Active Trip Spotlight Card with 1-click day/tab deep-links and automatic Today\'s Schedule switching, a 60/40 Split-Screen Itinerary with synchronized Co-Pilot Map, inline stop reordering & notes, editable Trip Notes, and a clean "···" header overflow menu.'
+  },
+  {
+    icon: <Navigation size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Inline Trip Plan Map & GPS Route Tracking',
+    badge: 'v7.10.0',
+    badgeColor: '#0891b2',
+    desc: 'Explore your trip on an interactive embedded map directly within your Trip Plan view with a dedicated "Map" Jump To button. Toggle OwnTracks GPS trail overlays with precision dual telemetry metrics comparing Planned Route Distance vs. Actual GPS Traveled (capped to 2 decimal places).'
+  },
+  {
+    icon: <MapPin size={22} style={{ color: '#10b981' }} />,
+    title: 'Planning Workspace Map Fix & Smart GPS Feedback',
+    badge: 'v7.10.0',
+    badgeColor: '#059669',
+    desc: 'Resolved place pin rendering in the 3-column Planning Workspace so all scheduled itinerary places reliably display on the map. Added smart GPS feedback when coordinates are missing or recorded off-route (>50 km), featuring a clean "GPS Trail Off-Route." status and proximity-aware auto-framing.'
+  },
+  {
+    icon: <Sparkles size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'My Travel Footprint Shortcut & Date/Time Formats',
+    badge: 'v7.10.0',
+    badgeColor: '#7c3aed',
+    desc: 'Jump directly to your global lifetime travel footprint from Settings -> OwnTracks. Customize your preferred app-wide Date Display Format (ISO, European, US, or Long) and Time clock (12h or 24h) with full offline support and timestamp telemetry.'
+  },
   {
     icon: <Sparkles size={22} style={{ color: '#8b5cf6' }} />,
     title: 'AI Prompt-Based Trip Discovery & 2-Phase Itinerary Builder',

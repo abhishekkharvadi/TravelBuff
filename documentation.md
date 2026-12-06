@@ -31,10 +31,10 @@ TravelBuff is designed for travelers who value reliability, speed, and privacy. 
 ## 2. Setting Up TravelBuff
 
 ### Prerequisites Check (All Operating Systems)
-Before setting up TravelBuff, ensure you have **Node.js** (version 18 or higher) installed on your computer:
+Before setting up TravelBuff, ensure you have **Node.js** (version **22.13 or higher** — Node 22 LTS or Node 24 LTS recommended, required for Node's built-in `node:sqlite` driver) installed on your computer:
 1. Open your terminal or Command Prompt.
 2. Type `node -v` and press Enter.
-3. If Node.js is installed, you will see a version number (such as `v18.16.0` or `v20.9.0`). If not, download and install Node.js from [nodejs.org](https://nodejs.org/).
+3. If Node.js is installed, you will see a version number (such as `v22.14.0` or `v24.5.0`). If not, download and install Node.js from [nodejs.org](https://nodejs.org/).
 
 ---
 
@@ -220,18 +220,17 @@ Add specific spots and landmarks (such as cafes, temples, hotels, or waterfalls)
 * **Spot Categories**: Assign categories to your spots (e.g. `hotel`, `stay`, `resort`, `restaurant`, `cafe`, `temple`, `museum`, `waterfall`, `mountain`, `trek`, `airport`, `station`, or custom user categories).
 * **Coordinates & In-Place Editing**: Each place of visit is saved with its own exact map coordinates and notes. You can edit names, categories, coordinates, and notes inline at any time.
 * **Missing Coordinate Warning**: If a place is saved without valid GPS coordinates, TravelBuff displays a `⚠️ Missing location coordinates` badge on the card and attempts background geocoding.
-* **Photo Management**: Featured cover photos are automatically fetched. You can manually upload custom images, fetch new covers via the **Fetch Cover Image** button, or star any photo to set it as the primary cover.
+* **Photo Management & Cinematic Cover Heroes**: Opening any Location or Folder displays a full-width scroll-away **Cinematic Cover Hero Banner** (matching Specific Trip Plans) with its featured photo (or curated gradient fallback), clickable breadcrumb pills, inline name/coordinate editing, and a frosted **`Change Cover`** button to pick from saved location/place photos, upload a custom image, paste a URL, or automatically fetch a photo from Wikipedia/Google.
 
 ---
 
-### Filtering & Sorting Locations
-Easily locate your destinations using the flexible filter panel (`🔍 Filters & Sorting`):
-* **Text Search**: Search by name across all your locations and places.
-* **Country & State Filters**: Narrow down your view by selecting specific countries or states from the dropdown filters.
-* **Tag Filters**: Filter by custom tags assigned to your locations or places.
-* **Category Filters**: View only specific types of spots (such as cafes, hotels, or attractions).
-* **Visited Status**: Filter by `Visited`, `Not Visited`, or `Partial` completion.
-* **Sorting Options**: Sort your list by Date Added (Newest or Oldest), Alphabetical Order (A-Z or Z-A), or Visited Status.
+### Filtering & Sorting Locations (Sticky Left Sidebar)
+On the root **Locations & Regions** view, all search, filtering, sorting, and utility controls live in a dedicated **Sticky Left Filter Sidebar** (`256px` on desktop, collapsing cleanly into a **`Filters & Search`** drawer below `1024px`) so photo cards stay crisply proportioned without stretching on widescreen displays:
+* **Text Search**: Search by name, notes, state, country, ancestor folder, or child place across your entire library.
+* **Visited Status Pills**: Filter by `All Locations`, `Visited`, or `Not Visited` with live counts.
+* **Searchable Geography & Classification Filters**: Filter by **Country**, **State / Region** (automatically scoped to the chosen country), **Tag** (with tag color dots), **Place Category**, and **Source Website** using built-in searchable dropdowns (with instant type-to-filter, keyboard navigation, and 1-click `×` clear), plus **Date Added** (`Today`, `This Week`, `This Month`, `This Year`).
+* **Sorting & Reset**: Sort by Date Added (Newest/Oldest), Name (A–Z/Z–A), Country, or State, and clear every active filter in one click via **`Clear all filters`**.
+* **Sidebar Tools**: Direct shortcuts to **`Archived Items`** (when archived items exist) and **`Import from Immich`** (when Immich is configured for first-time import). Inside an open folder, TravelBuff retains a clean 2-column content + sticky map layout with an inline sub-location filter bar.
 
 ---
 
@@ -252,11 +251,15 @@ Track your personal visits to locations:
 
 Collections allow you to create custom thematic groupings of your locations and places of visit across different trips, regions, or travel styles (such as "Wonders of the World", "Top Restaurants", or "Weekend Day Trips").
 
-### System Collections & Custom Collections
-TravelBuff provides built-in system collections as well as full custom collection creation:
-* **Visited Places**: Automatically gathers all locations and places you have marked as visited (`✓ Visited`).
-* **Bucket List (Not Visited)**: Automatically gathers all locations and places you haven't visited yet (`○ Not Visited`).
-* **Custom Collections**: Create your own custom collections using either **Manual Selection** or **Auto-Group Rules**.
+### System Collections, Cover Photos & Left Filter Sidebar
+TravelBuff renders every collection as a photo-led card matching the **Locations** gallery and organizes filtering inside the shared **Sticky Left Filter Sidebar** (`256px` desktop, collapsible drawer `<= 1024px`):
+* **Left Filter Sidebar**: Search across collection names and member destinations/places, switch Collection Type (`All Collections`, `Manual Selection`, `Auto-Group`, `System`) with live counts, and sort by `Default (System First)`, `Name (A-Z)`, or `Most Items`.
+* **System Collections**:
+  - **Visited Places**: Automatically gathers all locations and places you have marked as visited (`✓ Visited`).
+  - **Bucket List (Not Visited)**: Automatically gathers all locations and places you haven't visited yet (`○ Not Visited`).
+* **Automatic & Custom Collection Cover Images & Detail Hero**:
+  - Every collection (including System collections) automatically displays a cover photo resolved from its member locations and places, falling back cleanly to a curated gradient when empty — both on the gallery card and as a full-width scroll-away **Cinematic Cover Hero Banner** when you open the collection.
+  - For custom collections, click **`🖼️ Cover`** on any card (or **`Change Cover`** inside the Collection Hero Banner) to pick a photo from the collection's members, upload a custom image, paste an image URL, or **`Reset to Auto`**. Custom uploaded covers are persisted in `collections.cover_image` and included in full Backup & Restore exports.
 
 ---
 
@@ -265,12 +268,12 @@ TravelBuff provides built-in system collections as well as full custom collectio
 When creating or editing a collection, you can choose how items are gathered:
 
 1. **Manual Selection**: Hand-pick specific destination folders or individual places of visit using a searchable, collapsible tree list.
-2. **Auto-Group Rules**: Automatically populate collections using smart filtering criteria:
-   - **Filter by Locations**: Include items located within specific parent folders or cities.
-   - **Filter by Categories**: Group spots by type (e.g. `restaurant`, `cafe`, `museum`, `hotel`).
-   - **Filter by Tags**: Match custom tags assigned to your items.
-   - **Filter by Keywords**: Search for matching words in item titles or notes.
-   - **Rule Logic**: Choose **Match ANY (OR)** (includes items matching any active rule) or **Match ALL (AND)** (includes only items satisfying every rule).
+2. **Auto-Group Rules**: Automatically populate collections using smart sentence-based filtering criteria:
+   - **Filter by Locations**: Include (`is`) or exclude (`is not`) specific cities or parent folders (recursively covering nested sub-locations and their places).
+   - **Filter by Categories**: Group places of visit by category (e.g. `Beach`, `Restaurant`, `Cafe`, `Museum`, `Hotel`) with automatic case-insensitive matching across built-in, custom, and saved place categories.
+   - **Filter by Tags**: Match custom tags assigned to folders, locations, or places — tags on a parent folder or location automatically propagate to child locations and places of visit.
+   - **Filter by Keywords**: Search for matching words in titles, notes, categories, addresses, states, or countries.
+   - **Rule Logic Modes**: Choose **Match ANY (Flat OR)** (matches if any rule passes), **Match ALL (Flat AND)** (must satisfy every rule simultaneously), or **⚡ Advanced Groups** (combine multiple condition groups with inner and outer `AND`/`OR` logic). Live item counts update as you build rules, and active selections are committed automatically when you save.
 
 ---
 
@@ -423,10 +426,16 @@ Once your places are saved and day numbers are assigned:
 The **Trips** tab is your central workspace for organizing multi-day travel plans, daily schedules, booking confirmations, travel companions, and expense budgets.
 
 ### Trip Planner Overview
-The main Trip Planner page displays all your trips organized into clear cards:
-* **Trip Filter & Search**: Search your trips by title or filter by status (**All**, **Planned**, or **Completed**).
-* **Trip Statistics**: Displays trip duration, total planned stops, and live expense spending at a glance.
-* **Active Trip Mode**: Mark a trip as **Active** to hide extra clutter during your travels and focus exclusively on today's schedule, booking vouchers, and quick expense entries.
+The Trip Planner dashboard combines a **Sticky Left Filter Sidebar** with a photo-led main canvas designed for both desktop widescreens and mobile devices:
+* **Sticky Left Filter Sidebar (`256px`, collapsible drawer below `1024px`)**:
+  - **Search**: Instant search across trip titles, destination cities, notes, and shared owners in both Dark and Light themes.
+  - **Status**: Vertical filter pills with live counts for **All Trips**, **Planned**, **Completed**, and **Shared**.
+  - **Year & Scope**: Dynamic Year chips derived from your trips plus **All / Domestic / International** scope toggles.
+  - **Tools**: Quick access to **Travel Footprint** (global OwnTracks history) and **Import Trip (.json)**.
+* **Dynamic Active / Upcoming Trip Spotlight Card**: Highlights your pinned **Active Trip** (or nearest upcoming planned journey) at the top with destination photography, countdown badge, traveler avatars, and an offline-first **Interactive Day-by-Day Timeline Strip** (`8` days visible on desktop / `4` on mobile with smooth horizontal snap-scrolling for longer trips) + clickable **Logistics Strip** (`Bookings`, `Stays`, `Budget`, `Notes`) that deep-links directly into that specific day or tab. Automatically adapts across trip phases: switching to **Today's Schedule** (today's stops, tonight's stay, remaining budget) while ongoing and **Post-Trip Wrap-Up** after the end date, alongside direct **Open Trip Plan** + **Start Trip Mode** launchers.
+* **Trip Readiness & Planning Checklist (`Overview` Tab)**: Inside any Specific Trip Plan's **Overview** tab (right below the 3 KPI cards), an always-expanded two-column **Planned ✓ vs. Left to Plan ○** checklist dynamically tracks itinerary days, overnight stays (auto-skipped for 1-day trips), bookings & transit, budget limits, trip notes, and post-trip wrap-up actions (Immich albums, group split settlement, completion) with 1-click shortcuts.
+* **Smart Date & Duration Rescheduling (`··· → Edit Details`)**: Changing a trip's Start Date or Duration automatically remaps scheduled stops, daily locations, hotel stays, and custom transit segments to the new calendar dates (and safely carries stops from trimmed days onto the new final day if shortened — never deleting stops). When rescheduling a dated trip, an optional pre-checked toggle also shifts in-range reservation and expense dates by the exact day delta while leaving earlier pre-trip expenses intact, updating Overview, Itinerary, Map, GPS telemetry, and the Active Trip card immediately.
+* **Tall Full-Bleed Poster Cards (`3:4`)**: Displays remaining journeys as rich vertical photography cards with frosted status/shared badges, quiet top-right `★` active pin toggles, automatic destination cover resolution (with curated gradient fallbacks when no photos exist yet), traveler avatars, dates, destinations, and stop counts.
 
 ---
 
@@ -540,6 +549,51 @@ When editing a trip, TravelBuff opens an interactive 3-column workspace:
 
 ---
 
+### Specific Trip Plan Hybrid Workspace (Cover Hero, Overview & Split-Screen Itinerary)
+
+When viewing or planning a specific trip, TravelBuff opens with a scroll-away **Cinematic Cover Hero Banner** paired with a slim `46px` sticky **6-Tab Workspace** (expanding Split-Screen Itinerary and Map up to `1680px` on widescreen monitors while keeping reading tabs comfortably centered at `1440px`), preserving full print/PDF export and offline Trip Mode support:
+
+1. **📊 Overview (Executive Bento Dashboard)**:
+   - **Budget Progress Ring**: Radial progress gauge displaying personal spend vs. planned limit, top spending categories, live **Who Owes Whom** status, and a quick `+ Log Expense` shortcut.
+   - **Upcoming Booking**: Surfaces your next uncompleted reservation (or Day 1 outbound transit) with confirmation number and 1-click PDF/ticket preview.
+   - **Route & GPS Tracking**: Side-by-side Planned Route Distance vs. OwnTracks Actual GPS Traveled with stop count and off-route status.
+   - **Itinerary At-a-Glance**: Preview of active/upcoming days with 1-click **Jump to Day** directly into the Split-Screen Itinerary.
+   - **Trip Hub & Memories**: Compact 3-photo **Destination Highlights** strip, linked Immich Photo Albums, recent Trip Notes, and a 1-click **Start Trip Mode (Offline)** launcher.
+2. **📅 Itinerary (60/40 Split-Screen & Synchronized Co-Pilot Map)**:
+   - **Day Selector Strip**: Switch effortlessly between `Day 1`, `Day 2`, ... (focused single-day view) or `All Days`, with stop counts per day and a quick `+ Add Stop` drawer.
+   - **Decluttered Chronological Timeline**: Single vertical rail with sequential `1, 2, 3...` stop numbering, slim transit distance/duration pills, collapsible Day 1 / Final Day transit banners, clamped library descriptions with `"Show more"`, and inline controls (`↑`/`↓` reorder, move to another day, trip-specific stop notes, map focus, and delete).
+   - **Synchronized Co-Pilot Map**: Sticky right-hand map (switches to a `List | Map` toggle below `1024px`) scoped to the active day with **2-way stop ↔ marker highlighting** and OwnTracks GPS trail overlay.
+3. **🎟️ Reservations (`#trip-section-reservations`)**: Category filter pills (`All`, `Transport`, `Stay`, `Activity`), Associated Date and Cost display, PDF/ticket viewer, completion checkmarks, and responsive card layout on narrow screens.
+4. **💰 Budget & Split (`#trip-section-budget` & `#trip-section-expenses`)**: Unified budget progress bar, limit/currency rate controls, category breakdown chart, **Who Owes Whom** settlement summary (with Email Settlement), and the multi-currency expense ledger with CSV export.
+5. **🗺️ Map (`#trip-section-map`)**: Full-width interactive map with dual distance telemetry cards (**Planned Route Distance** vs. **Actual GPS Traveled** + variance), day filter chips, and OwnTracks GPS trail diagnostics.
+6. **📷 Media & Notes (`#trip-section-albums` & `#trip-section-notes`)**: Linked Immich Photo Albums with destination association chips alongside editable **Trip Notes & Travel Journal** cards with category filtering.
+
+#### Cinematic Cover Hero, Custom Cover Picker & `···` Overflow Menu
+* **Scroll-Away Cover Hero & Slim Sticky Tabs**: Displays your trip's cover photo (automatically resolved from your trip's destinations/stops or a curated gradient fallback) behind a high-contrast dark bottom scrim with bold white trip title, frosted date/duration pill, destination summary, white-ringed traveler avatars (`+`), **`Map Workspace`**, 1-click **`Trip Mode`**, and **`Share`**. As you scroll down, the hero scrolls away smoothly while only the slim 6-tab bar stays pinned beneath the navbar.
+* **Custom Cover Picker (`Change Cover`)**: Owners and Co-Editors can click **`Change Cover`** in the top-right corner of the hero (or inside the `···` menu) to pick any photo from the trip's destinations/stops, upload a custom image, paste an image URL, set the vertical focal crop (`Top`, `Center`, `Bottom`), or **`Reset to Auto`** (stored inside `trips.notes` with offline sync support; hidden for View-Only shared trips).
+* **`···` Overflow Menu**: Secondary actions (`Edit Trip Details`, `Change Cover Image`, `Link Immich Album`, `Print / Email Trip Plan`, `Export Trip (.json)`, `Pin as Active Trip`, `Mark as Completed`, and `Delete Trip`) live inside a keyboard-accessible popover menu.
+* **Find-in-Page & Selective Printing**: Inactive printable tabs remain searchable via browser Find-in-Page (automatically switching tabs on match) and **Print Selected** automatically prints all checked sections and all itinerary days (hiding the cover photo banner for crisp, ink-friendly output).
+
+---
+
+### Linking Immich Photo Albums to Trips & Destinations
+
+TravelBuff lets you link your self-hosted **Immich** photo albums or public shared album links directly to any trip plan, keeping your memories and itineraries connected:
+* **Dedicated `📷 Immich Photo Albums` Section**: Located inside the **`📷 Media & Notes`** tab (`#trip-section-albums`) and surfaced in the **`📊 Overview`** Trip Hub card.
+* **Source Options**:
+  - **Connected Immich Server**: Search and select from your personal Immich albums (`/api/immich/albums`), displaying photo counts, date ranges, and direct thumbnail previews.
+  - **Shared URL / Link**: Paste any public or shared Immich album URL (e.g., `https://immich.yourdomain.com/share/XYZ`).
+* **Automatic & Selective Location Association**:
+  - TravelBuff automatically detects all destinations visited across the trip (from the trip's Places Bank, day-wise base locations, and scheduled stops).
+  - Choose between **"Associate with all trip locations"** (default) or **"Choose specific locations"** via checkboxes.
+  - TravelBuff automatically updates each chosen location's visit history and marks them as **Visited** without needing to navigate to each destination manually in your library.
+* **Multi-Album Preservation & Non-Destructive Appending**:
+  - If a destination already has one or more Immich albums attached from previous trips or manual entries, TravelBuff safely appends the new visit. Older albums and visit histories are strictly preserved and never overwritten.
+  - Intelligent deduplication ensures that re-linking or editing an album never creates duplicate visit records on your locations.
+* **Safe Unlinking**: When unlinking an album from a trip, TravelBuff prompts you to either keep the album on your locations or remove only that specific album entry while preserving all other historical visits.
+
+---
+
 ### Exporting & Importing Trips Across Instances
 
 TravelBuff allows you to export complete trip plans as portable `.json` files that can be shared with companions or imported into other TravelBuff installations:
@@ -642,9 +696,10 @@ When you are actively traveling—standing in an airport line, riding a train, o
 - Provides quick access to hotel reservations, flight tickets, and rental car vouchers linked to the current day.
 - Built-in PDF and image viewer lets you inspect booking confirmation details instantly without opening email apps or file folders.
 
-#### 6. GPS Travel Log Import (OwnTracks Integration)
+#### 6. GPS Travel Log Import & Trail Map (OwnTracks Integration)
 - Import actual GPS travel distance logs recorded via OwnTracks during your trip.
 - Compare actual kilometers traveled each day against your planned route estimates.
+- **Trail Map Viewer**: Tap **Trail Map** inside Trip Mode to inspect your actual traveled breadcrumbs and route taken for the current day directly on an interactive map.
 
 #### 7. Quick Trip Notes
 - Jot down quick reminders, hotel room numbers, door codes, or packing notes on the fly.
@@ -695,13 +750,30 @@ TravelBuff defaults to free OpenStreetMap and Leaflet maps out of the box. You c
 
 ### General Configurations & Theme Options
 * **Base Currency (160+ ISO Currencies)**: Set your default home currency using the searchable combobox with pinned major currencies (USD, EUR, GBP, INR, JPY, CAD, AUD, CHF, SGD, AED, CNY, NZD).
+* **Date Display Format**: Choose your preferred format across the app: `YYYY-MM-DD` (ISO), `DD/MM/YYYY` (European), `MM/DD/YYYY` (US), `D MMM YYYY`, or `MMM D, YYYY`. Persisted locally for offline use.
+* **Time Display Format**: Toggle between `24-hour` (e.g. `14:35`) and `12-hour` (e.g. `2:35 PM`) clocks.
 * **Appearance / Themes**: Choose between **Dark Mode**, **Light Mode**, or **System Theme** matching your OS preference.
 * **Default Navigation Map App**: (iOS & macOS devices) Choose whether direction links open in **Google Maps** or **Apple Maps**.
 
 ---
 
 ### OwnTracks Location Tracking
-* **Webhook Target URL**: Copy your unique webhook URL and paste it into the **OwnTracks mobile app** (HTTP mode) to track background GPS positions and calculate real-world kilometers traveled during your trip.
+TravelBuff features full production support for OwnTracks GPS tracking via either Direct Webhook (Push) or OwnTracks Recorder (Pull):
+* **Custom Base URL / Public Hostname**: Optionally specify an external or static public URL (e.g. `https://travel.example.com`) to keep your webhook URL constant across container reboots, LAN IP changes, and reverse proxy or tunnel migrations. When left blank, it automatically defaults to `window.location.origin`.
+* **Webhook Target URL**: Your persistent, secret webhook target link. Paste this URL into the **OwnTracks mobile app** in **HTTP** mode.
+* **In-App Mobile Setup Guide `(i)`**: Click the **`(i)`** icon next to the Webhook URL for step-by-step setup guides for both Apple iOS and Android devices.
+* **Live Connection Listener & Recent Logs Inspector**:
+  - **Test Connection (Live Listener)**: Verifies incoming HTTP pings in real-time, flashing green upon reception.
+  - **View Recent Logs & Path**: Opens an interactive map showing your latest recorded coordinates, timestamps, relative age, and circular accuracy radiuses, along with an option to purge test logs.
+* **OwnTracks Recorder Pull Mode**: Pull GPS coordinates from a self-hosted `ot-recorder` instance. When planning or viewing a trip, TravelBuff can automatically pull coordinates for that trip's specific date range with timestamp deduplication.
+* **Inline Trip Plan Map & Route Tracker**:
+  - Embedded between **Trip Reservations** and **Immich Photo Albums / Daily Schedule** with a dedicated **`🗺️ Map`** button in the sticky *"Jump to"* menu.
+  - Features dual distance metrics: **🚗 Planned Route Distance** (from scheduled stops and routing legs) alongside **📍 Actual GPS Traveled** (from OwnTracks recorded logs, formatted to at most 2 decimal places) with variance indicators.
+  - Streamlined single toggle for `🛰️ Show GPS Trail` / `Hide GPS Trail` with route paths and place pins rendered seamlessly by default.
+  - **Proximity-Aware Map Viewport & Off-Route Guidance**: When GPS tracking is enabled, TravelBuff automatically checks the proximity between your planned stops and the recorded trail. If the trail is in the local region ($\le 50\text{ km}$), it automatically zooms to show both. If the trail was recorded far away ($> 50\text{ km}$), it keeps the route in focus and displays a clean `"GPS Trail Off-Route."` status badge without disorienting camera jumps.
+  - Automatically switches between Google Maps (when API key is configured) and Leaflet OpenStreetMap.
+* **Smart GPS Feedback & Guidance**: When toggling GPS trails on trips or days without coordinate logs, TravelBuff renders an informative notice banner (*"ℹ️ No GPS logs found for these dates..."*). When coordinates are located far away ($> 50\text{ km}$), a clean indicator displays *"GPS Trail Off-Route."* while keeping the planned itinerary route cleanly in view.
+* **Global Travel Footprint**: Accessible both from the Trips dashboard left sidebar and directly via **`🌍 My Travel Footprint`** inside `Settings -> Integrations & AI -> OwnTracks GPS Tracking`. Features lifetime worldwide trail mapping, active travel days, total distance, earliest/latest timestamp telemetry, and a built-in **`Pull Latest`** control (with `Since Last`, `Last 7d`, `Last 30d`, `Last 90d`, and `All history` backfill options for OwnTracks Recorder accounts, or instant **`Refresh`** for Webhook-mode accounts) to fetch newly logged GPS coordinates without leaving the map.
 
 ---
 
@@ -834,7 +906,44 @@ TravelBuff is built as an installable Progressive Web App (PWA) with complete of
 
 ## 12. Release Notes & Version History
 
-### Version 7.9.0 (Current Release)
+### Version 7.10.0 (Current Release)
+* **Photo-Led Trips Dashboard, Sticky Left Filter Sidebar & Cinematic Trip Cover Heroes**:
+  - Added a sticky **Left Filter Sidebar** (`256px` desktop, collapsible drawer `< 1024px`) on the Trips page with theme-safe Search (name/city/notes), live-count Status filters (`All`, `Planned`, `Completed`, `Shared`), dynamic Year chips, Domestic/International scope toggles, and `Travel Footprint` / `Import Trip` shortcuts.
+  - Added the **Active / Upcoming Trip Spotlight Card** (with countdown badge, traveler avatars, and 1-click `Open Trip Plan` + `Start Trip Mode`) paired with a tall `3:4` full-bleed **Poster Card Grid** featuring automatic destination photography and perceptual `in oklab` gradient fallbacks.
+  - Upgraded the Specific Trip Plan header into a scroll-away **Cinematic Cover Hero Banner** above a slim `46px` sticky 6-tab bar (`1680px` widescreen Split-Screen Itinerary & Map, `1440px` bounded reading tabs), complete with a **`Change Cover`** picker (trip destination photos, image upload, direct URL, `Top / Center / Bottom` focal crop, and `Reset to Auto`) and a 3-photo **Destination Highlights** strip inside the Overview Trip Hub.
+  - Extended the unified **Sticky Left Filter Sidebar** to **Locations** (with Search, Visited Status counts, searchable Country/State/Tag/Category/Source filter dropdowns, Date/Sort selectors, full Reset, cleaner card footers, and sidebar Tools) and **Collections** (with Search, Type counts, Sort, and places-only card footers), upgraded **Collection cards** with Locations-style cover images (auto-resolved member photography, curated gradient fallback, and 1-click **Cover Picker** backed up automatically via Backup & Restore), and added matching scroll-away **Cinematic Cover Hero Banners** when opening any Specific Location, Folder, or Collection.
+  - **Unified `4:3` Editorial Glass Cards (Outside + Inside Folders & Collections), Uncluttered Icon Chips, Mobile Icon Buttons & Traveler Avatar Reliability**: Unified **Locations**, **Collections**, **Trips**, and inner cards inside **Opened Folders** and **Opened Collections** (complete with an expandable `Places` drawer on Collection cards) into matching full-bleed `4:3` photo cards with a slim progressive gradient frosted glass dock (feathered milk glass + dark slate ink on warm alabaster in Light Mode; smoked obsidian glass + white text in Dark Mode) and uncluttered Option 1 top-right quiet icon chips (`✓`/`◐` status dot + icon-only `Move`/`Cover` circle + inline folder title icon), converted bulky mobile action buttons (`<= 768px`) into compact accessible icon-style buttons across headers, spotlight cards, and detail heroes (keeping full text labels on desktop), upgraded traveler/companion avatars with an ordered `Immich -> profile photo -> deterministic initial` fallback chain and `tb_token` auth resolution so faces never render as blank circles, and prevented Wikipedia/Wikimedia country flags, coats of arms, maps, and SVG graphics from being used as location cover images (preferring scenic photography with compliant Wikimedia `960px` downloads, `HTTP 429` retry/multi-candidate fallback, instant featured-cover UI refresh, silent last-resort official flag fallback only when zero scenic alternates exist, non-destructive startup refresh for legacy flag PNGs, and child-city photo priority on folders and collections).
+* **Trip Immich Photo Albums & Multi-Album Location Association**:
+  - Link self-hosted Immich photo albums (via direct server search with photo count, date ranges, and thumbnails) or paste public shared album URLs directly to any trip plan.
+  - Positioned in a dedicated **`📷 Immich Photo Albums`** section (`#trip-section-albums`) with direct sticky Jump-To bar shortcut access.
+  - Automatically identifies all destinations visited across the trip (from the Places Bank, day-wise base locations, and scheduled stops) and provides 1-click association with all or selected destinations.
+  - **Non-Destructive Multi-Album Preservation**: When linking an album to destinations that already have existing albums or past visit histories, TravelBuff safely appends the new visit without overwriting older records or creating duplicate entries.
+  - Safe unlinking modal offering the choice to retain or clean up destination visit logs.
+* **Hybrid Trip Overview & Tabbed Split-Screen Itinerary Workspace**:
+  - Replaced the stacked 7-section page and Jump-To bar with a compact sticky header (`···` overflow menu + 1-click **Trip Mode** launcher) and an accessible **6-Tab Workspace**: **Overview** (Executive Bento Dashboard with Budget Progress Ring, Upcoming Booking, Route & GPS summary, Upcoming Days preview, and Trip Hub), **Itinerary** (60/40 Split-Screen pairing decluttered chronological stop cards with a sticky synchronized Co-Pilot Map supporting 2-way stop ↔ marker highlighting), **Reservations** (with category filters, Date/Cost columns, and responsive mobile cards), **Budget & Split** (unified budget tracker and split ledger), **Map** (full-width dual telemetry map), and **Media & Notes** (Immich Albums + editable Trip Notes).
+  - Added inline stop reordering (`↑`/`↓`), move-to-day, quick `+ Add Stop`, inline trip-specific stop notes, and fixed day reservation pill titles/deletion, unified planned route distance calculations, chronological 1-based stop numbering, and custom stop rendering.
+* **Smart GPS Trail Off-Route Proximity Detection & Formatting**:
+  - **Proximity-Aware Framing**: Replaced cumbersome manual focus menus with automatic proximity detection. When recorded GPS trail points lie within $\le 50\text{ km}$ of the itinerary route, the map smoothly frames both; when recorded $> 50\text{ km}$ away, it keeps the itinerary route in focus and displays a clean `"GPS Trail Off-Route."` indicator.
+  - **Telemetry Precision**: Capped **Actual GPS Traveled** distance calculations to 2 decimal places (`.toFixed(2)`), eliminating unwieldy floating-point strings.
+  - **UI Simplification**: Removed obsolete `"Hide Routes"` toggle and redundant camera control buttons.
+* **Inline Trip Plan Map & Dual Telemetry Route Tracking**:
+  - Embedded interactive map section situated between Trip Reservations and Immich Photo Albums, complete with a dedicated **`🗺️ Map`** button in the sticky Jump-To bar.
+  - Side-by-side **🚗 Planned Route Distance** vs. **📍 Actual GPS Traveled** cards with dynamic delta calculations.
+  - Instant layer toggles for planned paths, numbered place pins, and OwnTracks GPS trail overlays.
+* **Customizable App-Wide Date & Time Display Formats**:
+  - Select your preferred Date Display Format (`YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, `D MMM YYYY`, `MMM D, YYYY`) and Time Format (`24h` vs. `12h`) in **Settings -> General Configurations**.
+  - Persisted in user preferences with full offline caching in `localStorage` for Trip Mode and enhanced timestamp telemetry in the Travel Footprint modal.
+* **OwnTracks Production Graduation & Base URL Configuration**:
+  - Graduated OwnTracks tracking to full production status. Added optional static public hostname configuration (`user_configs.owntracks_base_url`) to protect webhook endpoints from LAN IP shifts or reverse-proxy changes.
+  - Interactive setup walkthrough modal `(i)` with tabbed guides for iOS and Android.
+* **Global Travel Footprint Map Shortcut**:
+  - Direct **`🌍 My Travel Footprint`** launcher added directly inside `Settings -> Integrations & AI -> OwnTracks GPS Tracking`.
+* **Planning Workspace Pin Restoration**:
+  - Restored scheduled itinerary place pins on the 3-column workspace map regardless of active column folder filters, resolving string/number ID equality mismatches.
+* **Built-in `node:sqlite` Backend & Dependency Security Hardening**:
+  - Migrated the SQLite backend (`db.js`) from the native `sqlite3` npm package to Node.js's built-in `node:sqlite` driver (`Node.js >= 22.13.0`), completely removing `sqlite3`, `node-gyp`, `prebuild-install`, and `tar` transitive dependencies (resolving all `tar`, `ws`, `cross-spawn`, and `minimatch` security advisories with zero native C++ compilation in Docker builds) while remaining 100% compatible with existing `travelbuff.db` databases.
+
+### Version 7.9.0
 * **AI Prompt-Based Trip Discovery & 2-Phase Itinerary Builder (`Plan New Trip -> AI Assisted` & `✨ AI Plan`)**:
   - Choose between **✨ Write a Prompt (AI Discovery)** and **📍 Select Saved Locations Manually** on Step 2 of the AI Assisted trip wizard.
   - **Pre-Filled Default Prompt & `[Location: ...]` Tag**: Step 2 pre-fills a structured text prompt with all Step 1 trip parameters (duration, dates, arrival time, domestic/international scope, travelers, budget, notes) and an explicit `[Location: ...]` tag for entering either a single destination for all days or day-wise locations.

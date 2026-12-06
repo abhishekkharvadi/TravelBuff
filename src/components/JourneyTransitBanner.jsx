@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import AirportPicker from './AirportPicker.jsx';
+import { formatAppDate } from '../utils/dateFormatter.js';
 
 export default function JourneyTransitBanner({
   trip,
@@ -76,13 +77,7 @@ export default function JourneyTransitBanner({
 
   const formatDateString = (dateStr) => {
     if (!dateStr) return '';
-    try {
-      const d = new Date(dateStr + 'T00:00:00');
-      if (isNaN(d.getTime())) return dateStr;
-      return d.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-    } catch (e) {
-      return dateStr;
-    }
+    return formatAppDate(dateStr);
   };
 
   // Render Single Outbound Card (Embedded inside Day 1)

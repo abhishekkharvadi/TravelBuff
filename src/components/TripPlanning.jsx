@@ -4,15 +4,45 @@ import {
   Calendar, MapPin, Plus, Trash2, Tag, Receipt, 
   ChevronRight, ChevronDown, Printer, AlertTriangle, FileText, 
   Map, Edit, CheckSquare, X, DollarSign, RefreshCw, Star, Compass,
-  Search, Folder, Download, Upload, CheckCircle2, FileUp, Share2, Users, Mail, Copy, Sparkles, Lock
+  Search, Folder, Download, Upload, CheckCircle2, FileUp, Share2, Users, Mail, Copy, Sparkles, Lock, Navigation,
+  Camera, Image, ExternalLink
 } from 'lucide-react';
 import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.js';
 import { trackApiCall } from '../utils/apiTracker.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import { getDayColor } from '../utils/dayColors.js';
 import MapView from './MapView.jsx';
+import GlobalTravelFootprintModal from './GlobalTravelFootprintModal.jsx';
+import TripImmichAlbumModal from './TripImmichAlbumModal.jsx';
 import JourneyTransitBanner, { JourneyTransitManagerModal } from './JourneyTransitBanner.jsx';
 import { getFeaturedPhotoUrl } from '../utils/photoResolver.js';
+import { formatAppDate, formatAppDateTime, onDateFormatChange } from '../utils/dateFormatter.js';
+import { calculateGpsOffRouteStatus } from '../utils/geoUtils.js';
+import { getVisits, appendVisitWithoutDuplicates, removeVisitByIdOrLink } from '../utils/immichUtils.js';
+import TripHeader from './trip/TripHeader.jsx';
+import TripTabBar from './trip/TripTabBar.jsx';
+import TripTabPanel from './trip/TripTabPanel.jsx';
+import TripOverviewTab from './trip/TripOverviewTab.jsx';
+import TripItinerarySplitView from './trip/TripItinerarySplitView.jsx';
+import TripReservationsTab from './trip/TripReservationsTab.jsx';
+import TripMapTab from './trip/TripMapTab.jsx';
+import TripMediaNotesTab from './trip/TripMediaNotesTab.jsx';
+import TripsDashboardView from './trip/TripsDashboardView.jsx';
+import TripCoverPickerModal from './trip/TripCoverPickerModal.jsx';
+import {
+  buildTripDateChangePatch,
+  buildTripItineraryDays,
+  collectTripCandidatePhotos,
+  computeTripPlannedDistanceKm,
+  expandLocationIdsWithChildren,
+  getTripDestinationNames,
+  previewTripDateChangeImpact,
+  resolveCollectionMembersForTrip,
+  resolveItineraryItemPlace,
+  resolveTripBankLocationIds,
+  resolveTripCoverPhoto,
+  safeParseDetails
+} from './trip/tripViewUtils.js';
 
 const getBrowserCurrencies = () => {
   let codes = [];
@@ -312,29 +342,9 @@ const SearchableSelect = ({ options, value, onChange, placeholder, isMulti = fal
   );
 };
 
-const getItineraryDays = (trip) => {
-  if (!trip) return [];
-  const len = trip.length || 1;
-  const days = [];
-  for (let i = 1; i <= len; i++) {
-    let dateStr = `Day ${i}`;
-    let actualDate = '';
-    if (trip.start_date && trip.start_date !== 'null' && !isNaN(Date.parse(trip.start_date))) {
-      const startDateObj = new Date(trip.start_date);
-      startDateObj.setDate(startDateObj.getDate() + (i - 1));
-      actualDate = startDateObj.toISOString().split('T')[0];
-      dateStr = `Day ${i} (${actualDate})`;
-    }
-    days.push({
-      dayNumber: i,
-      label: dateStr,
-      date: actualDate || `Day ${i}`
-    });
-  }
-  return days;
-};
+const getItineraryDays = (trip) => buildTripItineraryDays(trip, formatAppDate);
 
-export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtpEnabled = false, userEmail = '', accountOwner }) {
+export default function TripPlanning({ token, selectedTripId, onSelectTrip, onStartTripMode, smtpEnabled = false, userEmail = '', accountOwner }) {
   // Dexie query
   // Consolidate all Dexie queries to avoid back-to-back renders (WebSocket flickering)
   const syncData = useLiveQuery(async () => {
@@ -382,6 +392,11 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
       profilePicture: accountOwner?.profilePicture !== undefined ? accountOwner.profilePicture : cachedProfilePicture
     };
   }, [accountOwner]);
+
+  const [, setDateFormatTick] = useState(0);
+  useEffect(() => {
+    return onDateFormatChange(() => setDateFormatTick(t => t + 1));
+  }, []);
 
   const locations = useMemo(() => rawLocations.filter(l => Number(l.is_archived) !== 1), [rawLocations]);
   const places = useMemo(() => rawPlaces.filter(p => Number(p.is_archived) !== 1), [rawPlaces]);
@@ -438,7 +453,9 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
             String(prev.id) === String(matched.id) &&
             prev.name === matched.name &&
             prev.start_date === matched.start_date &&
+            prev.end_date === matched.end_date &&
             prev.length === matched.length &&
+            prev.visited === matched.visited &&
             prev.notes === matched.notes &&
             prev.shared_permission === matched.shared_permission &&
             String(prev.start_address_id || '') === String(matched.start_address_id || '') &&
@@ -454,7 +471,20 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
     }
   }, [selectedTripId, trips]);
 
-  const handleTripCardClick = (t) => {
+  const pendingOpenTargetRef = useRef(null);
+
+  const handleTripCardClick = (t, openTarget = null) => {
+    pendingOpenTargetRef.current = openTarget && typeof openTarget === 'object' ? openTarget : null;
+    if (selectedTrip && t && String(selectedTrip.id) === String(t.id) && openTarget) {
+      const validTabs = ['overview', 'itinerary', 'reservations', 'budget', 'map', 'media'];
+      if (validTabs.includes(openTarget.tab)) {
+        setActiveTripTab(openTarget.tab);
+      }
+      if (openTarget.dayDate) {
+        setSelectedItineraryDay(openTarget.dayDate);
+      }
+      pendingOpenTargetRef.current = null;
+    }
     setSelectedTrip(t);
     if (onSelectTrip) {
       onSelectTrip(t);
@@ -474,25 +504,56 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
 
   // Trip Notes states
   const [showTripNoteModal, setShowTripNoteModal] = useState(false);
+  const [editingTripNoteId, setEditingTripNoteId] = useState(null);
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
+
+  const handleOpenAddTripNote = () => {
+    setEditingTripNoteId(null);
+    setNoteTitle('');
+    setNoteContent('');
+    setNoteCategory('General');
+    setShowTripNoteModal(true);
+  };
+
+  const handleStartEditTripNote = (note) => {
+    if (!note) return;
+    setEditingTripNoteId(note.id);
+    setNoteTitle(note.title || '');
+    setNoteContent(note.content || '');
+    setNoteCategory(note.category || 'General');
+    setShowTripNoteModal(true);
+  };
 
   const handleAddTripNote = async (e) => {
     e.preventDefault();
     if (!noteContent.trim() || !selectedTrip) return;
 
-    const newNote = {
-      id: generateUUID(),
-      trip_id: selectedTrip.id,
-      title: noteTitle.trim() || 'Trip Note',
-      content: noteContent.trim(),
-      category: noteCategory,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
+    if (editingTripNoteId) {
+      const existing = notesList.find(n => String(n.id) === String(editingTripNoteId));
+      const updatedNote = {
+        ...(existing || { id: editingTripNoteId, trip_id: selectedTrip.id }),
+        title: noteTitle.trim() || 'Trip Note',
+        content: noteContent.trim(),
+        category: noteCategory,
+        updated_at: new Date().toISOString()
+      };
+      await queueSyncAction('trip_notes', 'update', updatedNote);
+    } else {
+      const newNote = {
+        id: generateUUID(),
+        trip_id: selectedTrip.id,
+        title: noteTitle.trim() || 'Trip Note',
+        content: noteContent.trim(),
+        category: noteCategory,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
+      await queueSyncAction('trip_notes', 'insert', newNote);
+    }
 
-    await queueSyncAction('trip_notes', 'insert', newNote);
+    setEditingTripNoteId(null);
     setNoteTitle('');
     setNoteContent('');
     setNoteCategory('General');
@@ -551,6 +612,11 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   const [unmappedRecommendations, setUnmappedRecommendations] = useState([]);
 
   const itineraryDays = getItineraryDays(currentTrip);
+  const tripImmichAlbums = useMemo(() => {
+    if (!currentTrip) return [];
+    const notesObj = safeParseNotes(currentTrip.notes);
+    return Array.isArray(notesObj.immichAlbums) ? notesObj.immichAlbums : [];
+  }, [currentTrip]);
   const [showAddForm, setShowAddForm] = useState(false);
   const [showImportTripModal, setShowImportTripModal] = useState(false);
   const [exportingTripId, setExportingTripId] = useState(null);
@@ -561,7 +627,17 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   const [folderDropdownSearch, setFolderDropdownSearch] = useState('');
   const [isManualOrAi, setIsManualOrAi] = useState('manual');
   const [show3ColumnWorkspace, setShow3ColumnWorkspace] = useState(false);
-  const [showNavigationLines, setShowNavigationLines] = useState(false);
+  const [showGpsTrail, setShowGpsTrail] = useState(false);
+  const [gpsTrackPoints, setGpsTrackPoints] = useState([]);
+  const [loadingGpsTrail, setLoadingGpsTrail] = useState(false);
+  const [gpsTrailNotice, setGpsTrailNotice] = useState('');
+  const [tripGpsDistanceData, setTripGpsDistanceData] = useState(null);
+  const [loadingGpsDistance, setLoadingGpsDistance] = useState(false);
+  const [showFootprintModal, setShowFootprintModal] = useState(false);
+  const [footprintData, setFootprintData] = useState(null);
+  const [loadingFootprint, setLoadingFootprint] = useState(false);
+  const [showTripImmichModal, setShowTripImmichModal] = useState(false);
+  const [editingTripAlbum, setEditingTripAlbum] = useState(null);
   const [tripName, setTripName] = useState('');
   const [tripNotes, setTripNotes] = useState('');
   const [tripStartDate, setTripStartDate] = useState('');
@@ -624,6 +700,34 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   const [editTripLength, setEditTripLength] = useState(1);
   const [editTripStartAddressId, setEditTripStartAddressId] = useState('');
   const [editTripStopAddressId, setEditTripStopAddressId] = useState('');
+  const [shiftBookingsOnDateChange, setShiftBookingsOnDateChange] = useState(true);
+  const [tripToastMessage, setTripToastMessage] = useState('');
+  const tripToastTimerRef = useRef(null);
+
+  const showTripToast = useCallback((msg) => {
+    if (!msg) return;
+    setTripToastMessage(msg);
+    if (tripToastTimerRef.current) clearTimeout(tripToastTimerRef.current);
+    tripToastTimerRef.current = setTimeout(() => {
+      setTripToastMessage('');
+    }, 4500);
+  }, []);
+
+  useEffect(() => () => {
+    if (tripToastTimerRef.current) clearTimeout(tripToastTimerRef.current);
+  }, []);
+
+  const dateChangeImpact = useMemo(() => {
+    if (!isEditingTripMeta || !currentTrip) return null;
+    return previewTripDateChangeImpact({
+      oldTrip: currentTrip,
+      newStartDate: editTripStartDate || null,
+      newLength: Math.max(1, parseInt(editTripLength, 10) || 1),
+      tripItineraries: itineraries,
+      tripReservations: reservations,
+      tripExpenses: expenses
+    });
+  }, [isEditingTripMeta, currentTrip, editTripStartDate, editTripLength, itineraries, reservations, expenses]);
   const [showTravelersModal, setShowTravelersModal] = useState(false);
   const [travelerModalMode, setTravelerModalMode] = useState('split'); // 'split' | 'travelers'
   const [travelerSearch, setTravelerSearch] = useState('');
@@ -664,12 +768,14 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   };
 
   const startEditingTrip = () => {
-    if (!selectedTrip) return;
-    setEditTripName(selectedTrip.name);
-    setEditTripStartDate(selectedTrip.start_date || '');
-    setEditTripLength(selectedTrip.length || 1);
-    setEditTripStartAddressId(selectedTrip.start_address_id || '');
-    setEditTripStopAddressId(selectedTrip.stop_address_id || '');
+    const target = currentTrip || selectedTrip;
+    if (!target) return;
+    setEditTripName(target.name);
+    setEditTripStartDate(target.start_date || '');
+    setEditTripLength(target.length || 1);
+    setEditTripStartAddressId(target.start_address_id || '');
+    setEditTripStopAddressId(target.stop_address_id || '');
+    setShiftBookingsOnDateChange(true);
     setIsEditingTripMeta(true);
   };
 
@@ -1289,10 +1395,11 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   const [newTravelerName, setNewTravelerName] = useState('');
   const [newTravelerRelation, setNewTravelerRelation] = useState('Friend');
 
-  // Collapsible Sections, Focus Mode & Days for Specific Trip Plan Navigation
-  const [collapsedSections, setCollapsedSections] = useState({});
-  const [focusedSection, setFocusedSection] = useState(null);
+  // Hybrid Specific Trip Workspace Tabs & Day Selection
+  const [activeTripTab, setActiveTripTab] = useState('overview'); // 'overview' | 'itinerary' | 'reservations' | 'budget' | 'map' | 'media'
+  const [selectedItineraryDay, setSelectedItineraryDay] = useState(null);
   const [collapsedDays, setCollapsedDays] = useState({});
+  const [mainResDate, setMainResDate] = useState('');
 
   const [itinTargetDate, setItinTargetDate] = useState('');
   const [tripSearchQuery, setTripSearchQuery] = useState('');
@@ -1414,11 +1521,21 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   const [resetBackupSnapshot, setResetBackupSnapshot] = useState(null);
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [isResettingItinerary, setIsResettingItinerary] = useState(false);
+  const [showCoverPickerModal, setShowCoverPickerModal] = useState(false);
 
   // Close sub-modals or planner details on pressing Escape key
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape' && selectedTrip) {
+        try {
+          if (document.querySelector('[popover]:popover-open')) {
+            return;
+          }
+        } catch (_) {}
+        if (showCoverPickerModal) {
+          setShowCoverPickerModal(false);
+          return;
+        }
         if (showTravelersModal) {
           setShowTravelersModal(false);
           setTravelerSearch('');
@@ -1427,6 +1544,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
         }
         if (showTripNoteModal) {
           setShowTripNoteModal(false);
+          setEditingTripNoteId(null);
           return;
         }
         if (showTransitModal) {
@@ -1460,6 +1578,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     selectedTrip,
+    showCoverPickerModal,
     showTravelersModal,
     showTripNoteModal,
     showTransitModal,
@@ -1524,6 +1643,10 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
     return [...activePlaces].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   }, [places, stopFilterLocationIds, selectedTrip, currentTrip]);
 
+  const effectiveMapDay = (!show3ColumnWorkspace && activeTripTab === 'itinerary')
+    ? selectedItineraryDay
+    : selectedMapDay;
+
   const mapPoints = useMemo(() => {
     const activeTripObj = selectedTrip || currentTrip;
     if (!activeTripObj) return [];
@@ -1551,7 +1674,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
     const pointsList = [];
 
     itineraryDays.forEach((day, dIdx) => {
-      if (selectedMapDay && selectedMapDay !== day.date) return;
+      if (effectiveMapDay && effectiveMapDay !== day.date) return;
 
       const dayColor = getDayColor(dIdx);
       const dayLabelText = `D${dIdx + 1}`;
@@ -1684,13 +1807,12 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
         }
       }
 
-      // 3. Scheduled stops for the day
+      // 3. Scheduled stops for the day (chronological 1-based numbering + custom stop support)
       let currentDaySeq = 1;
       dayItems.forEach(item => {
-        const place = combinedPlaces.find(p => p.id === item.place_id);
-        if (place && (filterLocIds.length === 0 || !place.location_id || filterLocIds.includes(place.location_id))) {
-          const placeIdx = allPlacesSorted.findIndex(x => x.id === place.id);
-          const placeNum = placeIdx !== -1 ? placeIdx + 1 : (place.is_home ? '🏠' : currentDaySeq);
+        const place = resolveItineraryItemPlace(item, combinedPlaces);
+        if (place) {
+          const seqLabel = place.is_home ? '🏠' : currentDaySeq;
           const segKey = lastAddedPointId ? `${day.date}_${lastAddedPointId}_${place.id}` : null;
           const segMode = segKey && segmentTransport[segKey]?.mode ? segmentTransport[segKey].mode : 'drive';
           pointsList.push({
@@ -1699,7 +1821,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
             dayLabel: dayLabelText,
             color: dayColor,
             sequenceOrder: currentDaySeq,
-            sequenceLabel: placeNum,
+            sequenceLabel: seqLabel,
             date: day.date,
             transportMode: segMode
           });
@@ -1850,7 +1972,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
     });
 
     return pointsList;
-  }, [itineraries, combinedPlaces, selectedTrip, currentTrip, itineraryDays, stopFilterLocationIds, allPlacesSorted, selectedMapDay, userAddresses, findUserAddress]);
+  }, [itineraries, combinedPlaces, selectedTrip, currentTrip, itineraryDays, stopFilterLocationIds, effectiveMapDay, userAddresses, findUserAddress, locations]);
 
   // Base configurations and Trip configuration states
   const [baseCurrency, setBaseCurrency] = useState('USD');
@@ -1883,6 +2005,140 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   useEffect(() => {
     localStorage.setItem('tripModeActive', tripModeActive);
   }, [tripModeActive]);
+
+  const fetchTripGpsTracks = async (dayDate = null) => {
+    const currentTripObj = selectedTrip || activeTripObj;
+    if (!currentTripObj) return;
+    setLoadingGpsTrail(true);
+    setGpsTrailNotice('');
+    if (!currentTripObj.start_date || !currentTripObj.end_date) {
+      setLoadingGpsTrail(false);
+      setGpsTrackPoints([]);
+      setGpsTrailNotice('Please configure trip start and end dates to display OwnTracks GPS trails.');
+      return;
+    }
+    try {
+      const params = new URLSearchParams();
+      if (dayDate) {
+        params.set('date', dayDate);
+      } else {
+        if (currentTripObj.start_date) params.set('startDate', currentTripObj.start_date);
+        if (currentTripObj.end_date) params.set('endDate', currentTripObj.end_date);
+      }
+      const queryStr = params.toString();
+      const url = `/api/trips/${currentTripObj.id}/gps-tracks${queryStr ? `?${queryStr}` : ''}`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.points) {
+        setGpsTrackPoints(data.points);
+        if (data.points.length === 0) {
+          const scopeMsg = dayDate ? `Day (${formatAppDate(dayDate)})` : `trip dates (${formatAppDate(currentTripObj.start_date)} to ${formatAppDate(currentTripObj.end_date)})`;
+          setGpsTrailNotice(`No GPS logs found for ${scopeMsg}. If using OwnTracks, ensure tracking was active during these dates or sync your Recorder.`);
+        }
+      } else {
+        setGpsTrackPoints([]);
+        setGpsTrailNotice(data.error || 'Failed to retrieve GPS tracks for this trip.');
+      }
+    } catch (err) {
+      console.error('Failed to fetch trip GPS tracks:', err);
+      setGpsTrailNotice('Network error fetching GPS tracks.');
+    } finally {
+      setLoadingGpsTrail(false);
+    }
+  };
+
+  const gpsOffRouteStatus = useMemo(() => {
+    if (!showGpsTrail || !gpsTrackPoints || gpsTrackPoints.length === 0) {
+      return { isOffRoute: false, minDistanceKm: 0, centerDistanceKm: 0, gpsCount: 0, plannedCount: 0 };
+    }
+    return calculateGpsOffRouteStatus(mapPoints, gpsTrackPoints, 50);
+  }, [showGpsTrail, gpsTrackPoints, mapPoints]);
+
+
+  const fetchTripGpsDistance = async (tripOverride = null) => {
+    const currentTripObj = tripOverride || currentTrip || selectedTrip || activeTripObj;
+    if (!currentTripObj || !currentTripObj.start_date || !currentTripObj.end_date) {
+      setTripGpsDistanceData(null);
+      return;
+    }
+    setLoadingGpsDistance(true);
+    try {
+      const params = new URLSearchParams({
+        startDate: currentTripObj.start_date,
+        endDate: currentTripObj.end_date
+      });
+      const res = await fetch(`/api/trips/${currentTripObj.id}/owntracks-distance?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok && data.totalKm !== undefined) {
+        setTripGpsDistanceData(data);
+      }
+    } catch (err) {
+      console.warn('Failed to load trip GPS distance:', err);
+    } finally {
+      setLoadingGpsDistance(false);
+    }
+  };
+
+  useEffect(() => {
+    const targetTrip = currentTrip || selectedTrip;
+    if (targetTrip?.id && targetTrip?.start_date && targetTrip?.end_date) {
+      fetchTripGpsDistance(targetTrip);
+    } else {
+      setTripGpsDistanceData(null);
+    }
+  }, [currentTrip?.id, currentTrip?.start_date, currentTrip?.end_date, selectedTrip?.id, selectedTrip?.start_date, selectedTrip?.end_date]);
+
+  // Unified full-trip planned route distance (includes stay origin/return legs matching day cards)
+  const tripFullPlannedRouteDistanceKm = useMemo(() => computeTripPlannedDistanceKm({
+    trip: selectedTrip || currentTrip,
+    itineraryDays,
+    itineraries,
+    combinedPlaces,
+    locations,
+    distances,
+    getHaversine,
+    selectedDayDate: null
+  }), [selectedTrip, currentTrip, itineraryDays, itineraries, combinedPlaces, locations, distances, getHaversine]);
+
+  // Day-filtered planned route distance for the Full Map tab
+  const totalPlannedRouteDistanceKm = useMemo(() => computeTripPlannedDistanceKm({
+    trip: selectedTrip || currentTrip,
+    itineraryDays,
+    itineraries,
+    combinedPlaces,
+    locations,
+    distances,
+    getHaversine,
+    selectedDayDate: selectedMapDay || null
+  }), [selectedTrip, currentTrip, itineraryDays, itineraries, combinedPlaces, locations, distances, getHaversine, selectedMapDay]);
+
+  const handleOpenFootprintModal = async () => {
+    setShowFootprintModal(true);
+    setLoadingFootprint(true);
+    try {
+      const res = await fetch('/api/owntracks/footprint', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setFootprintData(data);
+      }
+    } catch (err) {
+      console.error('Failed to load travel footprint:', err);
+    } finally {
+      setLoadingFootprint(false);
+    }
+  };
+
+  useEffect(() => {
+    if (showGpsTrail && selectedTrip) {
+      fetchTripGpsTracks(effectiveMapDay);
+    }
+  }, [effectiveMapDay, selectedTrip, showGpsTrail]);
 
 
 
@@ -1934,28 +2190,23 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   }, [selectedTrip?.id, itineraries, combinedPlaces, fetchOSRMDistance]);
 
   useEffect(() => {
-    if (selectedTrip) {
-      const targetDate = selectedTrip.start_date || '';
+    const activeTripObj = currentTrip || selectedTrip;
+    if (activeTripObj) {
+      const targetDate = activeTripObj.start_date || '';
       setItinTargetDate(prev => (prev === targetDate ? prev : targetDate));
       
       try {
-        const notesObj = safeParseNotes(selectedTrip.notes);
-        const savedLocIds = safeParseArray(notesObj.locationIds);
-        const savedColIds = safeParseArray(notesObj.collectionIds);
-        
-        let locIdsToSet = [...savedLocIds];
-        if (savedColIds.length > 0) {
-          const colPlaces = places.filter(p => 
-            collections.some(col => 
-              safeIncludes(savedColIds, col.id) && 
-              safeIncludes(safeParseArray(col.place_ids), p.id)
-            )
-          );
-          const colLocIds = colPlaces.map(p => p.location_id);
-          locIdsToSet = [...new Set([...locIdsToSet, ...colLocIds])];
-        }
+        const locIdsToSet = resolveTripBankLocationIds({
+          trip: activeTripObj,
+          locations,
+          places,
+          collections,
+          tags,
+          entityTags,
+          itineraries
+        });
         setStopFilterLocationIds(prev => {
-          if (prev.length === locIdsToSet.length && prev.every((id, i) => id === locIdsToSet[i])) {
+          if (prev.length === locIdsToSet.length && prev.every((id, i) => String(id) === String(locIdsToSet[i]))) {
             return prev;
           }
           return locIdsToSet;
@@ -1967,7 +2218,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
       setItinTargetDate(prev => (prev === '' ? prev : ''));
       setStopFilterLocationIds(prev => (prev.length === 0 ? prev : []));
     }
-  }, [selectedTrip?.id, selectedTrip?.notes, selectedTrip?.start_date, places, collections]);
+  }, [currentTrip?.id, currentTrip?.notes, currentTrip?.start_date, selectedTrip?.id, selectedTrip?.notes, selectedTrip?.start_date, locations, places, collections, tags, entityTags, itineraries]);
 
   useEffect(() => {
     fetch('/api/auth/me', {
@@ -2048,17 +2299,25 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, smtp
   };
 
   const getAiPromptText = () => {
+    const resolvedColLocIds = [];
+    const resolvedColPlaceIds = [];
+    collections
+      .filter(col => safeIncludes(selectedCollectionsForAi, col.id))
+      .forEach(col => {
+        const res = resolveCollectionMembersForTrip(col, { locations, places, tags, entityTags });
+        resolvedColLocIds.push(...res.locationIds);
+        resolvedColPlaceIds.push(...res.placeIds);
+      });
+
+    const expandedLocIds = expandLocationIdsWithChildren([...selectedLocationsForAi, ...resolvedColLocIds], locations);
     const locLines = locations
-      .filter(l => selectedLocationsForAi.includes(l.id))
+      .filter(l => safeIncludes(expandedLocIds, l.id))
       .map((l, i) => `Location ${i + 1}: ${l.name} (Lat: ${l.latitude || 'N/A'}, Lon: ${l.longitude || 'N/A'}, Address: ${l.address || 'N/A'})`);
 
     const selectedPlacesList = places.filter(p => {
       if (isStayPlace(p)) return false;
-      const belongsToLoc = selectedLocationsForAi.includes(p.location_id);
-      const belongsToCol = collections.some(col => 
-        selectedCollectionsForAi.includes(col.id) && 
-        (typeof col.place_ids === 'string' ? JSON.parse(col.place_ids) : col.place_ids || []).includes(p.id)
-      );
+      const belongsToLoc = safeIncludes(expandedLocIds, p.location_id);
+      const belongsToCol = safeIncludes(resolvedColPlaceIds, p.id);
       return belongsToLoc || belongsToCol;
     });
 
@@ -2079,20 +2338,36 @@ ${placeLines.join('\n')}`;
   const getTripSelectedPlacesAndLocations = (activeTripObj) => {
     if (!activeTripObj) return { filterLocs: [], bankPlaces: [] };
     const parsedNotes = safeParseNotes(activeTripObj.notes);
-    const savedLocIds = safeParseArray(parsedNotes.locationIds);
     const savedColIds = safeParseArray(parsedNotes.collectionIds);
-    const dayLocValues = Object.values(parsedNotes.dayLocations || {}).flat().filter(Boolean);
+    const derivedLocIds = resolveTripBankLocationIds({
+      trip: activeTripObj,
+      locations,
+      places,
+      collections,
+      tags,
+      entityTags,
+      itineraries
+    });
 
-    const baseLocs = stopFilterLocationIds.length > 0 ? stopFilterLocationIds : savedLocIds;
-    const filterLocs = [...new Set([...baseLocs, ...dayLocValues])];
+    const filterLocs = expandLocationIdsWithChildren(
+      [...stopFilterLocationIds, ...derivedLocIds],
+      locations
+    );
+
+    const colPlaceIdSet = new Set();
+    if (savedColIds.length > 0) {
+      collections
+        .filter(col => safeIncludes(savedColIds, col.id))
+        .forEach(col => {
+          const { placeIds } = resolveCollectionMembersForTrip(col, { locations, places, tags, entityTags });
+          placeIds.forEach(pid => colPlaceIdSet.add(String(pid)));
+        });
+    }
 
     const bankPlaces = places.filter(p => {
       if (p.is_folder === 1 || isStayPlace(p)) return false;
       const inSelectedLoc = filterLocs.length > 0 && safeIncludes(filterLocs, p.location_id);
-      const inSelectedCol = savedColIds.length > 0 && collections.some(col =>
-        safeIncludes(savedColIds, col.id) &&
-        safeIncludes(safeParseArray(col.place_ids), p.id)
-      );
+      const inSelectedCol = colPlaceIdSet.has(String(p.id));
       return inSelectedLoc || inSelectedCol;
     });
 
@@ -2592,17 +2867,16 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       if (onSelectTrip) onSelectTrip(updatedTrip);
     }
 
-    let locIdsToSet = [...selectedLocationsForAi];
+    const colLocIds = [];
     if (selectedCollectionsForAi.length > 0) {
-      const colPlaces = places.filter(p => 
-        collections.some(col => 
-          selectedCollectionsForAi.includes(col.id) && 
-          (typeof col.place_ids === 'string' ? JSON.parse(col.place_ids) : col.place_ids || []).includes(p.id)
-        )
-      );
-      const colLocIds = colPlaces.map(p => p.location_id);
-      locIdsToSet = [...new Set([...locIdsToSet, ...colLocIds])];
+      collections
+        .filter(col => safeIncludes(selectedCollectionsForAi, col.id))
+        .forEach(col => {
+          const { locationIds } = resolveCollectionMembersForTrip(col, { locations, places, tags, entityTags });
+          colLocIds.push(...locationIds);
+        });
     }
+    const locIdsToSet = expandLocationIdsWithChildren([...selectedLocationsForAi, ...colLocIds], locations);
     setStopFilterLocationIds(locIdsToSet);
 
     setShowAddForm(false);
@@ -2645,15 +2919,22 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       };
       await queueSyncAction('trips', 'update', updatedTrip);
 
-      const locNames = locations.filter(l => selectedLocationsForAi.includes(l.id)).map(l => l.name);
-      const colNames = collections.filter(c => selectedCollectionsForAi.includes(c.id)).map(c => c.name);
+      const resolvedColLocIds = [];
+      const resolvedColPlaceIds = [];
+      collections
+        .filter(col => safeIncludes(selectedCollectionsForAi, col.id))
+        .forEach(col => {
+          const res = resolveCollectionMembersForTrip(col, { locations, places, tags, entityTags });
+          resolvedColLocIds.push(...res.locationIds);
+          resolvedColPlaceIds.push(...res.placeIds);
+        });
+      const expandedLocIds = expandLocationIdsWithChildren([...selectedLocationsForAi, ...resolvedColLocIds], locations);
+      const locNames = locations.filter(l => safeIncludes(expandedLocIds, l.id)).map(l => l.name);
+      const colNames = collections.filter(c => safeIncludes(selectedCollectionsForAi, c.id)).map(c => c.name);
 
       const selectedPlacesList = places.filter(p => {
-        const belongsToLoc = selectedLocationsForAi.includes(p.location_id);
-        const belongsToCol = collections.some(col => 
-          selectedCollectionsForAi.includes(col.id) && 
-          (typeof col.place_ids === 'string' ? JSON.parse(col.place_ids) : col.place_ids || []).includes(p.id)
-        );
+        const belongsToLoc = safeIncludes(expandedLocIds, p.location_id);
+        const belongsToCol = safeIncludes(resolvedColPlaceIds, p.id);
         return belongsToLoc || belongsToCol;
       }).map(p => ({
         name: p.name,
@@ -2740,18 +3021,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       }
       setUnmappedRecommendations(unmappedList);
       
-      let locIdsToSet = [...selectedLocationsForAi];
-      if (selectedCollectionsForAi.length > 0) {
-        const colPlaces = places.filter(p => 
-          collections.some(col => 
-            selectedCollectionsForAi.includes(col.id) && 
-            (typeof col.place_ids === 'string' ? JSON.parse(col.place_ids) : col.place_ids || []).includes(p.id)
-          )
-        );
-        const colLocIds = colPlaces.map(p => p.location_id);
-        locIdsToSet = [...new Set([...locIdsToSet, ...colLocIds])];
-      }
-      setStopFilterLocationIds(locIdsToSet);
+      setStopFilterLocationIds(expandedLocIds);
 
       setTripName('');
       setTripStartDate('');
@@ -3502,7 +3772,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         const tripRes = reservations.filter(r => r.trip_id === activeTrip.id);
         const resRows = tripRes.length === 0
           ? '<p style="color:#64748b;font-size:14px;">No reservations attached.</p>'
-          : `<ul style="margin:0;padding-left:20px;font-size:14px;">${tripRes.map(r => `<li><b>[${r.type}] ${r.title}</b> ${r.date ? `(${r.date})` : ''} ${r.details ? `— ${r.details}` : ''}</li>`).join('')}</ul>`;
+          : `<ul style="margin:0;padding-left:20px;font-size:14px;">${tripRes.map(r => `<li><b>[${r.type}] ${r.title}</b> ${r.date ? `(${formatAppDate(r.date)})` : ''} ${r.details ? `— ${r.details}` : ''}</li>`).join('')}</ul>`;
         sectionsHtmlParts.push(`
           <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;">
             <h3 style="margin:0 0 8px 0;color:#1e293b;">🎟️ Trip Reservations</h3>
@@ -3516,7 +3786,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           ? '<p style="color:#64748b;font-size:14px;">No expenses recorded.</p>'
           : `<table style="width:100%;border-collapse:collapse;font-size:13px;">
               <thead><tr style="border-bottom:1px solid #cbd5e1;text-align:left;"><th style="padding:6px;">Date</th><th style="padding:6px;">Category</th><th style="padding:6px;">Notes</th><th style="padding:6px;">Amount</th><th style="padding:6px;">Paid By</th></tr></thead>
-              <tbody>${tripExpensesList.map(e => `<tr style="border-bottom:1px solid #f1f5f9;"><td style="padding:6px;">${e.date || ''}</td><td style="padding:6px;">${e.category || ''}</td><td style="padding:6px;">${e.notes || ''}</td><td style="padding:6px;font-weight:bold;">${e.amount} ${e.currency}</td><td style="padding:6px;">${getMemberName(e.paid_by, true)}</td></tr>`).join('')}</tbody>
+              <tbody>${tripExpensesList.map(e => `<tr style="border-bottom:1px solid #f1f5f9;"><td style="padding:6px;">${e.date ? formatAppDate(e.date) : ''}</td><td style="padding:6px;">${e.category || ''}</td><td style="padding:6px;">${e.notes || ''}</td><td style="padding:6px;font-weight:bold;">${e.amount} ${e.currency}</td><td style="padding:6px;">${getMemberName(e.paid_by, true)}</td></tr>`).join('')}</tbody>
             </table>`;
         let splitHtml = '';
         if (printOptExpenseSplit && expenseSplitSummary.settlements.length > 0) {
@@ -3734,6 +4004,100 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     }
   };
 
+  const handleSaveTripImmichAlbum = async (albumData, targetLocationIds = []) => {
+    const activeTrip = selectedTrip || currentTrip;
+    if (!activeTrip) return;
+
+    const notesObj = safeParseNotes(activeTrip.notes);
+    const existingAlbums = Array.isArray(notesObj.immichAlbums) ? [...notesObj.immichAlbums] : [];
+
+    const existingIdx = existingAlbums.findIndex(a => a.id === albumData.id);
+    if (existingIdx >= 0) {
+      existingAlbums[existingIdx] = albumData;
+    } else {
+      existingAlbums.push(albumData);
+    }
+    notesObj.immichAlbums = existingAlbums;
+
+    const updatedTrip = {
+      ...activeTrip,
+      notes: JSON.stringify(notesObj)
+    };
+
+    // 1. Update trip in Dexie and queue sync
+    await db.trips.update(activeTrip.id, updatedTrip);
+    await queueSyncAction('trips', 'update', updatedTrip);
+    setSelectedTrip(updatedTrip);
+
+    // 2. Associate with target locations non-destructively
+    if (Array.isArray(targetLocationIds) && targetLocationIds.length > 0) {
+      const newVisit = {
+        id: albumData.immichAlbumId || albumData.id,
+        isManual: !albumData.immichAlbumId,
+        startDate: albumData.startDate || activeTrip.start_date || null,
+        endDate: albumData.endDate || activeTrip.end_date || null,
+        albumLink: albumData.albumLink || null,
+        albumName: albumData.albumName || activeTrip.name || 'Immich Album'
+      };
+
+      for (const locId of targetLocationIds) {
+        const loc = locations.find(l => String(l.id) === String(locId));
+        if (loc) {
+          const currentVisits = getVisits(loc);
+          const updatedVisits = appendVisitWithoutDuplicates(currentVisits, newVisit);
+          const updatedLoc = {
+            ...loc,
+            immich_album_id: JSON.stringify(updatedVisits),
+            visited: 1
+          };
+          await db.locations.update(loc.id, { immich_album_id: JSON.stringify(updatedVisits), visited: 1 });
+          await queueSyncAction('locations', 'update', updatedLoc);
+        }
+      }
+    }
+  };
+
+  const handleUnlinkTripImmichAlbum = async (album) => {
+    const activeTrip = selectedTrip || currentTrip;
+    if (!activeTrip || !album) return;
+
+    const confirmUnlink = window.confirm(`Unlink "${album.albumName}" from this trip?`);
+    if (!confirmUnlink) return;
+
+    const shouldRemoveFromLocs = window.confirm(
+      `Would you also like to remove this album visit from associated destinations in your Locations library?\n\n• Click OK to remove from associated locations.\n• Click Cancel to keep the album on your locations and only remove it from this trip.`
+    );
+
+    const notesObj = safeParseNotes(activeTrip.notes);
+    const existingAlbums = Array.isArray(notesObj.immichAlbums) ? notesObj.immichAlbums : [];
+    notesObj.immichAlbums = existingAlbums.filter(a => a.id !== album.id);
+
+    const updatedTrip = {
+      ...activeTrip,
+      notes: JSON.stringify(notesObj)
+    };
+
+    await db.trips.update(activeTrip.id, updatedTrip);
+    await queueSyncAction('trips', 'update', updatedTrip);
+    setSelectedTrip(updatedTrip);
+
+    if (shouldRemoveFromLocs && Array.isArray(album.associatedLocationIds)) {
+      for (const locId of album.associatedLocationIds) {
+        const loc = locations.find(l => String(l.id) === String(locId));
+        if (loc) {
+          const currentVisits = getVisits(loc);
+          const updatedVisits = removeVisitByIdOrLink(currentVisits, album.immichAlbumId || album.id, album.albumLink);
+          const updatedLoc = {
+            ...loc,
+            immich_album_id: updatedVisits.length > 0 ? JSON.stringify(updatedVisits) : null
+          };
+          await db.locations.update(loc.id, { immich_album_id: updatedLoc.immich_album_id });
+          await queueSyncAction('locations', 'update', updatedLoc);
+        }
+      }
+    }
+  };
+
   // Add inline reservation for a specific date
   const handleAddInlineReservation = async (e, date) => {
     e.preventDefault();
@@ -3843,14 +4207,27 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       }
     }
 
+    const assocDate = mainResDate || document.getElementById('main-res-date-select')?.value || '';
+
     if (editingReservationId) {
       const existingRes = reservations.find(r => r.id === editingReservationId);
       if (existingRes) {
+        const prevDetails = safeParseDetails(existingRes.details);
+        const updatedDetailsObj = {
+          ...prevDetails,
+          notes: mainResDetails,
+          isMainTripStart: true
+        };
+        if (assocDate) {
+          updatedDetailsObj.date = assocDate;
+        } else {
+          delete updatedDetailsObj.date;
+        }
         const updatedRes = {
           ...existingRes,
           type: mainResType.toLowerCase(),
           title: mainResTitle,
-          details: JSON.stringify({ notes: mainResDetails, isMainTripStart: true }),
+          details: JSON.stringify(updatedDetailsObj),
           file_path: fileUrl || existingRes.file_path,
           local_file_data: localFileData || existingRes.local_file_data
         };
@@ -3876,7 +4253,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               amount: parsedCost,
               category: expCategoryVal,
               notes: `Cost for departure/arrival: ${mainResTitle}`,
-              date: document.getElementById('main-res-date-select')?.value || selectedTrip.start_date || new Date().toISOString().split('T')[0]
+              date: assocDate || selectedTrip.start_date || new Date().toISOString().split('T')[0]
             };
             await queueSyncAction('expenses', 'update', updatedExp);
           } else {
@@ -3886,7 +4263,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           const newExp = {
             id: generateUUID(),
             trip_id: selectedTrip.id,
-            date: document.getElementById('main-res-date-select')?.value || selectedTrip.start_date || new Date().toISOString().split('T')[0],
+            date: assocDate || selectedTrip.start_date || new Date().toISOString().split('T')[0],
             amount: parsedCost,
             currency: baseCurrency,
             category: expCategoryVal,
@@ -3899,12 +4276,14 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         }
       }
     } else {
+      const detailsObj = { notes: mainResDetails, isMainTripStart: true };
+      if (assocDate) detailsObj.date = assocDate;
       const newRes = {
         id: generateUUID(),
         trip_id: selectedTrip.id,
         type: mainResType.toLowerCase(),
         title: mainResTitle,
-        details: JSON.stringify({ notes: mainResDetails, isMainTripStart: true }),
+        details: JSON.stringify(detailsObj),
         file_path: fileUrl,
         local_file_data: localFileData
       };
@@ -3926,7 +4305,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         const newExp = {
           id: generateUUID(),
           trip_id: selectedTrip.id,
-          date: document.getElementById('main-res-date-select')?.value || selectedTrip.start_date || new Date().toISOString().split('T')[0],
+          date: assocDate || selectedTrip.start_date || new Date().toISOString().split('T')[0],
           amount: parsedCost,
           currency: baseCurrency,
           category: expCategoryVal,
@@ -3943,6 +4322,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     setMainResTitle('');
     setMainResDetails('');
     setMainResCost('');
+    setMainResDate('');
     setMainResFile(null);
     setEditingReservationId(null);
     setShowMainTravelForm(false);
@@ -3995,6 +4375,57 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         await queueSyncAction('trips', 'update', updatedTrip);
       }
     }
+  };
+
+  // Pin this trip as Active (never unpinning if already active) and launch Offline Trip Mode
+  const handleLaunchTripModeForTrip = async (tripId) => {
+    const targetTrip = trips.find(t => String(t.id) === String(tripId));
+    const targetIsReadOnly = targetTrip?.shared_permission === 'view';
+    if (!targetIsReadOnly && tripId) {
+      for (const t of trips) {
+        if (t.shared_permission === 'view') continue;
+        const notesObj = safeParseNotes(t.notes);
+        const shouldBeActive = String(t.id) === String(tripId);
+        if (Boolean(notesObj.isActive) !== shouldBeActive) {
+          await queueSyncAction('trips', 'update', {
+            ...t,
+            notes: JSON.stringify({ ...notesObj, isActive: shouldBeActive })
+          });
+        }
+      }
+    }
+    if (typeof onStartTripMode === 'function') {
+      onStartTripMode(tripId);
+    }
+  };
+
+  // Update or reset the selected trip's custom cover photo & vertical focal position inside trips.notes JSON
+  const handleUpdateTripCover = async (coverImage, coverPosition = 'center') => {
+    if (!currentTrip || isReadOnlyTrip) return;
+    const notesObj = safeParseNotes(currentTrip.notes);
+    const updatedNotes = { ...notesObj };
+    if (coverImage && String(coverImage).trim()) {
+      updatedNotes.coverImage = String(coverImage).trim();
+      updatedNotes.coverPosition = ['top', 'center', 'bottom'].includes(coverPosition) ? coverPosition : 'center';
+    } else {
+      delete updatedNotes.coverImage;
+      delete updatedNotes.coverPosition;
+    }
+    const updatedTrip = {
+      ...currentTrip,
+      notes: JSON.stringify(updatedNotes)
+    };
+    await queueSyncAction('trips', 'update', updatedTrip);
+    setSelectedTrip(updatedTrip);
+  };
+
+  // Update trip-specific stop notes inline from the Chronological Itinerary
+  const handleUpdateItineraryItemNote = async (itemObj, newNotes) => {
+    if (!itemObj?.id) return;
+    await queueSyncAction('itinerary_items', 'update', {
+      ...itemObj,
+      notes: newNotes || ''
+    });
   };
 
   // Centralized robust move for Itinerary items (Up/Down and Drag-and-Drop)
@@ -4112,13 +4543,10 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     setEditingReservationId(res.id);
     setMainResType(res.type.charAt(0).toUpperCase() + res.type.slice(1));
     setMainResTitle(res.title);
-    
-    let notes = '';
-    try {
-      const details = typeof res.details === 'string' ? JSON.parse(res.details) : res.details || {};
-      notes = details.notes || '';
-    } catch (e) {}
-    setMainResDetails(notes);
+
+    const details = safeParseDetails(res.details);
+    setMainResDetails(details.notes || '');
+    setMainResDate(details.date || '');
 
     const associatedExp = expenses.find(e => e.reservation_id === res.id);
     setMainResCost(associatedExp ? associatedExp.amount.toString() : '');
@@ -4359,7 +4787,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
 
   const formatStartDate = (date) => {
     if (!date || date === 'null' || date === 'undefined') return 'No Date Set';
-    return date;
+    return formatAppDate(date);
   };
 
   // Budget calculations
@@ -4519,8 +4947,33 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     setExpIsSplit(tripSplitConfig.splitCount > 1);
     setExpPaidBy('self');
     setExpForMember(null);
-    setFocusedSection(null);
   }, [selectedTrip?.id, tripSplitConfig.splitCount]);
+
+  // Reset Hybrid Trip Workspace to Overview + Day 1 when switching trips (respecting Spotlight deep-link targets)
+  useEffect(() => {
+    if (!selectedTrip?.id) return;
+    const pendingTarget = pendingOpenTargetRef.current;
+    pendingOpenTargetRef.current = null;
+    const days = getItineraryDays(selectedTrip);
+    setSelectedMapDay(null);
+    if (pendingTarget && typeof pendingTarget === 'object') {
+      const validTabs = ['overview', 'itinerary', 'reservations', 'budget', 'map', 'media'];
+      setActiveTripTab(validTabs.includes(pendingTarget.tab) ? pendingTarget.tab : 'overview');
+      const matchedDay = pendingTarget.dayDate
+        ? days.find(d => d.date === pendingTarget.dayDate || d.label === pendingTarget.dayDate)
+        : null;
+      setSelectedItineraryDay(matchedDay?.date || days[0]?.date || null);
+      if (pendingTarget.quickAction === 'album') {
+        setEditingTripAlbum(null);
+        setShowTripImmichModal(true);
+      } else if (pendingTarget.quickAction === 'note') {
+        handleOpenAddTripNote();
+      }
+      return;
+    }
+    setActiveTripTab('overview');
+    setSelectedItineraryDay(days[0]?.date || null);
+  }, [selectedTrip?.id]);
 
   // Expense Split & Settlement Calculation (including 100% Paid-for-Someone-Else reimbursements)
   const expenseSplitSummary = useMemo(() => {
@@ -5059,14 +5512,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     window.URL.revokeObjectURL(url);
   };
 
-  // Specific Trip Plan Navigation & Collapse Helpers
-  const toggleSectionCollapse = (sectionKey) => {
-    setCollapsedSections(prev => ({
-      ...prev,
-      [sectionKey]: !prev[sectionKey]
-    }));
-  };
-
+  // Specific Trip Plan Tab & Day Navigation Helpers
   const scrollElementInTripOverlay = (el) => {
     if (!el) return;
     const container = el.closest('.trip-details-overlay') || document.querySelector('.trip-details-overlay');
@@ -5093,25 +5539,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     window.scrollTo({ top: Math.max(0, targetWindowY), behavior: 'smooth' });
   };
 
-  const scrollToTripSection = (sectionIdOrKey, maybeSectionKey) => {
-    const sectionKey = maybeSectionKey || String(sectionIdOrKey).replace(/^trip-section-/, '');
-    const targetId = String(sectionIdOrKey).startsWith('trip-section-')
-      ? sectionIdOrKey
-      : `trip-section-${sectionKey}`;
-
-    setCollapsedSections(prev => ({
-      ...prev,
-      [sectionKey]: false
-    }));
-    if (focusedSection) {
-      setFocusedSection(sectionKey);
-    }
-    setTimeout(() => {
-      const el = document.getElementById(targetId);
-      scrollElementInTripOverlay(el);
-    }, 50);
-  };
-
   const toggleDayCollapse = (dateStr) => {
     setCollapsedDays(prev => ({
       ...prev,
@@ -5119,21 +5546,19 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     }));
   };
 
-  const scrollToItineraryDay = (dateStr) => {
-    setCollapsedSections(prev => ({ ...prev, itinerary: false }));
-    setCollapsedDays(prev => ({ ...prev, [dateStr]: false }));
-    if (focusedSection && focusedSection !== 'itinerary') {
-      setFocusedSection('itinerary');
+  const handleJumpToItineraryDay = (dateStr) => {
+    setSelectedItineraryDay(dateStr || null);
+    if (dateStr) {
+      setCollapsedDays(prev => ({ ...prev, [dateStr]: false }));
     }
-    setTimeout(() => {
-      const el = document.getElementById(`trip-day-${dateStr}`);
-      scrollElementInTripOverlay(el);
-    }, 60);
+    setActiveTripTab('itinerary');
   };
 
-  const areAllDaysCollapsed = itineraryDays.length > 0 && itineraryDays.every(d => collapsedDays[d.date]);
-  const toggleAllDaysCollapse = () => {
-    if (areAllDaysCollapsed) {
+  const toggleAllDaysCollapse = (shouldCollapse) => {
+    const collapseTarget = typeof shouldCollapse === 'boolean'
+      ? shouldCollapse
+      : !(itineraryDays.length > 0 && itineraryDays.every(d => collapsedDays[d.date]));
+    if (!collapseTarget) {
       setCollapsedDays({});
     } else {
       const next = {};
@@ -5171,154 +5596,72 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
   const totalGroupBudget = expenseSplitSummary.totalAllExpenses;
   const budgetPercentage = plannedBudget > 0 ? (actualBudget / plannedBudget) * 100 : 0;
 
-  const filteredTrips = trips.filter(trip => {
-    const matchesSearch = trip.name.toLowerCase().includes(tripSearchQuery.toLowerCase()) ||
-      (trip.notes && trip.notes.toLowerCase().includes(tripSearchQuery.toLowerCase()));
+  const currentTripCoverPhoto = useMemo(() => {
+    if (!currentTrip) return null;
+    return resolveTripCoverPhoto({
+      trip: currentTrip,
+      itineraries,
+      locations,
+      places: combinedPlaces,
+      photos
+    });
+  }, [currentTrip, itineraries, locations, combinedPlaces, photos]);
 
-    let matchesStatus = true;
-    if (tripFilterStatus === 'completed') {
-      matchesStatus = trip.visited === 1;
-    } else if (tripFilterStatus === 'planned') {
-      matchesStatus = trip.visited !== 1;
-    }
+  const currentTripCandidatePhotos = useMemo(() => {
+    if (!currentTrip) return [];
+    return collectTripCandidatePhotos({
+      trip: currentTrip,
+      itineraries,
+      locations,
+      places: combinedPlaces,
+      photos
+    });
+  }, [currentTrip, itineraries, locations, combinedPlaces, photos]);
 
-    return matchesSearch && matchesStatus;
-  });
+  const currentTripDestinationNames = useMemo(() => {
+    if (!currentTrip) return [];
+    return getTripDestinationNames({
+      trip: currentTrip,
+      itineraries,
+      locations,
+      places: combinedPlaces
+    });
+  }, [currentTrip, itineraries, locations, combinedPlaces]);
 
   const isFullPageTripOpen = Boolean(selectedTrip && !showAddForm && !show3ColumnWorkspace);
 
   return (
-    <div className={isFullPageTripOpen ? "container container-full-trip" : "container"}>
+    <div className={isFullPageTripOpen ? "container container-full-trip" : (!showAddForm ? "container container-wide-shell" : "container")}>
       <div className={selectedTrip ? "no-print" : ""} style={{ display: isFullPageTripOpen ? 'none' : undefined }}>
-      <div className="page-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <h2 style={{ margin: 0 }}>Trip Planner</h2>
-          {(() => {
-            const isUsingGmaps = typeof window !== 'undefined' && 
-              window.google && 
-              window.google.maps && 
-              localStorage.getItem('google_maps_api_key') && 
-              localStorage.getItem('google_maps_enabled') !== 'false';
-            return (
-              <div 
-                title={isUsingGmaps ? "Using Google Maps Distance Matrix API for travel routes" : "Using OpenStreetMap (OSRM) API for travel routes"}
-                style={{ 
-                  display: 'flex', 
-                  alignItems: 'center', 
-                  padding: '4px', 
-                  borderRadius: '50%', 
-                  border: '1px solid var(--border-glass)',
-                  background: isUsingGmaps ? 'rgba(34, 197, 94, 0.15)' : 'rgba(249, 115, 22, 0.15)',
-                  cursor: 'help'
-                }}
-              >
-                <img 
-                  src={isUsingGmaps ? "/gmaps.png" : "/osm.png"} 
-                  style={{ width: 18, height: 18, objectFit: 'contain' }} 
-                  alt={isUsingGmaps ? "GMaps" : "OSM"} 
-                />
-              </div>
-            );
-          })()}
-        </div>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <button 
-            className="btn btn-secondary" 
-            onClick={() => setShowImportTripModal(true)} 
-            style={{ width: 'auto', padding: '10px 14px', display: 'flex', alignItems: 'center', gap: '8px' }}
-            title="Import a Trip Plan (.json)"
-          >
-            <Upload size={18} style={{ margin: 0 }} />
-            <span className="desktop-only-text">Import Trip</span>
-          </button>
-          <button className="btn btn-primary" onClick={() => setShowAddForm(true)} style={{ width: 'auto', padding: '10px 14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Compass size={18} style={{ margin: 0 }} />
-            <span className="desktop-only-text">Plan New Trip</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Search and Filter Row */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', marginBottom: '24px', flexWrap: 'wrap' }}>
-        <div style={{ flex: '1 1 300px' }}>
-          <input
-            type="text"
-            className="form-control"
-            placeholder="Search trips by name or notes..."
-            value={tripSearchQuery}
-            onChange={(e) => setTripSearchQuery(e.target.value)}
-            style={{ height: '38px', padding: '8px 16px', background: 'rgba(255, 255, 255, 0.05)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-sm)', color: '#fff' }}
-          />
-        </div>
-        <div style={{ display: 'flex', gap: '8px', background: 'rgba(255, 255, 255, 0.03)', padding: '4px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-glass)' }}>
-          <button
-            onClick={() => setTripFilterStatus('all')}
-            style={{
-              padding: '6px 12px',
-              fontSize: '0.85rem',
-              borderRadius: '4px',
-              border: 'none',
-              cursor: 'pointer',
-              background: tripFilterStatus === 'all' ? 'var(--accent-primary)' : 'transparent',
-              color: tripFilterStatus === 'all' ? '#000' : 'var(--text-secondary)',
-              fontWeight: 600,
-              transition: 'all 0.2s'
-            }}
-          >
-            All
-          </button>
-          <button
-            onClick={() => setTripFilterStatus('planned')}
-            style={{
-              padding: '6px 12px',
-              fontSize: '0.85rem',
-              borderRadius: '4px',
-              border: 'none',
-              cursor: 'pointer',
-              background: tripFilterStatus === 'planned' ? 'var(--accent-primary)' : 'transparent',
-              color: tripFilterStatus === 'planned' ? '#000' : 'var(--text-secondary)',
-              fontWeight: 600,
-              transition: 'all 0.2s'
-            }}
-          >
-            Planned
-          </button>
-          <button
-            onClick={() => setTripFilterStatus('completed')}
-            style={{
-              padding: '6px 12px',
-              fontSize: '0.85rem',
-              borderRadius: '4px',
-              border: 'none',
-              cursor: 'pointer',
-              background: tripFilterStatus === 'completed' ? 'var(--accent-primary)' : 'transparent',
-              color: tripFilterStatus === 'completed' ? '#000' : 'var(--text-secondary)',
-              fontWeight: 600,
-              transition: 'all 0.2s'
-            }}
-          >
-            Completed
-          </button>
-        </div>
-      </div>
-
-      {trips.length === 0 && !showAddForm && (
-        <div className="empty-state">
-          <Calendar size={48} className="empty-state-icon" />
-          <h3>No Planned Trips</h3>
-          <p>Create a trip itinerary, log travel reservations, and plan your budget limits before departing.</p>
-          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap', marginTop: '16px' }}>
-            <button className="btn btn-primary" onClick={() => setShowAddForm(true)} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Compass size={18} />
-              <span>Plan New Trip</span>
-            </button>
-            <button className="btn btn-secondary" onClick={() => setShowImportTripModal(true)} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Upload size={18} />
-              <span>Import Trip</span>
-            </button>
-          </div>
-        </div>
-      )}
+        <TripsDashboardView
+          trips={trips}
+          itineraries={itineraries}
+          reservations={reservations}
+          expenses={expenses}
+          rates={rates}
+          tripNotes={notesList}
+          baseCurrency={baseCurrency}
+          locations={locations}
+          places={combinedPlaces}
+          photos={photos}
+          people={people}
+          ownerProfile={ownerProfile}
+          token={token}
+          activeTripId={activeTripId}
+          tripSearchQuery={tripSearchQuery}
+          setTripSearchQuery={setTripSearchQuery}
+          tripFilterStatus={tripFilterStatus}
+          setTripFilterStatus={setTripFilterStatus}
+          formatStartDate={formatStartDate}
+          getTripIsInternational={getTripIsInternational}
+          getTripNotesDescription={getTripNotesDescription}
+          onSelectTrip={handleTripCardClick}
+          onToggleActiveTrip={handleToggleActiveTrip}
+          onStartTripMode={onStartTripMode ? handleLaunchTripModeForTrip : undefined}
+          onPlanNewTrip={() => setShowAddForm(true)}
+          onImportTrip={() => setShowImportTripModal(true)}
+          onOpenFootprint={handleOpenFootprintModal}
+        />
 
       {/* Add Trip Dialog */}
       {showAddForm && (
@@ -5947,74 +6290,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           </div>
         </div>
       )}
-
-      {filteredTrips.length === 0 && !showAddForm && (
-        <div className="empty-state">
-          <Calendar size={48} className="empty-state-icon" />
-          <h3>No Matching Trips</h3>
-          <p>Try adjusting your search query or status filter.</p>
-        </div>
-      )}
-
-      {/* Grid of Trips */}
-      <div className="grid">
-        {filteredTrips.map(trip => (
-          <div key={trip.id} className="card" onClick={() => handleTripCardClick(trip)} style={{ minHeight: '180px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-            <div className="card-content" style={{ flexGrow: 1 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px' }}>
-                <h3 style={{ margin: 0 }}>{trip.name}</h3>
-                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                  {trip.shared_permission && trip.shared_permission !== 'owner' && (
-                    <span className="tag-badge" style={{ background: 'rgba(6, 182, 212, 0.16)', color: 'var(--accent-secondary)', border: '1px solid rgba(6, 182, 212, 0.35)' }}>
-                      🤝 {trip.shared_permission === 'edit' ? 'Co-Editor' : 'View-Only'}
-                    </span>
-                  )}
-                  {(!trip.shared_permission || trip.shared_permission === 'owner') && Array.isArray(trip.collaborators) && trip.collaborators.length > 0 && (
-                    <span className="tag-badge" style={{ background: 'rgba(139, 92, 246, 0.16)', color: 'var(--accent-primary-hover)', border: '1px solid rgba(139, 92, 246, 0.35)' }}>
-                      👥 Shared ({trip.collaborators.length})
-                    </span>
-                  )}
-                  <span className={`tag-badge ${trip.visited === 1 ? 'visited' : ''}`} style={{ background: trip.visited === 1 ? 'var(--success-glow)' : 'rgba(255,255,255,0.05)', color: trip.visited === 1 ? 'var(--success)' : 'var(--text-secondary)' }}>
-                    {trip.visited === 1 ? 'Completed' : 'Planned'}
-                  </span>
-                </div>
-              </div>
-              {trip.shared_permission && trip.shared_permission !== 'owner' && (
-                <div style={{ fontSize: '0.75rem', color: 'var(--accent-secondary)', marginTop: '4px' }}>
-                  Shared by @{trip.owner_display_name || trip.owner_username || 'user'}
-                </div>
-              )}
-              <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '8px' }}>
-                📅 {formatStartDate(trip.start_date)} ({trip.length || 1} {trip.length === 1 ? 'day' : 'days'})
-              </p>
-              {getTripNotesDescription(trip) && <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '12px' }}>{getTripNotesDescription(trip).substring(0, 80)}...</p>}
-            </div>
-            <div style={{ padding: '0 16px 16px 16px', borderTop: '1px solid var(--border-glass)' }}>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleToggleActiveTrip(trip.id);
-                }}
-                className={`btn ${activeTripId.toString() === trip.id.toString() ? 'btn-primary active-trip-btn' : 'btn-secondary'}`}
-                style={{ 
-                  marginTop: '10px', 
-                  padding: '6px 14px', 
-                  fontSize: '0.75rem', 
-                  width: 'auto',
-                  fontWeight: 600,
-                  borderRadius: '20px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  boxShadow: activeTripId.toString() === trip.id.toString() ? '0 2px 10px var(--accent-primary-glow)' : 'none'
-                }}
-              >
-                {activeTripId.toString() === trip.id.toString() ? '⭐ Active Trip' : 'Set as Active'}
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
 
       </div>
 
@@ -6825,410 +7100,132 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
             display: 'flex', flexDirection: 'column',
             borderRadius: 'var(--radius-md)'
           }}>
-            {/* Sticky Header + Section Jump-Bar Container */}
-            <div className="trip-sticky-top-bar no-print">
-              {/* Header */}
-              <div className="dialog-header no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: 'none', gap: '12px', flexWrap: 'wrap' }}>
-                <div style={{ flex: '1 1 320px', minWidth: 0 }}>
-                  {isEditingTripMeta ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                      <input 
-                        type="text" 
-                        className="form-control" 
-                        style={{ fontSize: '1.2rem', fontWeight: 'bold', padding: '4px 8px', height: '38px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }}
-                        value={editTripName}
-                        onChange={(e) => setEditTripName(e.target.value)}
-                      />
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                        <input 
-                          type="date" 
-                          className="form-control" 
-                          style={{ width: '140px', fontSize: '0.8rem', height: '30px', padding: '2px 6px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }}
-                          value={editTripStartDate}
-                          onClick={(e) => e.target.showPicker()}
-                          onChange={(e) => setEditTripStartDate(e.target.value)}
-                        />
-                        <input 
-                          type="number" 
-                          min="1" 
-                          placeholder="Length"
-                          className="form-control" 
-                          style={{ width: '90px', fontSize: '0.8rem', height: '30px', padding: '2px 6px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }}
-                          value={editTripLength === 0 || editTripLength === '' ? '' : editTripLength}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setEditTripLength(val === '' ? '' : parseInt(val, 10));
-                          }}
-                        />
-                        <select
-                          className="form-control"
-                          style={{ fontSize: '0.78rem', height: '30px', padding: '2px 6px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)', flex: 1, minWidth: '130px' }}
-                          value={editTripStartAddressId}
-                          onChange={(e) => setEditTripStartAddressId(e.target.value)}
-                        >
-                          <option value="">Start: -- None --</option>
-                          {userAddresses.map(addr => (
-                            <option key={addr.id} value={addr.id}>Start: 🏠 {addr.label}</option>
-                          ))}
-                        </select>
-                        <select
-                          className="form-control"
-                          style={{ fontSize: '0.78rem', height: '30px', padding: '2px 6px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)', flex: 1, minWidth: '130px' }}
-                          value={editTripStopAddressId}
-                          onChange={(e) => setEditTripStopAddressId(e.target.value)}
-                        >
-                          <option value="">End: -- None --</option>
-                          {userAddresses.map(addr => (
-                            <option key={addr.id} value={addr.id}>End: 🏠 {addr.label}</option>
-                          ))}
-                        </select>
-                        <button 
-                          className="btn btn-primary"
-                          style={{ width: 'auto', height: '30px', padding: '4px 12px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center' }}
-                          onClick={async () => {
-                            const len = Math.max(1, parseInt(editTripLength, 10) || 1);
-                            let calculatedEndDate = null;
-                            if (editTripStartDate && editTripStartDate !== 'null') {
-                              const start = new Date(editTripStartDate);
-                              start.setDate(start.getDate() + (len - 1));
-                              calculatedEndDate = start.toISOString().split('T')[0];
-                            }
-                            const updated = {
-                              ...selectedTrip,
-                              name: editTripName,
-                              start_date: editTripStartDate || null,
-                              end_date: calculatedEndDate,
-                              length: len,
-                              start_address_id: editTripStartAddressId || null,
-                              stop_address_id: editTripStopAddressId || null
-                            };
-                            await queueSyncAction('trips', 'update', updated);
-                            setSelectedTrip(updated);
-                            setIsEditingTripMeta(false);
-                          }}
-                        >
-                          Save
-                        </button>
-                        <button 
-                          className="btn btn-secondary"
-                          style={{ width: 'auto', height: '30px', padding: '4px 12px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center' }}
-                          onClick={() => setIsEditingTripMeta(false)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        <h2 style={{ margin: 0 }}>{currentTrip.name}</h2>
-                        {isSharedTrip && (
-                          <span style={{
-                            fontSize: '0.72rem',
-                            fontWeight: 600,
-                            padding: '3px 10px',
-                            borderRadius: '999px',
-                            background: isReadOnlyTrip ? 'rgba(245, 158, 11, 0.16)' : 'rgba(6, 182, 212, 0.16)',
-                            border: `1px solid ${isReadOnlyTrip ? 'rgba(245, 158, 11, 0.4)' : 'rgba(6, 182, 212, 0.4)'}`,
-                            color: isReadOnlyTrip ? 'var(--accent-amber-text)' : 'var(--accent-secondary)',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                          }}>
-                            {isReadOnlyTrip ? <Lock size={12} /> : <Users size={12} />}
-                            Shared by {currentTrip.owner_display_name || currentTrip.owner_username || 'Owner'} • {isReadOnlyTrip ? 'View-Only' : 'Co-Editor'}
-                          </span>
-                        )}
-                        {!isReadOnlyTrip && (
-                          <button 
-                            className="btn btn-secondary"
-                            style={{ width: 'auto', padding: '2px 8px', fontSize: '0.7rem', height: '24px', display: 'inline-flex', alignItems: 'center', gap: '4px', textTransform: 'none' }}
-                            onClick={startEditingTrip}
-                          >
-                            Edit Details
-                          </button>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px', marginTop: '6px', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                        <span>📅 {formatStartDate(currentTrip.start_date)} ({currentTrip.length || 1} {currentTrip.length === 1 ? 'day' : 'days'})</span>
-                        {currentTrip.start_address_id && (
-                          <span>🏠 Start: {userAddresses.find(a => a.id === currentTrip.start_address_id)?.label || 'Home'}</span>
-                        )}
-                        {currentTrip.stop_address_id && (
-                          <span>🏁 End: {userAddresses.find(a => a.id === currentTrip.stop_address_id)?.label || 'Home'}</span>
-                        )}
-                        
-                        {/* Companion / Traveler Thumbnails */}
-                        {(() => {
-                          const userToken = token || localStorage.getItem('token') || '';
-                          const companions = tripSplitConfig.tripPeople || [];
-                          const showOwner = tripSplitConfig.includeOwner;
-                          return (
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                              <span>👥 Travelers:</span>
-                              {showOwner && (
-                                <div 
-                                  title={`${ownerProfile.displayName || ownerProfile.username || 'Me'} (You / Account Owner)`}
-                                  style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  {ownerProfile.immichPersonId ? (
-                                    <img
-                                      src={`/api/immich/person/thumbnail/${ownerProfile.immichPersonId}?token=${encodeURIComponent(userToken)}`}
-                                      alt={ownerProfile.displayName || 'Me'}
-                                      style={{ width: '28px', height: '28px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid var(--accent-primary)', boxShadow: '0 2px 4px rgba(0,0,0,0.3)' }}
-                                      onError={(e) => { e.target.style.display = 'none'; }}
-                                    />
-                                  ) : ownerProfile.profilePicture ? (
-                                    <img
-                                      src={ownerProfile.profilePicture}
-                                      alt={ownerProfile.displayName || 'Me'}
-                                      style={{ width: '28px', height: '28px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid var(--accent-primary)', boxShadow: '0 2px 4px rgba(0,0,0,0.3)' }}
-                                    />
-                                  ) : (
-                                    <span style={{ width: '28px', height: '28px', borderRadius: '50%', background: 'var(--accent-primary)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', fontSize: '0.78rem', boxShadow: '0 2px 4px rgba(0,0,0,0.3)' }}>
-                                      {ownerProfile.displayName ? ownerProfile.displayName.charAt(0).toUpperCase() : (ownerProfile.username ? ownerProfile.username.charAt(0).toUpperCase() : 'M')}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                              {companions.map(p => (
-                                <div 
-                                  key={p.id} 
-                                  title={`${p.name} (${p.relation})`}
-                                  style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  {p.immich_person_id ? (
-                                    <img
-                                      src={`/api/immich/person/thumbnail/${p.immich_person_id}?token=${encodeURIComponent(userToken)}`}
-                                      alt={p.name}
-                                      style={{ width: '28px', height: '28px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid var(--accent-primary)', boxShadow: '0 2px 4px rgba(0,0,0,0.3)' }}
-                                      onError={(e) => { e.target.style.display = 'none'; }}
-                                    />
-                                  ) : (
-                                    <span style={{ width: '28px', height: '28px', borderRadius: '50%', background: 'rgba(139, 92, 246, 0.25)', border: '1px solid var(--accent-primary)', color: 'var(--accent-primary)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', fontSize: '0.78rem', boxShadow: '0 2px 4px rgba(0,0,0,0.3)' }}>
-                                      {p.name ? p.name.charAt(0).toUpperCase() : '?'}
-                                    </span>
-                                  )}
-                                </div>
-                              ))}
-                              {!isReadOnlyTrip && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setTravelerModalMode('travelers');
-                                    setShowTravelersModal(true);
-                                  }}
-                                  style={{ background: 'rgba(139, 92, 246, 0.15)', border: '1px solid var(--accent-primary)', borderRadius: '50%', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.9rem', color: 'var(--accent-primary)', cursor: 'pointer', fontWeight: 600 }}
-                                  title="Add or Manage Trip Travelers"
-                                >
-                                  +
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  {!isReadOnlyTrip && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => setShow3ColumnWorkspace(true)}
-                      style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                      title="Open Interactive 3-Column Map & Route Workspace"
-                    >
-                      <Map size={15} /> <span className="desktop-only-text">Map Workspace</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => openShareModal(currentTrip)}
-                    style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                    title="Share Trip with Local Users or Manage Collaborators"
-                  >
-                    <Share2 size={15} style={{ color: 'var(--accent-secondary)' }} />
-                    <span className="desktop-only-text">
-                      {isTripOwner
-                        ? `Share${Array.isArray(currentTrip.collaborators) && currentTrip.collaborators.length > 0 ? ` (${currentTrip.collaborators.length})` : ''}`
-                        : 'Shared Info / Copy'}
-                    </span>
-                  </button>
-                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center', background: 'rgba(255,255,255,0.03)', padding: '4px 6px', borderRadius: '999px', border: '1px solid var(--border-glass)' }}>
-                    <button className="photo-action-btn" onClick={() => setShowPrintOptions(true)} title="Print or Email Trip Plan">
-                      <Printer size={15} />
-                    </button>
-                    <button 
-                      className="photo-action-btn" 
-                      onClick={() => handleExportTrip(currentTrip)} 
-                      disabled={exportingTripId === currentTrip.id}
-                      title={exportingTripId === currentTrip.id ? "Exporting Trip..." : "Export Trip (.json)"}
-                    >
-                      {exportingTripId === currentTrip.id ? <RefreshCw size={15} className="spinning" /> : <Download size={15} />}
-                    </button>
-                    <button 
-                      className="photo-action-btn" 
-                      onClick={() => handleToggleActiveTrip(currentTrip.id)}
-                      style={{ 
-                        color: activeTripId === currentTrip.id.toString() ? 'var(--accent-primary-hover)' : 'var(--text-secondary)'
-                      }}
-                      title={activeTripId === currentTrip.id.toString() ? "Active Trip (Pinned)" : "Set as Active Trip"}
-                    >
-                      <Star size={15} fill={activeTripId === currentTrip.id.toString() ? 'var(--accent-primary-hover)' : 'none'} />
-                    </button>
-                    {!isReadOnlyTrip && (
-                      <button 
-                        className="photo-action-btn" 
-                        onClick={() => handleToggleTripVisited(currentTrip)}
-                        style={{ color: currentTrip.visited === 1 ? 'var(--success)' : 'var(--text-secondary)' }}
-                        title={currentTrip.visited === 1 ? "Completed Trip" : "Mark Trip as Completed"}
-                      >
-                        <CheckSquare size={15} />
-                      </button>
-                    )}
-                    {isTripOwner && (
-                      <button className="photo-action-btn" onClick={() => handleDeleteTrip(currentTrip.id)} title="Delete Trip">
-                        <Trash2 size={15} />
-                      </button>
-                    )}
-                    <button className="photo-action-btn" onClick={() => handleBackToTripsList()} title="Close Trip Plan">
-                      <X size={15} />
-                    </button>
-                  </div>
-                </div>
-              </div>
+            {/* Scroll-Away Cinematic Cover Hero Banner (Option A) */}
+            <TripHeader
+              currentTrip={currentTrip}
+              selectedTrip={selectedTrip}
+              coverPhoto={currentTripCoverPhoto}
+              destinationNames={currentTripDestinationNames}
+              onOpenCoverPicker={() => setShowCoverPickerModal(true)}
+              isSharedTrip={isSharedTrip}
+              isReadOnlyTrip={isReadOnlyTrip}
+              isTripOwner={isTripOwner}
+              isEditingTripMeta={isEditingTripMeta}
+              editTripName={editTripName}
+              setEditTripName={setEditTripName}
+              editTripStartDate={editTripStartDate}
+              setEditTripStartDate={setEditTripStartDate}
+              editTripLength={editTripLength}
+              setEditTripLength={setEditTripLength}
+              editTripStartAddressId={editTripStartAddressId}
+              setEditTripStartAddressId={setEditTripStartAddressId}
+              editTripStopAddressId={editTripStopAddressId}
+              setEditTripStopAddressId={setEditTripStopAddressId}
+              shiftBookingsOnDateChange={shiftBookingsOnDateChange}
+              setShiftBookingsOnDateChange={setShiftBookingsOnDateChange}
+              dateChangeImpact={dateChangeImpact}
+              userAddresses={userAddresses}
+              onSaveTripMeta={async () => {
+                const baseTrip = currentTrip || selectedTrip;
+                if (!baseTrip) return;
+                const len = Math.max(1, parseInt(editTripLength, 10) || 1);
+                const patch = buildTripDateChangePatch({
+                  oldTrip: baseTrip,
+                  newName: editTripName,
+                  newStartDate: editTripStartDate || null,
+                  newLength: len,
+                  newStartAddressId: editTripStartAddressId || null,
+                  newStopAddressId: editTripStopAddressId || null,
+                  tripItineraries: itineraries,
+                  tripReservations: reservations,
+                  tripExpenses: expenses,
+                  shiftBookingsAndExpenses: shiftBookingsOnDateChange,
+                  currentSelectedDayDate: selectedItineraryDay
+                });
+                if (!patch) return;
 
-              {/* Sticky Section Jump-Bar */}
-              <div className="trip-section-jump-bar no-print" style={{
-                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
-                padding: '8px 24px', background: 'var(--bg-jump-bar)', borderTop: '1px solid var(--border-glass)',
-                overflowX: 'auto', WebkitOverflowScrolling: 'touch'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'nowrap' }}>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginRight: '4px', whiteSpace: 'nowrap' }}>
-                    {focusedSection ? 'Section:' : 'Jump to:'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => scrollToTripSection('trip-section-budget', 'budget')}
-                    style={{
-                      background: focusedSection === 'budget' ? 'rgba(139, 92, 246, 0.28)' : 'rgba(139, 92, 246, 0.12)',
-                      border: focusedSection === 'budget' ? '1.5px solid #a78bfa' : '1px solid rgba(139, 92, 246, 0.3)',
-                      color: 'var(--text-primary)', borderRadius: '999px', padding: '4px 11px', fontSize: '0.76rem',
-                      fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '5px'
-                    }}
-                  >
-                    💰 Budget
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => scrollToTripSection('trip-section-itinerary', 'itinerary')}
-                    style={{
-                      background: focusedSection === 'itinerary' ? 'rgba(59, 130, 246, 0.28)' : 'rgba(59, 130, 246, 0.12)',
-                      border: focusedSection === 'itinerary' ? '1.5px solid #60a5fa' : '1px solid rgba(59, 130, 246, 0.3)',
-                      color: 'var(--text-primary)', borderRadius: '999px', padding: '4px 11px', fontSize: '0.76rem',
-                      fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '5px'
-                    }}
-                  >
-                    📅 Itinerary ({itineraryDays.length}d)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => scrollToTripSection('trip-section-reservations', 'reservations')}
-                    style={{
-                      background: focusedSection === 'reservations' ? 'rgba(16, 185, 129, 0.28)' : 'rgba(16, 185, 129, 0.12)',
-                      border: focusedSection === 'reservations' ? '1.5px solid #34d399' : '1px solid rgba(16, 185, 129, 0.3)',
-                      color: 'var(--text-primary)', borderRadius: '999px', padding: '4px 11px', fontSize: '0.76rem',
-                      fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '5px'
-                    }}
-                  >
-                    🎟️ Reservations ({reservations.filter(r => r.trip_id === selectedTrip.id).length})
-                  </button>
-                  {!tripModeActive && (
-                    <button
-                      type="button"
-                      onClick={() => scrollToTripSection('trip-section-expenses', 'expenses')}
-                      style={{
-                        background: focusedSection === 'expenses' ? 'rgba(245, 158, 11, 0.28)' : 'rgba(245, 158, 11, 0.12)',
-                        border: focusedSection === 'expenses' ? '1.5px solid #fbbf24' : '1px solid rgba(245, 158, 11, 0.35)',
-                        color: 'var(--text-primary)', borderRadius: '999px', padding: '4px 11px', fontSize: '0.76rem',
-                        fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '5px'
-                      }}
-                    >
-                      🧾 Expenses & Split ({tripExpensesList.length})
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => scrollToTripSection('trip-section-notes', 'notes')}
-                    style={{
-                      background: focusedSection === 'notes' ? 'rgba(236, 72, 153, 0.28)' : 'rgba(236, 72, 153, 0.12)',
-                      border: focusedSection === 'notes' ? '1.5px solid #f472b6' : '1px solid rgba(236, 72, 153, 0.3)',
-                      color: 'var(--text-primary)', borderRadius: '999px', padding: '4px 11px', fontSize: '0.76rem',
-                      fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '5px'
-                    }}
-                  >
-                    📝 Notes ({notesList.filter(n => n.trip_id === selectedTrip.id).length})
-                  </button>
-                </div>
+                await queueSyncAction('trips', 'update', patch.updatedTrip);
+                for (const item of patch.updatedItineraryItems) {
+                  await queueSyncAction('itinerary_items', 'update', item);
+                }
+                for (const res of patch.updatedReservations) {
+                  await queueSyncAction('reservations', 'update', res);
+                }
+                for (const exp of patch.updatedExpenses) {
+                  await queueSyncAction('expenses', 'update', exp);
+                }
 
-                {/* Focus Mode & Collapse / Expand All Sections quick toggles */}
-                {(() => {
-                  const sectionKeys = ['budget', 'itinerary', 'reservations', 'expenses', 'notes'];
-                  const allCollapsed = sectionKeys.every(k => collapsedSections[k]);
-                  return (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (focusedSection) {
-                            setFocusedSection(null);
-                          } else {
-                            setFocusedSection('itinerary');
-                            setCollapsedSections(prev => ({ ...prev, itinerary: false }));
-                          }
-                        }}
-                        style={{
-                          background: focusedSection ? 'rgba(139, 92, 246, 0.2)' : 'rgba(255,255,255,0.05)',
-                          border: focusedSection ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                          color: focusedSection ? 'var(--accent-purple-text)' : 'var(--text-secondary)',
-                          borderRadius: '6px', padding: '4px 10px', fontSize: '0.72rem',
-                          fontWeight: focusedSection ? 600 : 500,
-                          cursor: 'pointer', whiteSpace: 'nowrap'
-                        }}
-                        title={focusedSection ? "Show all trip sections stacked on one page" : "Focus on a single section at a time for a cleaner workspace"}
-                      >
-                        {focusedSection ? '📑 Show All Sections' : '🎯 Focus 1 Section'}
-                      </button>
-                      {!focusedSection && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (allCollapsed) {
-                              setCollapsedSections({});
-                            } else {
-                              const next = {};
-                              sectionKeys.forEach(k => { next[k] = true; });
-                              setCollapsedSections(next);
-                            }
-                          }}
-                          style={{
-                            background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)',
-                            color: 'var(--text-secondary)', borderRadius: '6px', padding: '4px 10px', fontSize: '0.72rem',
-                            cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0
-                          }}
-                          title={allCollapsed ? "Expand all trip sections" : "Collapse all trip sections"}
-                        >
-                          {allCollapsed ? '↕️ Expand All' : '↕️ Collapse All'}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
+                setSelectedTrip(patch.updatedTrip);
+                if (patch.summary.isScheduleChanged) {
+                  setSelectedItineraryDay(patch.nextSelectedDayDate);
+                  setSelectedMapDay(null);
+                  setGpsTrackPoints([]);
+                  setGpsTrailNotice('');
+                  if (!patch.updatedTrip.start_date || !patch.updatedTrip.end_date) {
+                    setTripGpsDistanceData(null);
+                  } else {
+                    fetchTripGpsDistance(patch.updatedTrip);
+                  }
+
+                  const parts = [];
+                  if (patch.summary.movedStopsCount > 0) {
+                    parts.push(`${patch.summary.movedStopsCount} ${patch.summary.movedStopsCount === 1 ? 'stop' : 'stops'} updated`);
+                  }
+                  if (patch.summary.clampedStopsCount > 0) {
+                    parts.push(`${patch.summary.clampedStopsCount} ${patch.summary.clampedStopsCount === 1 ? 'stop' : 'stops'} moved to Day ${len}`);
+                  }
+                  const shiftedMetaCount = patch.summary.shiftedReservationsCount + patch.summary.shiftedExpensesCount;
+                  if (shiftedMetaCount > 0) {
+                    parts.push(`${shiftedMetaCount} booking/expense ${shiftedMetaCount === 1 ? 'date' : 'dates'} shifted`);
+                  }
+                  if (parts.length > 0) {
+                    showTripToast(`Trip dates updated · ${parts.join(', ')}`);
+                  } else {
+                    showTripToast('Trip dates updated');
+                  }
+                }
+                setIsEditingTripMeta(false);
+              }}
+              onCancelEditTripMeta={() => setIsEditingTripMeta(false)}
+              startEditingTrip={startEditingTrip}
+              formatStartDate={formatStartDate}
+              token={token}
+              tripSplitConfig={tripSplitConfig}
+              ownerProfile={ownerProfile}
+              onOpenTravelersModal={() => {
+                setTravelerModalMode('travelers');
+                setShowTravelersModal(true);
+              }}
+              onOpenMapWorkspace={() => setShow3ColumnWorkspace(true)}
+              onStartTripMode={onStartTripMode ? handleLaunchTripModeForTrip : undefined}
+              onOpenShareModal={openShareModal}
+              onOpenLinkAlbum={() => {
+                setEditingTripAlbum(null);
+                setShowTripImmichModal(true);
+              }}
+              onOpenPrintOptions={() => setShowPrintOptions(true)}
+              onExportTrip={handleExportTrip}
+              exportingTripId={exportingTripId}
+              activeTripId={activeTripId}
+              onToggleActiveTrip={handleToggleActiveTrip}
+              onToggleTripVisited={handleToggleTripVisited}
+              onDeleteTrip={handleDeleteTrip}
+              onCloseTrip={handleBackToTripsList}
+              tripImmichAlbumsCount={tripImmichAlbums.length}
+            />
+
+            {/* Slim 46px Sticky 6-Tab Bar */}
+            <div className="trip-sticky-tabbar no-print">
+              <TripTabBar
+                activeTab={activeTripTab}
+                onSelectTab={(tabId) => setActiveTripTab(tabId)}
+                daysCount={itineraryDays.length}
+                reservationsCount={reservations.filter(r => String(r.trip_id) === String(selectedTrip.id)).length}
+                expensesCount={tripExpensesList.length}
+                albumsCount={tripImmichAlbums.length}
+                notesCount={notesList.filter(n => String(n.trip_id) === String(selectedTrip.id)).length}
+                tripModeActive={tripModeActive}
+              />
             </div>
 
             {/* Print Header (Visible only when printing) */}
@@ -7257,100 +7254,280 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               <hr style={{ margin: '12px 0 0 0' }} />
             </div>
 
-            {/* Main Content Area */}
-            <div className="dialog-body" style={{ flexGrow: 1, padding: '24px', maxHeight: 'none', overflowY: 'visible' }}>
-              
-              {/* Budget Spend Tracker */}
-              <div id="trip-section-budget" className={`${!printOptBudget ? 'no-print' : ''} ${focusedSection && focusedSection !== 'budget' ? 'collapsed-on-screen' : ''}`} style={{ scrollMarginTop: '140px', background: 'var(--bg-surface-elevated)', padding: '20px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: collapsedSections.budget ? 0 : '16px', flexWrap: 'wrap', gap: '12px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => toggleSectionCollapse('budget')}>
-                    <button
-                      type="button"
-                      className="no-print"
-                      style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                      title={collapsedSections.budget ? "Expand Budget Section" : "Collapse Budget Section"}
-                    >
-                      {collapsedSections.budget ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                    </button>
-                    <div>
-                      <h3 style={{ margin: 0 }}>Budget Spend Tracker (Me)</h3>
-                      <div style={{ display: 'flex', gap: '16px', fontSize: '0.9rem', color: 'var(--text-secondary)', marginTop: '4px', flexWrap: 'wrap' }}>
-                        <span title={`My Split Share (${expenseSplitSummary.mySplitShare.toFixed(2)}) + My Personal Spend (${expenseSplitSummary.myPersonalSpend.toFixed(2)})`}>
-                          My Spend: <b style={{ color: 'var(--text-primary)' }}>{actualBudget.toFixed(2)} {baseCurrency}</b>
-                        </span>
-                        <span>Limit: <b style={{ color: 'var(--text-primary)' }}>{plannedBudget.toFixed(2)} {baseCurrency}</b></span>
-                        {(tripSplitConfig.isSplitConfigured || expenseSplitSummary.totalSplitExpenses > 0 || expenseSplitSummary.hasBehalfExpenses || totalGroupBudget !== actualBudget) && (
-                          <>
-                            <span>Paid by Me: <b style={{ color: 'var(--accent-purple-text)' }}>{expenseSplitSummary.myOutOfPocketPaid.toFixed(2)} {baseCurrency}</b></span>
-                            <span>Group Total: <b style={{ color: 'var(--text-secondary)' }}>{totalGroupBudget.toFixed(2)} {baseCurrency}</b></span>
-                            <span>Per Split Share ({tripSplitConfig.splitCount}-way): <b style={{ color: 'var(--accent-emerald-text)' }}>{expenseSplitSummary.perMemberShare.toFixed(2)} {baseCurrency}</b></span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+            {/* Tabbed Hybrid Workspace Stage */}
+            <div className="dialog-body trip-tab-panels-stage" style={{ flexGrow: 1, padding: 0, maxHeight: 'none', overflowY: 'visible' }}>
+              {/* TAB 1: Executive Bento Overview (Screen-only) */}
+              <TripTabPanel
+                tabId="overview"
+                isActive={activeTripTab === 'overview'}
+                searchable={false}
+                printable={false}
+                className="no-print"
+              >
+                <div className="trip-tab-panel-bounded">
+                  <TripOverviewTab
+                    currentTrip={currentTrip}
+                    itineraryDays={itineraryDays}
+                    itineraries={itineraries}
+                    combinedPlaces={combinedPlaces}
+                    locations={locations}
+                    reservations={reservations.filter(r => String(r.trip_id) === String(selectedTrip.id))}
+                    tripExpensesList={tripExpensesList}
+                    rates={rates}
+                    tripImmichAlbums={tripImmichAlbums}
+                    tripNotes={notesList.filter(n => String(n.trip_id) === String(selectedTrip.id))}
+                    candidatePhotos={currentTripCandidatePhotos}
+                    onOpenCoverPicker={() => setShowCoverPickerModal(true)}
+                    actualBudget={actualBudget}
+                    plannedBudget={plannedBudget}
+                    budgetPercentage={budgetPercentage}
+                    baseCurrency={baseCurrency}
+                    getMyExpenseShare={getMyExpenseShare}
+                    expenseSplitSummary={expenseSplitSummary}
+                    tripSplitConfig={tripSplitConfig}
+                    totalPlannedRouteDistanceKm={tripFullPlannedRouteDistanceKm}
+                    tripGpsDistanceData={tripGpsDistanceData}
+                    loadingGpsDistance={loadingGpsDistance}
+                    gpsOffRouteStatus={gpsOffRouteStatus}
+                    isReadOnlyTrip={isReadOnlyTrip}
+                    onNavigateTab={(tabId) => setActiveTripTab(tabId)}
+                    onJumpToItineraryDay={handleJumpToItineraryDay}
+                    onQuickSetBudget={() => {
+                      setActiveTripTab('budget');
+                      setShowBudgetLimitForm(true);
+                      setShowAddExpenseForm(false);
+                      setShowRatesForm(false);
+                    }}
+                    onToggleTripVisited={() => handleToggleTripVisited(currentTrip)}
+                    onQuickLogExpense={() => {
+                      setActiveTripTab('budget');
+                      setShowAddExpenseForm(true);
+                      setShowBudgetLimitForm(false);
+                      setShowRatesForm(false);
+                    }}
+                    onQuickAddReservation={() => {
+                      setActiveTripTab('reservations');
+                      setEditingReservationId(null);
+                      setMainResTitle('');
+                      setMainResDetails('');
+                      setMainResCost('');
+                      setMainResDate('');
+                      setMainResFile(null);
+                      setShowMainTravelForm(true);
+                    }}
+                    onQuickLinkAlbum={() => {
+                      setEditingTripAlbum(null);
+                      setShowTripImmichModal(true);
+                    }}
+                    onQuickAddNote={handleOpenAddTripNote}
+                    onViewAttachment={handleViewAttachment}
+                    onOpenMapWorkspace={() => setShow3ColumnWorkspace(true)}
+                    onStartTripMode={onStartTripMode ? handleLaunchTripModeForTrip : undefined}
+                  />
+                </div>
+              </TripTabPanel>
 
-                  {/* Actions toolbar */}
-                  {!isReadOnlyTrip && (
-                    <div className="no-print" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button 
-                        onClick={() => {
-                          setTravelerModalMode('split');
-                          setShowTravelersModal(true);
-                        }}
-                        className="btn btn-secondary"
-                        style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                        title="Configure Expense Split"
-                      >
-                        👥 <span className="desktop-only">Split ({tripSplitConfig.splitCount})</span>
-                      </button>
-                      <button 
-                        onClick={() => {
-                          setCollapsedSections(prev => ({ ...prev, budget: false }));
-                          setShowBudgetLimitForm(!showBudgetLimitForm);
-                          setShowAddExpenseForm(false);
-                          setShowRatesForm(false);
-                        }}
-                        className="btn btn-secondary"
-                        style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                        title="Update Planned Budget Limit"
-                      >
-                        <DollarSign size={14} /> <span className="desktop-only">Set Limit</span>
-                      </button>
-                      <button 
-                        onClick={() => {
-                          setCollapsedSections(prev => ({ ...prev, budget: false }));
-                          setShowAddExpenseForm(!showAddExpenseForm);
-                          setShowBudgetLimitForm(false);
-                          setShowRatesForm(false);
-                        }}
-                        className="btn btn-primary"
-                        style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                        title="Add Expense"
-                      >
-                        <Plus size={14} /> <span className="desktop-only">{showAddExpenseForm ? 'Close Form' : 'Log Expense'}</span>
-                      </button>
-                      {getTripIsInternational(selectedTrip) && (
-                        <button 
-                          onClick={() => {
-                            setCollapsedSections(prev => ({ ...prev, budget: false }));
-                            setShowRatesForm(!showRatesForm);
-                            setShowBudgetLimitForm(false);
-                            setShowAddExpenseForm(false);
-                          }}
-                          className="btn btn-secondary"
-                          style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                          title="Update Conversion Rates"
-                        >
-                          <RefreshCw size={14} /> <span className="desktop-only">Rates</span>
-                        </button>
+              {/* TAB 2: Split-Screen Itinerary & Synchronized Co-Pilot Map */}
+              <TripTabPanel
+                tabId="itinerary"
+                isActive={activeTripTab === 'itinerary'}
+                onBeforeMatch={setActiveTripTab}
+                searchable={true}
+                printable={true}
+                className={!printOptItinerary ? 'no-print' : ''}
+              >
+                <TripItinerarySplitView
+                  isActiveTab={activeTripTab === 'itinerary'}
+                  selectedTrip={selectedTrip}
+                  currentTrip={currentTrip}
+                  itineraryDays={itineraryDays}
+                  itineraries={itineraries}
+                  combinedPlaces={combinedPlaces}
+                  allSelectablePlaces={allPlacesSorted}
+                  distances={distances}
+                  reservations={reservations}
+                  userAddresses={userAddresses}
+                  locations={locations}
+                  photos={photos}
+                  readOnly={tripModeActive || isReadOnlyTrip}
+                  selectedItineraryDay={selectedItineraryDay}
+                  onSelectItineraryDay={(dateOrNull) => setSelectedItineraryDay(dateOrNull)}
+                  collapsedDays={collapsedDays}
+                  onToggleDayCollapse={toggleDayCollapse}
+                  onToggleAllDaysCollapse={toggleAllDaysCollapse}
+                  printOptPageBreakDays={printOptPageBreakDays}
+                  unmappedRecommendations={unmappedRecommendations}
+                  onSaveRecommendation={handleSaveRecommendation}
+                  handleViewAttachment={handleViewAttachment}
+                  handleDeleteReservation={handleDeleteReservation}
+                  handleDeleteItineraryItem={handleDeleteItineraryItem}
+                  onMoveStop={handleMoveItineraryItem}
+                  onMoveStopToDay={handleMoveItineraryItemToDate}
+                  onUpdateStopNote={handleUpdateItineraryItemNote}
+                  onQuickAddStop={handleAddItineraryItem}
+                  onOpenMapWorkspace={() => setShow3ColumnWorkspace(true)}
+                  onExpandFullMap={() => {
+                    setSelectedMapDay(selectedItineraryDay);
+                    setActiveTripTab('map');
+                  }}
+                  getHaversine={getHaversine}
+                  onUpdateTrip={handleFullTripUpdate}
+                  mapPoints={mapPoints}
+                  showGpsTrail={showGpsTrail}
+                  onToggleGpsTrail={() => {
+                    const next = !showGpsTrail;
+                    setShowGpsTrail(next);
+                    if (next) {
+                      fetchTripGpsTracks(selectedItineraryDay);
+                    }
+                  }}
+                  loadingGpsTrail={loadingGpsTrail}
+                  gpsTrackPoints={gpsTrackPoints}
+                  gpsTrailNotice={gpsTrailNotice}
+                  onDismissGpsNotice={() => setGpsTrailNotice('')}
+                  gpsOffRouteStatus={gpsOffRouteStatus}
+                  tripGpsDistanceData={tripGpsDistanceData}
+                />
+              </TripTabPanel>
+
+              {/* TAB 3: Reservations */}
+              <TripTabPanel
+                tabId="reservations"
+                isActive={activeTripTab === 'reservations'}
+                onBeforeMatch={setActiveTripTab}
+                searchable={true}
+                printable={true}
+                className={!printOptReservations ? 'no-print' : ''}
+              >
+                <div className="trip-tab-panel-bounded">
+                  <TripReservationsTab
+                    selectedTrip={selectedTrip}
+                    reservations={reservations}
+                    expenses={expenses}
+                    itineraryDays={itineraryDays}
+                    baseCurrency={baseCurrency}
+                    tripModeActive={tripModeActive}
+                    isReadOnlyTrip={isReadOnlyTrip}
+                    showMainTravelForm={showMainTravelForm}
+                    setShowMainTravelForm={setShowMainTravelForm}
+                    editingReservationId={editingReservationId}
+                    setEditingReservationId={setEditingReservationId}
+                    mainResType={mainResType}
+                    setMainResType={setMainResType}
+                    mainResTitle={mainResTitle}
+                    setMainResTitle={setMainResTitle}
+                    mainResDetails={mainResDetails}
+                    setMainResDetails={setMainResDetails}
+                    mainResCost={mainResCost}
+                    setMainResCost={setMainResCost}
+                    mainResDate={mainResDate}
+                    setMainResDate={setMainResDate}
+                    setMainResFile={setMainResFile}
+                    onSubmitReservation={handleAddMainReservation}
+                    onStartEditReservation={handleStartEditReservation}
+                    onDeleteReservation={handleDeleteReservation}
+                    onToggleReservationDone={async (res, isDone) => {
+                      if (isReadOnlyTrip) return;
+                      const updated = { ...res, completed: isDone ? 1 : 0 };
+                      await queueSyncAction('reservations', 'update', updated);
+                    }}
+                    onViewAttachment={handleViewAttachment}
+                  />
+                </div>
+              </TripTabPanel>
+
+              {/* TAB 4: Unified Budget & Split Expenses */}
+              <TripTabPanel
+                tabId="budget"
+                isActive={activeTripTab === 'budget'}
+                onBeforeMatch={setActiveTripTab}
+                searchable={true}
+                printable={true}
+                className={(!printOptBudget && !printOptExpenses) ? 'no-print' : ''}
+              >
+                <div className="trip-tab-panel-inner trip-tab-panel-bounded" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                  {/* Budget Spend Tracker */}
+                  <div id="trip-section-budget" className={!printOptBudget ? 'no-print' : ''} style={{ background: 'var(--bg-surface-elevated)', padding: '22px', borderRadius: '14px', border: '1px solid var(--border-glass)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+                      <div>
+                        <h3 style={{ margin: 0 }}>Budget Spend Tracker (Me)</h3>
+                        <div style={{ display: 'flex', gap: '16px', fontSize: '0.88rem', color: 'var(--text-secondary)', marginTop: '4px', flexWrap: 'wrap' }}>
+                          <span title={`My Split Share (${expenseSplitSummary.mySplitShare.toFixed(2)}) + My Personal Spend (${expenseSplitSummary.myPersonalSpend.toFixed(2)})`}>
+                            My Spend: <b style={{ color: 'var(--text-primary)' }}>{actualBudget.toFixed(2)} {baseCurrency}</b>
+                          </span>
+                          <span>Limit: <b style={{ color: 'var(--text-primary)' }}>{plannedBudget.toFixed(2)} {baseCurrency}</b></span>
+                          {(tripSplitConfig.isSplitConfigured || expenseSplitSummary.totalSplitExpenses > 0 || expenseSplitSummary.hasBehalfExpenses || totalGroupBudget !== actualBudget) && (
+                            <>
+                              <span>Paid by Me: <b style={{ color: 'var(--accent-purple-text)' }}>{expenseSplitSummary.myOutOfPocketPaid.toFixed(2)} {baseCurrency}</b></span>
+                              <span>Group Total: <b style={{ color: 'var(--text-secondary)' }}>{totalGroupBudget.toFixed(2)} {baseCurrency}</b></span>
+                              <span>Per Split Share ({tripSplitConfig.splitCount}-way): <b style={{ color: 'var(--accent-emerald-text)' }}>{expenseSplitSummary.perMemberShare.toFixed(2)} {baseCurrency}</b></span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Actions toolbar */}
+                      {!isReadOnlyTrip && (
+                        <div className="no-print" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTravelerModalMode('split');
+                              setShowTravelersModal(true);
+                            }}
+                            className="btn btn-secondary"
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                            title="Configure Expense Split"
+                          >
+                            👥 <span className="desktop-only">Split ({tripSplitConfig.splitCount})</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowBudgetLimitForm(!showBudgetLimitForm);
+                              setShowAddExpenseForm(false);
+                              setShowRatesForm(false);
+                            }}
+                            className="btn btn-secondary"
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                            title="Update Planned Budget Limit"
+                          >
+                            <DollarSign size={14} /> <span className="desktop-only">Set Limit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAddExpenseForm(!showAddExpenseForm);
+                              setShowBudgetLimitForm(false);
+                              setShowRatesForm(false);
+                            }}
+                            className="btn btn-primary"
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                            title="Add Expense"
+                          >
+                            <Plus size={14} /> <span className="desktop-only">{showAddExpenseForm ? 'Close Form' : 'Log Expense'}</span>
+                          </button>
+                          {getTripIsInternational(selectedTrip) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowRatesForm(!showRatesForm);
+                                setShowBudgetLimitForm(false);
+                                setShowAddExpenseForm(false);
+                              }}
+                              className="btn btn-secondary"
+                              style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                              title="Update Conversion Rates"
+                            >
+                              <RefreshCw size={14} /> <span className="desktop-only">Rates</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
-                </div>
 
-                <div className={collapsedSections.budget ? 'collapsed-on-screen' : ''}>
-                  {/* Tracker Slider progress */}
+                    <div>
+                      {/* Tracker Slider progress */}
                   <div className="budget-progress-container">
                     <div 
                       className={`budget-progress-bar ${actualBudget > plannedBudget ? 'over' : ''}`}
@@ -7415,7 +7592,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       <button
                         type="button"
                         className="no-print"
-                        onClick={() => scrollToTripSection('trip-section-expenses', 'expenses')}
+                        onClick={() => scrollElementInTripOverlay(document.getElementById('trip-section-expenses'))}
                         style={{
                           background: 'transparent',
                           border: '1px solid rgba(16, 185, 129, 0.35)',
@@ -7660,342 +7837,11 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                 </div>
               </div>
 
-              {!isReadOnlyTrip && unmappedRecommendations.length > 0 && (
-                <div className="no-print" style={{ background: 'var(--bg-surface-elevated)', padding: '20px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                  <h3 style={{ margin: '0 0 10px 0', color: 'var(--accent-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <AlertTriangle size={20} /> Unmapped AI Recommendations
-                  </h3>
-                  <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '12px' }}>
-                    AI suggested the following places that are not in your database. Click "+" to add them:
-                  </p>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {unmappedRecommendations.map((rec, idx) => (
-                      <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-app)', padding: '8px 12px', borderRadius: '4px', border: '1px solid var(--border-glass)' }}>
-                        <div>
-                          <b style={{ fontSize: '0.85rem', color: 'var(--text-primary)' }}>{rec.name}</b>
-                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginLeft: '12px' }}>Suggested for: {rec.suggestedDay}</span>
-                        </div>
-                        <button 
-                          className="btn btn-primary" 
-                          onClick={() => handleSaveRecommendation(rec)}
-                          style={{ width: 'auto', padding: '4px 8px', margin: 0, display: 'flex', alignItems: 'center', gap: '4px' }}
-                        >
-                          <Plus size={14} /> Add Place
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Chronological Daily Itinerary */}
-              <div id="trip-section-itinerary" className={`${!printOptItinerary ? 'no-print' : ''} ${focusedSection && focusedSection !== 'itinerary' ? 'collapsed-on-screen' : ''}`} style={{ scrollMarginTop: '130px', background: 'var(--bg-surface-elevated)', padding: '24px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: collapsedSections.itinerary ? 0 : '14px', flexWrap: 'wrap', gap: '10px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => toggleSectionCollapse('itinerary')}>
-                    <button
-                      type="button"
-                      className="no-print"
-                      style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                      title={collapsedSections.itinerary ? "Expand Itinerary Section" : "Collapse Itinerary Section"}
-                    >
-                      {collapsedSections.itinerary ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                    </button>
-                    <h3 style={{ margin: 0 }}>Chronological Daily Itinerary</h3>
-                  </div>
-
-                  {itineraryDays.length > 1 && !collapsedSections.itinerary && (
-                    <div className="no-print" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                      {(() => {
-                        const allDaysCollapsed = itineraryDays.every(d => collapsedDays[d.date]);
-                        return (
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            onClick={() => toggleAllDaysCollapse(!allDaysCollapsed)}
-                            style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem' }}
-                          >
-                            {allDaysCollapsed ? 'Expand All Days' : 'Collapse All Days'}
-                          </button>
-                        );
-                      })()}
-                    </div>
-                  )}
-                </div>
-
-                <div className={collapsedSections.itinerary ? 'collapsed-on-screen' : ''}>
-                  {/* Horizontal Day Jump Chips */}
-                  {itineraryDays.length > 1 && (
-                    <div className="no-print" style={{
-                      display: 'flex', alignItems: 'center', gap: '6px', overflowX: 'auto',
-                      padding: '8px 10px', marginBottom: '16px', background: 'rgba(255,255,255,0.03)',
-                      borderRadius: '8px', border: '1px solid var(--border-glass)'
-                    }}>
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600, whiteSpace: 'nowrap', marginRight: '4px' }}>
-                        Days:
-                      </span>
-                      {itineraryDays.map((day, dIdx) => {
-                        const dColor = getDayColor(dIdx);
-                        const isDayCollapsed = Boolean(collapsedDays[day.date]);
-                        return (
-                          <button
-                            key={day.date}
-                            type="button"
-                            onClick={() => scrollToItineraryDay(day.date)}
-                            style={{
-                              background: isDayCollapsed ? 'rgba(255,255,255,0.04)' : `${dColor}22`,
-                              border: `1px solid ${isDayCollapsed ? 'var(--border-glass)' : dColor}`,
-                              color: isDayCollapsed ? 'var(--text-secondary)' : dColor,
-                              borderRadius: '999px',
-                              padding: '3px 10px',
-                              fontSize: '0.74rem',
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                              whiteSpace: 'nowrap',
-                              flexShrink: 0
-                            }}
-                            title={`Jump to ${day.label}`}
-                          >
-                            Day {dIdx + 1}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {itineraryDays.map((day, dIdx) => {
-                    const activeTrip = selectedTrip || currentTrip;
-                    const dayItems = itineraries.filter(i => activeTrip && i.trip_id === activeTrip.id && i.date === day.date)
-                                                .sort((a,b) => a.sequence_order - b.sequence_order);
-                    return (
-                      <React.Fragment key={day.date}>
-                        {dIdx > 0 && (
-                          <hr className={`itinerary-day-divider ${printOptPageBreakDays ? 'no-print' : ''}`} />
-                        )}
-                        <ItineraryDay 
-                          dayId={`trip-day-${day.date}`}
-                          isCollapsed={Boolean(collapsedDays[day.date])}
-                          onToggleCollapse={() => toggleDayCollapse(day.date)}
-                          date={day.date} 
-                          label={day.label} 
-                          items={dayItems} 
-                          places={combinedPlaces}
-                          distances={distances}
-                          reservations={reservations}
-                          selectedTrip={activeTrip}
-                          tripModeActive={tripModeActive || isReadOnlyTrip}
-                          handleViewAttachment={handleViewAttachment}
-                          handleDeleteReservation={handleDeleteReservation}
-                          handleDeleteItineraryItem={handleDeleteItineraryItem}
-                          fetchOSRMDistance={fetchOSRMDistance}
-                          getHaversine={getHaversine}
-                          sortedActivePlaces={sortedActivePlaces}
-                          dayColor={getDayColor(dIdx)}
-                          userAddresses={userAddresses}
-                          locations={locations}
-                          photos={photos}
-                          isFirstDay={dIdx === 0}
-                          isLastDay={dIdx === itineraryDays.length - 1}
-                          prevDay={itineraryDays[dIdx - 1] || null}
-                          nextDay={itineraryDays[dIdx + 1] || null}
-                          pageBreakBefore={printOptPageBreakDays && dIdx > 0}
-                          onUpdateTrip={handleFullTripUpdate}
-                        />
-                      </React.Fragment>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Trip Reservations */}
-              <div id="trip-section-reservations" className={`${!printOptReservations ? 'no-print' : ''} ${focusedSection && focusedSection !== 'reservations' ? 'collapsed-on-screen' : ''}`} style={{ scrollMarginTop: '130px', background: 'var(--bg-surface-elevated)', padding: '24px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: collapsedSections.reservations ? 0 : '12px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => toggleSectionCollapse('reservations')}>
-                    <button
-                      type="button"
-                      className="no-print"
-                      style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                      title={collapsedSections.reservations ? "Expand Reservations Section" : "Collapse Reservations Section"}
-                    >
-                      {collapsedSections.reservations ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                    </button>
-                    <h3 style={{ margin: 0 }}>Trip Reservations</h3>
-                  </div>
-                  {!tripModeActive && !isReadOnlyTrip && (
-                    <button 
-                      onClick={() => {
-                        setCollapsedSections(prev => ({ ...prev, reservations: false }));
-                        setShowMainTravelForm(!showMainTravelForm);
-                        setMainResTitle('');
-                        setMainResDetails('');
-                        setMainResCost('');
-                        setMainResFile(null);
-                        setEditingReservationId(null);
-                      }}
-                      className="btn btn-secondary no-print"
-                      style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem' }}
-                    >
-                      {editingReservationId ? 'Cancel Edit' : (showMainTravelForm ? 'Cancel' : '+ Add Reservation')}
-                    </button>
-                  )}
-                </div>
-
-                <div className={collapsedSections.reservations ? 'collapsed-on-screen' : ''}>
-                  {showMainTravelForm && (
-                    <form className="no-print" onSubmit={handleAddMainReservation} style={{ background: 'var(--bg-app)', padding: '16px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-glass)', marginBottom: '16px' }}>
-                      <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
-                        <div style={{ flex: 1 }}>
-                          <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Type</label>
-                          <select className="form-control" style={{ height: '32px', padding: '4px 8px', fontSize: '0.8rem' }} value={mainResType} onChange={(e) => setMainResType(e.target.value)}>
-                            <option value="Air">✈️ Air</option>
-                            <option value="Bus">🚌 Bus</option>
-                            <option value="Train">🚉 Train</option>
-                            <option value="Ferry">🚢 Ferry</option>
-                            <option value="Car">🚗 Car / Taxi</option>
-                            <option value="Stay">🏨 Stay</option>
-                            <option value="Activity">🎟️ Activity</option>
-                          </select>
-                        </div>
-                        <div style={{ flex: 2 }}>
-                          <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Reservation Title</label>
-                          <input 
-                            type="text" 
-                            required 
-                            placeholder="e.g. Flight to Tokyo" 
-                            className="form-control" 
-                            style={{ height: '32px', padding: '4px 8px', fontSize: '0.8rem' }} 
-                            value={mainResTitle}
-                            onChange={(e) => setMainResTitle(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
-                        <div style={{ flex: 1 }}>
-                          <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Cost ({baseCurrency})</label>
-                          <input 
-                            type="number" 
-                            placeholder="Optional cost" 
-                            className="form-control" 
-                            style={{ height: '32px', padding: '4px 8px', fontSize: '0.8rem' }} 
-                            value={mainResCost}
-                            onChange={(e) => setMainResCost(e.target.value)}
-                          />
-                        </div>
-                        <div style={{ flex: 1 }}>
-                          <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Associated Date (Optional)</label>
-                          <select id="main-res-date-select" className="form-control" style={{ height: '32px', padding: '4px 8px', fontSize: '0.8rem' }}>
-                            <option value="">No specific date</option>
-                            {itineraryDays.map(day => (
-                              <option key={day.date} value={day.date}>{day.label}</option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                      <div className="form-group" style={{ marginBottom: '8px' }}>
-                        <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Details / Confirmation #</label>
-                        <textarea 
-                          rows="2" 
-                          placeholder="Add addresses, booking references, etc." 
-                          className="form-control" 
-                          style={{ fontSize: '0.8rem', padding: '4px 8px' }} 
-                          value={mainResDetails}
-                          onChange={(e) => setMainResDetails(e.target.value)}
-                        />
-                      </div>
-                      <div className="form-group" style={{ marginBottom: '12px' }}>
-                        <label style={{ fontSize: '0.75rem', display: 'block', marginBottom: '4px' }}>Document / PDF (Optional)</label>
-                        <input 
-                          type="file" 
-                          className="form-control" 
-                          style={{ fontSize: '0.8rem', padding: '4px' }} 
-                          onChange={(e) => setMainResFile(e.target.files[0])}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
-                        <button type="button" onClick={() => { setShowMainTravelForm(false); setEditingReservationId(null); }} className="btn btn-secondary" style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem' }}>Cancel</button>
-                        <button type="submit" className="btn btn-primary" style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem' }}>
-                          {editingReservationId ? 'Update Reservation' : 'Save Reservation'}
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  <div style={{ overflowX: 'auto' }}>
-                    <table className="reservations-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
-                      <thead>
-                        <tr style={{ borderBottom: '1px solid var(--border-glass)', textAlign: 'left' }}>
-                          <th style={{ padding: '8px' }}>Type</th>
-                          <th style={{ padding: '8px' }}>Title</th>
-                          <th style={{ padding: '8px' }}>Details</th>
-                          <th style={{ padding: '8px' }}>Doc</th>
-                          <th className="no-print" style={{ padding: '8px' }}>Done</th>
-                          {!tripModeActive && !isReadOnlyTrip && <th className="no-print" style={{ padding: '8px' }}>Action</th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {reservations.filter(r => {
-                          if (r.trip_id !== selectedTrip.id) return false;
-                          if (tripModeActive && r.completed === 1) return false;
-                          return true;
-                        }).map(res => (
-                          <tr key={res.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.02)' }}>
-                            <td style={{ padding: '8px', textTransform: 'uppercase', color: 'var(--accent-secondary)' }}>{res.type}</td>
-                            <td style={{ padding: '8px', fontWeight: 600 }}>{res.title}</td>
-                            <td style={{ padding: '8px', color: 'var(--text-secondary)' }}>
-                              {res.details && (typeof res.details === 'string' ? JSON.parse(res.details).notes : res.details.notes)}
-                            </td>
-                            <td style={{ padding: '8px' }}>
-                              {res.file_path && (
-                                <button className="photo-action-btn" onClick={() => handleViewAttachment(res)}>
-                                  <FileText size={12} />
-                                </button>
-                              )}
-                            </td>
-                            <td className="no-print" style={{ padding: '8px' }}>
-                              <input 
-                                type="checkbox" 
-                                checked={res.completed === 1}
-                                disabled={isReadOnlyTrip}
-                                onChange={async (e) => {
-                                  if (isReadOnlyTrip) return;
-                                  const updated = { ...res, completed: e.target.checked ? 1 : 0 };
-                                  await queueSyncAction('reservations', 'update', updated);
-                                }}
-                                style={{ accentColor: 'var(--accent-primary)', width: '14px', height: '14px', cursor: isReadOnlyTrip ? 'default' : 'pointer' }}
-                              />
-                            </td>
-                            {!tripModeActive && !isReadOnlyTrip && (
-                              <td className="no-print" style={{ padding: '8px', display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                <button className="photo-action-btn" onClick={() => handleStartEditReservation(res)} title="Edit Reservation">
-                                  <Edit size={12} />
-                                </button>
-                                <button className="photo-action-btn" onClick={() => handleDeleteReservation(res)} title="Delete Reservation">
-                                  <Trash2 size={12} />
-                                </button>
-                              </td>
-                            )}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-
-              {/* Expenses List, Split Settlement & Graph */}
+              {/* Expenses List, Split Settlement & Graph (Unified inside Budget & Split Tab) */}
               {!tripModeActive && (
-                <div id="trip-section-expenses" className={`${!printOptExpenses ? 'no-print' : ''} ${focusedSection && focusedSection !== 'expenses' ? 'collapsed-on-screen' : ''}`} style={{ scrollMarginTop: '130px', background: 'var(--bg-surface-elevated)', padding: '24px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: collapsedSections.expenses ? 0 : '16px', flexWrap: 'wrap', gap: '10px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => toggleSectionCollapse('expenses')}>
-                      <button
-                        type="button"
-                        className="no-print"
-                        style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                        title={collapsedSections.expenses ? "Expand Expenses Section" : "Collapse Expenses Section"}
-                      >
-                        {collapsedSections.expenses ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                      </button>
-                      <h3 style={{ margin: 0 }}>Trip Expenses & Split</h3>
-                    </div>
+                <div id="trip-section-expenses" className={!printOptExpenses ? 'no-print' : ''} style={{ background: 'var(--bg-surface-elevated)', padding: '22px', borderRadius: '14px', border: '1px solid var(--border-glass)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
+                    <h3 style={{ margin: 0 }}>Trip Expenses & Split</h3>
 
                     <div className="no-print" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       {!isReadOnlyTrip && (
@@ -8005,12 +7851,11 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                             className="btn btn-primary"
                             onClick={() => {
                               setShowAddExpenseForm(true);
-                              setCollapsedSections(prev => ({ ...prev, budget: false }));
-                              if (focusedSection) setFocusedSection('budget');
+                              setShowBudgetLimitForm(false);
+                              setShowRatesForm(false);
                               setTimeout(() => {
-                                const el = document.getElementById('trip-section-budget');
-                                scrollElementInTripOverlay(el, 110);
-                              }, 80);
+                                scrollElementInTripOverlay(document.getElementById('trip-section-budget'));
+                              }, 60);
                             }}
                             style={{ width: 'auto', padding: '5px 12px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
                             title="Open the Log Expense form"
@@ -8045,7 +7890,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     </div>
                   </div>
                   
-                  <div className={collapsedSections.expenses ? 'collapsed-on-screen' : ''}>
+                  <div>
                     {tripExpensesList.length > 0 && (
                       <div style={{ display: 'flex', gap: '24px', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap' }}>
                         <div style={{ flex: 1, minWidth: '150px', display: 'flex', justifyContent: 'center' }}>
@@ -8608,7 +8453,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                       onChange={(e) => setEditExpDate(e.target.value)}
                                     />
                                   ) : (
-                                    exp.date
+                                    formatAppDate(exp.date)
                                   )}
                                 </td>
                                 {!isReadOnlyTrip && (
@@ -8644,79 +8489,80 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                 </div>
               )}
 
-              {/* Trip Notes & Travel Journal Section */}
-              <div id="trip-section-notes" className={`${!printOptNotes ? 'no-print' : ''} ${focusedSection && focusedSection !== 'notes' ? 'collapsed-on-screen' : ''}`} style={{ scrollMarginTop: '130px', background: 'var(--bg-surface-elevated)', padding: '24px', borderRadius: 'var(--radius-md)', marginBottom: '24px', border: '1px solid var(--border-glass)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: collapsedSections.notes ? 0 : '16px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }} onClick={() => toggleSectionCollapse('notes')}>
-                    <button
-                      type="button"
-                      className="no-print"
-                      style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                      title={collapsedSections.notes ? "Expand Notes Section" : "Collapse Notes Section"}
-                    >
-                      {collapsedSections.notes ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-                    </button>
-                    <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <FileText size={20} style={{ color: 'var(--accent-primary)' }} /> Trip Notes & Travel Journal
-                    </h3>
-                  </div>
-                  {!isReadOnlyTrip && (
-                    <button 
-                      className="btn btn-primary no-print"
-                      style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                      onClick={() => {
-                        setCollapsedSections(prev => ({ ...prev, notes: false }));
-                        setShowTripNoteModal(true);
-                      }}
-                    >
-                      <Plus size={14} /> Add Note
-                    </button>
-                  )}
-                </div>
+                              </div>
+              </TripTabPanel>
 
-                <div className={collapsedSections.notes ? 'collapsed-on-screen' : ''}>
-                  {(() => {
-                    const currentNotes = notesList.filter(n => selectedTrip && n.trip_id === selectedTrip.id);
-                    if (currentNotes.length === 0) {
-                      return (
-                        <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontStyle: 'italic', margin: 0 }}>
-                          {isReadOnlyTrip ? 'No notes added to this trip.' : 'No notes added yet. Click "+ Add Note" to jot down flight details, hotel instructions, packing reminders, or daily reflections!'}
-                        </p>
-                      );
+              {/* TAB 5: Full Map & Dual Telemetry */}
+              <TripTabPanel
+                tabId="map"
+                isActive={activeTripTab === 'map'}
+                searchable={false}
+                printable={false}
+                className="no-print"
+              >
+                <TripMapTab
+                  isActiveTab={activeTripTab === 'map'}
+                  itineraryDays={itineraryDays}
+                  selectedMapDay={selectedMapDay}
+                  setSelectedMapDay={setSelectedMapDay}
+                  totalPlannedRouteDistanceKm={totalPlannedRouteDistanceKm}
+                  tripGpsDistanceData={tripGpsDistanceData}
+                  loadingGpsDistance={loadingGpsDistance}
+                  showGpsTrail={showGpsTrail}
+                  onToggleGpsTrail={() => {
+                    const next = !showGpsTrail;
+                    setShowGpsTrail(next);
+                    if (next) {
+                      fetchTripGpsTracks(selectedMapDay);
                     }
+                  }}
+                  loadingGpsTrail={loadingGpsTrail}
+                  gpsTrackPoints={gpsTrackPoints}
+                  gpsTrailNotice={gpsTrailNotice}
+                  onDismissGpsNotice={() => setGpsTrailNotice('')}
+                  gpsOffRouteStatus={gpsOffRouteStatus}
+                  mapPoints={mapPoints}
+                />
+              </TripTabPanel>
 
-                    return (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
-                        {currentNotes.map(note => (
-                          <div key={note.id} style={{ background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '6px', padding: '14px', position: 'relative' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '6px' }}>
-                              <span style={{ fontWeight: 'bold', fontSize: '0.9rem', color: 'var(--text-primary)' }}>{note.title || 'Trip Note'}</span>
-                              {!isReadOnlyTrip && (
-                                <button className="photo-action-btn no-print" onClick={() => handleDeleteTripNote(note.id)} title="Delete Note">
-                                  <Trash2 size={13} />
-                                </button>
-                              )}
-                            </div>
-                            <span style={{ fontSize: '0.68rem', backgroundColor: 'rgba(139, 92, 246, 0.15)', color: 'var(--accent-primary-hover)', padding: '2px 6px', borderRadius: '4px', textTransform: 'uppercase', fontWeight: 600, display: 'inline-block', marginBottom: '8px' }}>
-                              {note.category || 'General'}
-                            </span>
-                            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', margin: 0 }}>
-                              {note.content}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })()}
+              {/* TAB 6: Media & Notes (Immich Photo Albums + Editable Trip Notes) */}
+              <TripTabPanel
+                tabId="media"
+                isActive={activeTripTab === 'media'}
+                onBeforeMatch={setActiveTripTab}
+                searchable={true}
+                printable={true}
+                className={!printOptNotes ? 'no-print' : ''}
+              >
+                <div className="trip-tab-panel-bounded">
+                  <TripMediaNotesTab
+                    selectedTrip={selectedTrip}
+                    tripImmichAlbums={tripImmichAlbums}
+                    locations={locations}
+                    notesList={notesList}
+                    isReadOnlyTrip={isReadOnlyTrip}
+                    printOptNotes={printOptNotes}
+                    onOpenLinkAlbum={() => {
+                      setEditingTripAlbum(null);
+                      setShowTripImmichModal(true);
+                    }}
+                    onEditAlbum={(album) => {
+                      setEditingTripAlbum(album);
+                      setShowTripImmichModal(true);
+                    }}
+                    onUnlinkAlbum={handleUnlinkTripImmichAlbum}
+                    onOpenAddNote={handleOpenAddTripNote}
+                    onStartEditNote={handleStartEditTripNote}
+                    onDeleteNote={handleDeleteTripNote}
+                  />
                 </div>
-              </div>
-
+              </TripTabPanel>
             </div>
           </div>
         </div>
       )}
 
-      {/* Add Trip Note Modal Dialog */}
+      {/* Add / Edit Trip Note Modal Dialog */}
       {showTripNoteModal && (
         <div style={{
           position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
@@ -8726,9 +8572,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           <div className="login-card" style={{ maxWidth: '440px', width: '100%', padding: '24px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
               <h3 style={{ margin: 0, fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <FileText size={18} style={{ color: 'var(--accent-primary)' }} /> Add Trip Note
+                <FileText size={18} style={{ color: 'var(--accent-primary)' }} /> {editingTripNoteId ? 'Edit Trip Note' : 'Add Trip Note'}
               </h3>
-              <X size={20} style={{ cursor: 'pointer' }} onClick={() => setShowTripNoteModal(false)} />
+              <X size={20} style={{ cursor: 'pointer' }} onClick={() => { setShowTripNoteModal(false); setEditingTripNoteId(null); }} />
             </div>
 
             <form onSubmit={handleAddTripNote} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -8772,11 +8618,11 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowTripNoteModal(false)}>
+                <button type="button" className="btn btn-secondary" onClick={() => { setShowTripNoteModal(false); setEditingTripNoteId(null); }}>
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={!noteContent.trim()}>
-                  Save Note
+                  {editingTripNoteId ? 'Update Note' : 'Save Note'}
                 </button>
               </div>
             </form>
@@ -8913,7 +8759,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     const activeTrip = selectedTrip || currentTrip;
                     const originalTitle = document.title;
                     const tripName = activeTrip?.name || 'Trip';
-                    const tripDate = activeTrip?.start_date ? activeTrip.start_date : 'No Date';
+                    const tripDate = activeTrip?.start_date ? formatAppDate(activeTrip.start_date) : 'No Date';
                     document.title = `Travelbuff - ${tripName} - ${tripDate}`;
                     window.print();
                     document.title = originalTitle;
@@ -9116,7 +8962,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           <div style={{ flex: '1 1 70%', position: 'relative', height: '100%' }}>
             <MapView 
               points={mapPoints} 
-              drawLine={showNavigationLines} 
+              drawLine={true} 
+              gpsTrackPoints={showGpsTrail ? gpsTrackPoints : []}
+              cameraMode="auto"
             />
             <button 
               className="photo-action-btn" 
@@ -9386,18 +9234,94 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     </button>
                   )}
                   <button
+                    type="button"
                     className="btn btn-secondary"
-                    onClick={() => setShowNavigationLines(prev => !prev)}
-                    style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', height: '28px', margin: 0 }}
+                    onClick={() => {
+                      const next = !showGpsTrail;
+                      setShowGpsTrail(next);
+                      if (next) {
+                        fetchTripGpsTracks(selectedMapDay);
+                      }
+                    }}
+                    style={{
+                      width: 'auto',
+                      padding: '4px 10px',
+                      fontSize: '0.75rem',
+                      height: '28px',
+                      margin: 0,
+                      background: showGpsTrail ? 'rgba(6, 182, 212, 0.2)' : undefined,
+                      borderColor: showGpsTrail ? '#06b6d4' : undefined,
+                      color: showGpsTrail ? '#06b6d4' : undefined,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px'
+                    }}
+                    title="Toggle OwnTracks GPS breadcrumbs trail"
                   >
-                    {showNavigationLines ? '🗺️ Hide Routes' : '🚗 Generate Navigation'}
+                    {loadingGpsTrail ? <RefreshCw size={12} className="sync-spinner" /> : <Navigation size={12} />}
+                    <span>{showGpsTrail ? 'Hide GPS Trail' : 'Show GPS Trail'}</span>
                   </button>
                 </div>
               </div>
               <div style={{ flexGrow: 1, position: 'relative', height: isMobile ? 'calc(100vh - 190px)' : 'auto', minHeight: isMobile ? '350px' : '0', isolation: 'isolate' }}>
+                {showGpsTrail && gpsOffRouteStatus.isOffRoute && (
+                  <div style={{
+                    position: 'absolute',
+                    top: '10px',
+                    left: '10px',
+                    right: '10px',
+                    zIndex: 1000,
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    background: 'rgba(15, 23, 42, 0.95)',
+                    backdropFilter: 'blur(6px)',
+                    border: '1px solid rgba(245, 158, 11, 0.5)',
+                    color: '#f59e0b',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    boxShadow: '0 4px 14px rgba(0,0,0,0.5)'
+                  }}>
+                    <AlertTriangle size={14} style={{ color: '#f59e0b', flexShrink: 0 }} />
+                    <span>GPS Trail Off-Route.</span>
+                  </div>
+                )}
+                {showGpsTrail && gpsTrailNotice && (
+                  <div style={{
+                    position: 'absolute',
+                    top: gpsOffRouteStatus.isOffRoute ? '52px' : '10px',
+                    left: '10px',
+                    right: '10px',
+                    zIndex: 1000,
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    background: 'rgba(15, 23, 42, 0.9)',
+                    backdropFilter: 'blur(6px)',
+                    border: '1px solid rgba(6, 182, 212, 0.4)',
+                    color: '#06b6d4',
+                    fontSize: '0.8rem',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    boxShadow: '0 4px 14px rgba(0,0,0,0.4)'
+                  }}>
+                    <span>ℹ️ {gpsTrailNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setGpsTrailNotice('')}
+                      style={{ background: 'none', border: 'none', color: '#06b6d4', cursor: 'pointer', padding: 0 }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
                 <MapView 
                   points={mapPoints} 
-                  drawLine={showNavigationLines} 
+                  drawLine={true} 
+                  gpsTrackPoints={showGpsTrail ? gpsTrackPoints : []}
+                  cameraMode="auto"
                   isVisible={!isMobile || activeMobilePane === 'map'}
                 />
               </div>
@@ -10418,7 +10342,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       {locations
                         .filter(loc => !folderDropdownSearch || (loc.name || '').toLowerCase().includes(folderDropdownSearch.toLowerCase()))
                         .map(loc => {
-                          const isAdded = stopFilterLocationIds.includes(loc.id);
+                          const isAdded = safeIncludes(stopFilterLocationIds, loc.id);
                           const isFolder = loc.is_folder === 1 || loc.is_folder === true || loc.is_folder === '1';
                           return (
                             <label key={loc.id} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', cursor: 'pointer', margin: 0, color: 'var(--text-primary)' }}>
@@ -10427,13 +10351,13 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                 checked={isAdded}
                                 onChange={async (e) => {
                                   if (e.target.checked) {
-                                    const updatedLocIds = [...stopFilterLocationIds, loc.id];
-                                    setStopFilterLocationIds(updatedLocIds);
+                                    const addedWithChildren = expandLocationIdsWithChildren([...stopFilterLocationIds, loc.id], locations);
+                                    setStopFilterLocationIds(addedWithChildren);
                                     
                                     if (selectedTrip) {
                                       const existingNotes = safeParseNotes(selectedTrip.notes);
-                                      const savedLocIds = existingNotes.locationIds || [];
-                                      if (!savedLocIds.includes(loc.id)) {
+                                      const savedLocIds = safeParseArray(existingNotes.locationIds);
+                                      if (!safeIncludes(savedLocIds, loc.id)) {
                                         existingNotes.locationIds = [...savedLocIds, loc.id];
                                         const updatedTrip = { ...selectedTrip, notes: JSON.stringify(existingNotes) };
                                         await db.trips.update(selectedTrip.id, updatedTrip);
@@ -10442,13 +10366,14 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                       }
                                     }
                                   } else {
-                                    const updatedLocIds = stopFilterLocationIds.filter(id => id !== loc.id);
+                                    const idsToRemove = isFolder ? expandLocationIdsWithChildren([loc.id], locations) : [loc.id];
+                                    const updatedLocIds = stopFilterLocationIds.filter(id => !safeIncludes(idsToRemove, id));
                                     setStopFilterLocationIds(updatedLocIds);
                                     
                                     if (selectedTrip) {
                                       const existingNotes = safeParseNotes(selectedTrip.notes);
-                                      const savedLocIds = existingNotes.locationIds || [];
-                                      existingNotes.locationIds = savedLocIds.filter(id => id !== loc.id);
+                                      const savedLocIds = safeParseArray(existingNotes.locationIds);
+                                      existingNotes.locationIds = savedLocIds.filter(id => !safeIncludes(idsToRemove, id));
                                       const updatedTrip = { ...selectedTrip, notes: JSON.stringify(existingNotes) };
                                       await db.trips.update(selectedTrip.id, updatedTrip);
                                       await queueSyncAction('trips', 'update', updatedTrip);
@@ -10493,35 +10418,154 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               </div>
 
               <div style={{ flexGrow: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch', isolation: 'isolate' }}>
-                {locations
-                  .filter(l => stopFilterLocationIds.includes(l.id))
-                  .map(loc => {
-                    const scheduledPlaceIds = itineraries
-                      .filter(i => i.trip_id === selectedTrip.id)
-                      .map(i => i.place_id);
-                    const folderPlaces = places.filter(p => p.location_id === loc.id && (!stopPlaceSearch || p.name.toLowerCase().includes(stopPlaceSearch.toLowerCase())));
+                {(() => {
+                  const activeTripObj = currentTrip || selectedTrip;
+                  const tripNotesObj = safeParseNotes(activeTripObj?.notes);
+                  const expandedBankLocIds = expandLocationIdsWithChildren(stopFilterLocationIds, locations);
+                  const allBankLocations = locations.filter(l => safeIncludes(expandedBankLocIds, l.id));
 
-                    const placesInThisLoc = places.filter(p => p.location_id === loc.id);
-                    const hasScheduledPlaces = placesInThisLoc.some(p => scheduledPlaceIds.includes(p.id));
+                  // Hide parent Folder containers that have 0 direct places when their child locations are already displayed
+                  const displayBankLocations = allBankLocations.filter(loc => {
+                    const isLocFolder = loc.is_folder === 1 || loc.is_folder === true || loc.is_folder === '1';
+                    if (!isLocFolder) return true;
+                    const hasDirectPlaces = places.some(p => String(p.location_id) === String(loc.id));
+                    const hasDisplayedChild = allBankLocations.some(other => other.parent_id && String(other.parent_id) === String(loc.id));
+                    return hasDirectPlaces || !hasDisplayedChild;
+                  });
 
-                    const tripNotesObj = safeParseNotes(selectedTrip?.notes);
-                    const assignedDayLocations = Object.values(tripNotesObj.dayLocations || {});
+                  // Also capture standalone places belonging to selected collections whose parent location no longer exists
+                  const savedColIds = safeParseArray(tripNotesObj.collectionIds);
+                  const standaloneColPlaceIds = new Set();
+                  if (savedColIds.length > 0) {
+                    collections
+                      .filter(col => safeIncludes(savedColIds, col.id))
+                      .forEach(col => {
+                        const { placeIds } = resolveCollectionMembersForTrip(col, { locations, places, tags, entityTags });
+                        placeIds.forEach(pid => standaloneColPlaceIds.add(String(pid)));
+                      });
+                  }
+                  const standaloneCollectionPlaces = places.filter(
+                    p => standaloneColPlaceIds.has(String(p.id)) && !safeIncludes(expandedBankLocIds, p.location_id)
+                  );
+
+                  if (displayBankLocations.length === 0 && standaloneCollectionPlaces.length === 0) {
+                    return (
+                      <div style={{
+                        padding: '24px 16px',
+                        borderRadius: '10px',
+                        border: '1px dashed var(--border-glass)',
+                        background: 'var(--bg-surface-elevated)',
+                        textAlign: 'center',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '10px'
+                      }}>
+                        <MapPin size={28} style={{ color: 'var(--accent-primary)', opacity: 0.85 }} />
+                        <div>
+                          <div style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                            No locations in Places Bank yet
+                          </div>
+                          <p style={{ margin: '4px 0 0 0', fontSize: '0.76rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                            Add destinations or folders from your library to drag places onto your itinerary days.
+                          </p>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', marginTop: '4px' }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => setShowAddLocationDropdown(true)}
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.76rem', height: '30px', margin: 0 }}
+                          >
+                            + Add Existing Locations
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => setShowAddFolderModal(true)}
+                            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.76rem', height: '30px', margin: 0 }}
+                          >
+                            + Create New
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const q = (stopPlaceSearch || '').trim().toLowerCase();
+                  const filteredCards = displayBankLocations
+                    .map(loc => {
+                      const placesInThisLoc = places.filter(p => String(p.location_id) === String(loc.id));
+                      const locNameMatches = !q || (loc.name || '').toLowerCase().includes(q);
+                      const folderPlaces = locNameMatches
+                        ? placesInThisLoc
+                        : placesInThisLoc.filter(p =>
+                            (p.name || '').toLowerCase().includes(q) ||
+                            (p.category || '').toLowerCase().includes(q)
+                          );
+                      if (q && !locNameMatches && folderPlaces.length === 0) {
+                        return null;
+                      }
+                      return { loc, placesInThisLoc, folderPlaces };
+                    })
+                    .filter(Boolean);
+
+                  const filteredStandalonePlaces = standaloneCollectionPlaces.filter(p =>
+                    !q ||
+                    (p.name || '').toLowerCase().includes(q) ||
+                    (p.category || '').toLowerCase().includes(q)
+                  );
+
+                  if (filteredCards.length === 0 && filteredStandalonePlaces.length === 0) {
+                    return (
+                      <div style={{
+                        padding: '20px 14px',
+                        borderRadius: '10px',
+                        border: '1px dashed var(--border-glass)',
+                        textAlign: 'center',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '8px'
+                      }}>
+                        <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                          No locations or places match &ldquo;{stopPlaceSearch}&rdquo;.
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => setStopPlaceSearch('')}
+                          style={{ width: 'auto', padding: '4px 12px', fontSize: '0.75rem', height: '28px', margin: 0 }}
+                        >
+                          Clear Search
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  const scheduledPlaceIds = itineraries
+                    .filter(i => String(i.trip_id) === String(selectedTrip.id))
+                    .map(i => String(i.place_id));
+                  const assignedDayLocations = Object.values(tripNotesObj.dayLocations || {}).flat();
+                  const assignedHotelIds = Object.values(tripNotesObj.hotels || {}).flat();
+
+                  return (
+                    <>
+                      {filteredCards.map(({ loc, placesInThisLoc, folderPlaces }) => {
+                    const hasScheduledPlaces = placesInThisLoc.some(p => scheduledPlaceIds.includes(String(p.id)));
                     const isLocationAssignedToDay = assignedDayLocations.some(locId => String(locId) === String(loc.id));
-
-                    const assignedHotelIds = Object.values(tripNotesObj.hotels || {});
                     const isHotelInLocationAssigned = placesInThisLoc.some(p => assignedHotelIds.some(hId => String(hId) === String(p.id)));
-
                     const isFolderInUse = hasScheduledPlaces || isLocationAssignedToDay || isHotelInLocationAssigned;
 
                     const handleRemoveFolderFromBank = async (e) => {
                       e.stopPropagation();
-                      const updatedLocIds = stopFilterLocationIds.filter(id => id !== loc.id);
+                      const updatedLocIds = stopFilterLocationIds.filter(id => String(id) !== String(loc.id));
                       setStopFilterLocationIds(updatedLocIds);
 
                       if (selectedTrip) {
                         const existingNotes = safeParseNotes(selectedTrip.notes);
-                        const savedLocIds = existingNotes.locationIds || [];
-                        existingNotes.locationIds = savedLocIds.filter(id => id !== loc.id);
+                        const savedLocIds = safeParseArray(existingNotes.locationIds);
+                        existingNotes.locationIds = savedLocIds.filter(id => String(id) !== String(loc.id));
                         const updatedTrip = { ...selectedTrip, notes: JSON.stringify(existingNotes) };
                         await db.trips.update(selectedTrip.id, updatedTrip);
                         await queueSyncAction('trips', 'update', updatedTrip);
@@ -10597,10 +10641,10 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                         </div>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '14px' }}>
                           {folderPlaces.map(p => {
-                            const placeIdx = allPlacesSorted.findIndex(x => x.id === p.id);
+                            const placeIdx = allPlacesSorted.findIndex(x => String(x.id) === String(p.id));
                             const placeNum = placeIdx !== -1 ? placeIdx + 1 : '';
                             const badgeColor = getPlaceBadgeColor(p.id);
-                            const scheduledCount = itineraries.filter(i => i.trip_id === selectedTrip.id && i.place_id === p.id).length;
+                            const scheduledCount = itineraries.filter(i => String(i.trip_id) === String(selectedTrip.id) && String(i.place_id) === String(p.id)).length;
                             return (
                               <div 
                                 key={p.id}
@@ -10683,6 +10727,68 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       </div>
                     );
                   })}
+                      {filteredStandalonePlaces.length > 0 && (
+                        <div style={{ border: '1px dashed var(--border-glass)', borderRadius: '6px', padding: '10px', background: 'var(--bg-surface-elevated)' }}>
+                          <div style={{ fontSize: '0.85rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-primary)', marginBottom: '8px' }}>
+                            <span>📦</span> <span>Collection Places</span>
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '14px' }}>
+                            {filteredStandalonePlaces.map(p => {
+                              const placeIdx = allPlacesSorted.findIndex(x => String(x.id) === String(p.id));
+                              const placeNum = placeIdx !== -1 ? placeIdx + 1 : '';
+                              const badgeColor = getPlaceBadgeColor(p.id);
+                              const scheduledCount = itineraries.filter(i => String(i.trip_id) === String(selectedTrip.id) && String(i.place_id) === String(p.id)).length;
+                              return (
+                                <div
+                                  key={p.id}
+                                  draggable={true}
+                                  onDragStart={(e) => {
+                                    e.dataTransfer.setData('text/plain', JSON.stringify({ type: 'place', id: p.id }));
+                                  }}
+                                  style={{
+                                    background: 'var(--bg-app)', border: '1px solid var(--border-glass)',
+                                    padding: '6px 10px', borderRadius: '4px', cursor: 'grab', fontSize: '0.75rem',
+                                    display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--text-primary)'
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    {placeNum ? (
+                                      <span style={{
+                                        width: '20px', height: '20px', borderRadius: '50%', background: badgeColor,
+                                        color: '#fff', fontSize: '0.7rem', fontWeight: 'bold',
+                                        display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0
+                                      }}>
+                                        {placeNum}
+                                      </span>
+                                    ) : <span>📍</span>}
+                                    <span>{p.name}</span>
+                                  </div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    {scheduledCount > 0 && (
+                                      <span style={{ fontSize: '0.65rem', color: 'var(--accent-primary)', background: 'rgba(59, 130, 246, 0.12)', border: '1px solid rgba(59, 130, 246, 0.3)', borderRadius: '10px', padding: '1px 6px', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                                        ✓ Added{scheduledCount > 1 ? ` (${scheduledCount}×)` : ''}
+                                      </span>
+                                    )}
+                                    <span style={{ fontSize: '0.65rem', color: 'var(--text-secondary)' }}>({p.category || 'Place'})</span>
+                                    {isMobile && (
+                                      <button
+                                        onClick={() => handleMobileAddStop(p)}
+                                        className="btn btn-primary"
+                                        style={{ width: '20px', height: '20px', padding: 0, margin: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.8rem', borderRadius: '4px' }}
+                                      >
+                                        +
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -11451,6 +11557,77 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         token={token}
         onSelectTrip={handleTripCardClick}
       />
+
+      {/* Global Travel Footprint Modal (Option D) */}
+      {showFootprintModal && (
+        <GlobalTravelFootprintModal
+          footprintData={footprintData}
+          loading={loadingFootprint}
+          token={token}
+          onFootprintUpdated={setFootprintData}
+          onClose={() => setShowFootprintModal(false)}
+        />
+      )}
+
+      {/* Immich Trip Photo Album Modal */}
+      {showTripImmichModal && (
+        <TripImmichAlbumModal
+          isOpen={showTripImmichModal}
+          onClose={() => {
+            setShowTripImmichModal(false);
+            setEditingTripAlbum(null);
+          }}
+          trip={currentTrip}
+          locations={locations}
+          itineraries={itineraries}
+          places={places}
+          token={token}
+          onSaveAlbum={handleSaveTripImmichAlbum}
+          existingAlbum={editingTripAlbum}
+        />
+      )}
+
+      {/* Custom Trip Cover Picker Modal */}
+      {showCoverPickerModal && currentTrip && !isReadOnlyTrip && (
+        <TripCoverPickerModal
+          isOpen={showCoverPickerModal}
+          trip={currentTrip}
+          currentCover={currentTripCoverPhoto}
+          candidatePhotos={currentTripCandidatePhotos}
+          token={token}
+          onSave={handleUpdateTripCover}
+          onClose={() => setShowCoverPickerModal(false)}
+        />
+      )}
+
+      {tripToastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print"
+          style={{
+            position: 'fixed',
+            bottom: '24px',
+            right: '24px',
+            zIndex: 1300,
+            maxWidth: '420px',
+            padding: '10px 16px',
+            borderRadius: '10px',
+            background: 'var(--bg-surface-elevated)',
+            color: 'var(--text-primary)',
+            border: '1px solid rgba(16, 185, 129, 0.45)',
+            boxShadow: '0 10px 28px rgba(0, 0, 0, 0.28)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            fontSize: '0.84rem',
+            fontWeight: 600
+          }}
+        >
+          <CheckCircle2 size={16} style={{ color: '#10b981', flexShrink: 0 }} aria-hidden="true" />
+          <span>{tripToastMessage}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -11807,7 +11984,7 @@ function ImportTripModal({ isOpen, onClose, token, onSelectTrip }) {
 
                 {parsedBundle.trip?.start_date && (
                   <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                    📅 Start Date: {parsedBundle.trip.start_date} {parsedBundle.trip.end_date ? `to ${parsedBundle.trip.end_date}` : ''}
+                    📅 Start Date: {formatAppDate(parsedBundle.trip.start_date)} {parsedBundle.trip.end_date ? `to ${formatAppDate(parsedBundle.trip.end_date)}` : ''}
                   </p>
                 )}
 
@@ -11868,591 +12045,3 @@ function ImportTripModal({ isOpen, onClose, token, onSelectTrip }) {
   );
 }
 
-const ItineraryDay = ({ 
-  dayId,
-  isCollapsed = false,
-  onToggleCollapse,
-  date, 
-  label, 
-  items, 
-  places, 
-  distances, 
-  reservations, 
-  selectedTrip, 
-  tripModeActive, 
-  handleViewAttachment, 
-  handleDeleteReservation, 
-  handleDeleteItineraryItem, 
-  fetchOSRMDistance, 
-  getHaversine,
-  sortedActivePlaces = [],
-  dayColor,
-  userAddresses = [],
-  locations = [],
-  photos = [],
-  isFirstDay = false,
-  isLastDay = false,
-  prevDay = null,
-  nextDay = null,
-  pageBreakBefore = false,
-  onUpdateTrip
-}) => {
-  const combinedPlaces = useMemo(() => {
-    const homePlaces = (userAddresses || []).map(addr => ({
-      id: `home_${addr.id}`,
-      address_id: addr.id,
-      is_home: true,
-      name: `🏠 ${addr.label}`,
-      category: 'Home Address',
-      latitude: (addr.latitude !== null && addr.latitude !== undefined && addr.latitude !== '' && !isNaN(Number(addr.latitude))) ? parseFloat(addr.latitude) : null,
-      longitude: (addr.longitude !== null && addr.longitude !== undefined && addr.longitude !== '' && !isNaN(Number(addr.longitude))) ? parseFloat(addr.longitude) : null,
-      address: addr.address || ''
-    }));
-    return [...places, ...homePlaces];
-  }, [places, userAddresses]);
-
-  const findUserAddress = (addrId) => {
-    if (!addrId || !Array.isArray(userAddresses)) return null;
-    const strId = String(addrId).trim();
-    return userAddresses.find(a => 
-      String(a.id) === strId || 
-      `home_${a.id}` === strId || 
-      (a.label && a.label.toLowerCase() === strId.toLowerCase()) || 
-      (a.address && a.address.toLowerCase() === strId.toLowerCase())
-    ) || null;
-  };
-
-  const notesObj = safeParseNotes(selectedTrip?.notes);
-  const hotelsObj = notesObj.hotels || {};
-  const dayEndpoints = notesObj.dayEndpoints || {};
-  const dayStayBehaviors = notesObj.dayStayBehaviors || {};
-  const segmentTransport = notesObj.segmentTransport || {};
-  const outboundJourney = notesObj.outboundJourney || { mode: 'drive' };
-  const returnJourney = notesObj.returnJourney || { mode: 'drive' };
-
-  const startFromHome = dayEndpoints[date]?.startFromHome ?? (isFirstDay && Boolean(selectedTrip?.start_address_id));
-  const lastDayGoHome = dayEndpoints[date]?.lastDayGoHome ?? (isLastDay && Boolean(selectedTrip?.stop_address_id));
-  const driveToStayFirst = dayEndpoints[date]?.driveToStayFirst ?? false;
-  const stayBehavior = dayStayBehaviors[date] || 'stay_night';
-  const isMultiModalOutbound = isFirstDay && outboundJourney.mode && outboundJourney.mode !== 'drive';
-  const isMultiModalReturn = isLastDay && returnJourney.mode && returnJourney.mode !== 'drive';
-
-  const hotelPlaceId = hotelsObj[date];
-  const hotelPlace = hotelPlaceId ? combinedPlaces.find(p => String(p.id) === String(hotelPlaceId)) : null;
-  const startAddrObj = (isFirstDay && selectedTrip?.start_address_id && startFromHome) ? findUserAddress(selectedTrip.start_address_id) : null;
-  const stopAddrObj = (isLastDay && selectedTrip?.stop_address_id && lastDayGoHome) ? findUserAddress(selectedTrip.stop_address_id) : null;
-
-  // Inter-day location & stay transition detection
-  const prevHotelId = prevDay ? (hotelsObj[prevDay.date] || null) : null;
-  const prevHotelPlace = prevHotelId ? combinedPlaces.find(p => String(p.id) === String(prevHotelId)) : null;
-  const prevLocId = prevDay ? (getScalarDayLocationId(notesObj.dayLocations, prevDay.date) || null) : null;
-  const curLocId = getScalarDayLocationId(notesObj.dayLocations, date) || null;
-
-  const isLocationOrStayChanged = Boolean(prevDay) && (
-    (curLocId && prevLocId && String(curLocId) !== String(prevLocId)) ||
-    (hotelPlaceId && prevHotelId && String(hotelPlaceId) !== String(prevHotelId)) ||
-    (!prevHotelId && Boolean(hotelPlaceId) && Boolean(prevLocId || curLocId))
-  );
-
-  // Assemble complete day elements in chronological flow
-  const dayElements = useMemo(() => {
-    const elems = [];
-
-    // 1. Depart Stay / Check-in
-    if (isFirstDay) {
-      if (hotelPlace && Boolean(driveToStayFirst)) {
-        elems.push({
-          place: hotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'stay_origin',
-          label: `🏨 Check-in / Bag Drop: ${hotelPlace.name}`
-        });
-      }
-    } else if (isLocationOrStayChanged) {
-      // Transition Day: Depart from previous hotel/stay if available
-      if (prevHotelPlace) {
-        elems.push({
-          place: prevHotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'stay_origin',
-          label: `🏨 Depart: ${prevHotelPlace.name}`
-        });
-      }
-      // If Transit to Stay First is checked, drop bags / check-in at new hotel first
-      if (hotelPlace && Boolean(driveToStayFirst)) {
-        elems.push({
-          place: hotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'stay_checkin',
-          label: `🏨 Check-in / Bag Drop: ${hotelPlace.name}`
-        });
-      }
-    } else if (hotelPlace && (stayBehavior === 'stay_night' || stayBehavior === 'checkout')) {
-      // Regular Day (same hotel/location)
-      const firstItemIsHotel = items.length > 0 && String(items[0].place_id) === String(hotelPlace.id);
-      if (!firstItemIsHotel) {
-        elems.push({
-          place: hotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'stay_origin',
-          label: stayBehavior === 'checkout' ? `🏨 Checkout: ${hotelPlace.name}` : `🏨 Stay: ${hotelPlace.name}`
-        });
-      }
-    }
-
-    // 2. Sightseeing Stops
-    items.forEach(item => {
-      const stopPlace = combinedPlaces.find(p => p.id === item.place_id);
-      if (stopPlace) {
-        elems.push({ place: stopPlace, itemObj: item, isHotel: false });
-      }
-    });
-
-    // 3. Closing Endpoints (Stay overnight / Next stay for intermediate days)
-    if (!isLastDay && hotelPlace && (stayBehavior === 'stay_night' || stayBehavior === 'late_checkin')) {
-      const lastItem = items[items.length - 1];
-      const lastItemIsHotel = lastItem && lastItem.place_id === hotelPlace.id;
-      if (!lastItemIsHotel) {
-        elems.push({
-          place: hotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'stay_return',
-          label: stayBehavior === 'late_checkin' ? `🏨 Late Check-in: ${hotelPlace.name}` : `🏨 Stay: ${hotelPlace.name}`
-        });
-      }
-    } else if (stayBehavior === 'checkout' && !isLastDay && nextDay) {
-      const nextHotelId = hotelsObj[nextDay.date];
-      const nextHotelPlace = nextHotelId ? combinedPlaces.find(p => String(p.id) === String(nextHotelId)) : null;
-      const nextLocId = getScalarDayLocationId(notesObj.dayLocations, nextDay.date) || null;
-      const nextLocObj = nextLocId ? (locations || []).find(l => String(l.id) === String(nextLocId)) : null;
-
-      if (nextHotelPlace) {
-        elems.push({
-          place: nextHotelPlace,
-          isFixedEndpoint: true,
-          endpointType: 'next_stay',
-          label: `🏨 Next Stay: ${nextHotelPlace.name}`
-        });
-      } else if (nextLocObj) {
-        elems.push({
-          place: {
-            ...nextLocObj,
-            id: `next_loc_${nextLocObj.id}`,
-            name: nextLocObj.name,
-            category: 'Location',
-            is_location: true
-          },
-          isFixedEndpoint: true,
-          endpointType: 'next_location',
-          label: `📍 Next Location: ${nextLocObj.name}`
-        });
-      }
-    }
-
-    return elems;
-  }, [isFirstDay, isLastDay, isLocationOrStayChanged, prevHotelPlace, driveToStayFirst, hotelPlace, stayBehavior, items, combinedPlaces, nextDay, hotelsObj, notesObj, locations]);
-
-  // Compute segment distances
-  const dayDistancesList = useMemo(() => {
-    const list = [];
-    for (let i = 1; i < dayElements.length; i++) {
-      const p1 = dayElements[i - 1].place;
-      const p2 = dayElements[i].place;
-      if (p1 && p2) {
-        const segKey = `${date}_${p1.id}_${p2.id}`;
-        const segConfig = segmentTransport[segKey] || {};
-        const mode = segConfig.mode || 'drive';
-
-        if (p1.latitude === p2.latitude && p1.longitude === p2.longitude) {
-          list.push({ distance: 0, duration: 0, mode });
-          continue;
-        }
-
-        if (mode === 'flight') {
-          const hav = Math.round(getHaversine(p1, p2) * 10) / 10;
-          const customDur = segConfig.durationMinutes ? parseInt(segConfig.durationMinutes, 10) : Math.round(hav / 800 * 60) + 60;
-          list.push({ distance: hav, duration: customDur, mode: 'flight', notes: segConfig.notes });
-        } else if (mode === 'train' || mode === 'ferry') {
-          const hav = Math.round(getHaversine(p1, p2) * 10) / 10;
-          const customDur = segConfig.durationMinutes ? parseInt(segConfig.durationMinutes, 10) : Math.round(hav / (mode === 'train' ? 100 : 30) * 60);
-          list.push({ distance: hav, duration: customDur, mode, notes: segConfig.notes });
-        } else {
-          const key = `${p1.id}-${p2.id}`;
-          let distObj = distances[key];
-          if (distObj === undefined) {
-            const hav = getHaversine(p1, p2);
-            distObj = { distance: hav, duration: Math.round(hav / 40 * 60), mode };
-          } else if (typeof distObj === 'object') {
-            distObj = { ...distObj, mode };
-          } else {
-            distObj = { distance: distObj, duration: 0, mode };
-          }
-          if (segConfig.durationMinutes) {
-            distObj = { ...distObj, duration: parseInt(segConfig.durationMinutes, 10), notes: segConfig.notes };
-          }
-          list.push(distObj);
-        }
-      } else {
-        list.push({ distance: 0, duration: 0, mode: 'drive' });
-      }
-    }
-    return list;
-  }, [dayElements, distances, segmentTransport, date, getHaversine]);
-
-  const { dayTotalDistance, dayTotalDuration } = useMemo(() => {
-    let dist = 0;
-    let dur = 0;
-    dayDistancesList.forEach(item => {
-      if (typeof item === 'object') {
-        dist += item.distance || 0;
-        dur += item.duration || 0;
-      } else if (typeof item === 'number') {
-        dist += item;
-      }
-    });
-    return { dayTotalDistance: Math.round(dist * 10) / 10, dayTotalDuration: dur };
-  }, [dayDistancesList]);
-
-  const dayReservations = reservations.filter(r => {
-    if (r.trip_id !== selectedTrip?.id) return false;
-    try {
-      const details = typeof r.details === 'string' ? JSON.parse(r.details) : r.details;
-      return details && details.date === date;
-    } catch (e) {
-      return false;
-    }
-  });
-
-  const stayRes = dayReservations.find(r => r.type === 'stay' || r.type === 'hotel');
-  const stayLocation = hotelPlace ? hotelPlace.name : (stayRes ? stayRes.title : '');
-
-  const assignedDayLocId = (() => {
-    const notesObj = safeParseNotes(selectedTrip?.notes);
-    return getScalarDayLocationId(notesObj.dayLocations, date);
-  })();
-  const assignedDayLocName = (locations || []).find(l => l.id === assignedDayLocId)?.name || '';
-
-  return (
-    <div 
-      id={dayId}
-      className={`itinerary-day-card ${pageBreakBefore ? 'print-page-break-day' : ''}`}
-      style={{ 
-        '--day-accent-color': dayColor,
-        scrollMarginTop: '130px',
-        marginBottom: '20px',
-        background: `linear-gradient(135deg, ${dayColor}0f 0%, var(--bg-surface-elevated) 100%)`,
-        border: '1px solid var(--border-glass)',
-        borderLeft: `4px solid ${dayColor}`,
-        borderRadius: 'var(--radius-md)',
-        padding: '18px 20px',
-        boxShadow: '0 4px 16px rgba(0, 0, 0, 0.25)'
-      }}
-    >
-      {/* Day Header Banner */}
-      <div className="itinerary-day-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: isCollapsed ? 'none' : '1px solid var(--border-glass)', paddingBottom: isCollapsed ? 0 : '12px', marginBottom: isCollapsed ? 0 : '14px', flexWrap: 'wrap', gap: '10px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', cursor: onToggleCollapse ? 'pointer' : 'default' }} onClick={onToggleCollapse}>
-          {onToggleCollapse && (
-            <button
-              type="button"
-              className="no-print"
-              style={{ background: 'rgba(255,255,255,0.06)', border: '1px solid var(--border-glass)', borderRadius: '6px', width: '26px', height: '26px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', cursor: 'pointer' }}
-              title={isCollapsed ? "Expand Day" : "Collapse Day"}
-            >
-              {isCollapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
-            </button>
-          )}
-          <span 
-            className="itinerary-day-badge"
-            style={{ 
-              background: dayColor, 
-              color: '#fff', 
-              padding: '5px 12px', 
-              borderRadius: '6px', 
-              fontWeight: 'bold', 
-              fontSize: '0.85rem', 
-              display: 'inline-flex', 
-              alignItems: 'center', 
-              gap: '6px', 
-              boxShadow: `0 2px 8px ${dayColor}40`,
-              letterSpacing: '0.02em'
-            }}
-          >
-            🗓️ {label || date}
-          </span>
-          {assignedDayLocName && (
-            <span className="itinerary-day-loc-badge" style={{ 
-              fontSize: '0.8rem', 
-              color: dayColor, 
-              background: `${dayColor}18`, 
-              border: `1px solid ${dayColor}35`, 
-              padding: '4px 10px', 
-              borderRadius: '6px', 
-              fontWeight: '600',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px'
-            }}>
-              📍 {assignedDayLocName}
-            </span>
-          )}
-          {stayLocation && (
-            <span className="itinerary-day-stay-badge" style={{ 
-              fontSize: '0.8rem', 
-              color: 'var(--text-secondary)', 
-              background: 'rgba(255,255,255,0.06)', 
-              border: '1px solid var(--border-glass)', 
-              padding: '4px 10px', 
-              borderRadius: '6px', 
-              fontWeight: 'normal',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px'
-            }}>
-              🏨 Stay: {stayLocation}
-            </span>
-          )}
-        </div>
-        
-        {dayTotalDistance > 0 && (
-          <span className="itinerary-day-metrics" style={{ 
-            fontSize: '0.78rem', 
-            color: 'var(--text-secondary)', 
-            background: 'rgba(255,255,255,0.05)', 
-            border: '1px solid var(--border-glass)', 
-            padding: '4px 10px', 
-            borderRadius: '6px', 
-            fontWeight: '500' 
-          }}>
-            {dayElements.filter(e => !e.isFixedEndpoint).length} {dayElements.filter(e => !e.isFixedEndpoint).length === 1 ? 'stop' : 'stops'} • {dayTotalDistance} km {dayTotalDuration > 0 ? `(${formatDuration(dayTotalDuration)})` : ''}
-          </span>
-        )}
-      </div>
-
-      <div className={isCollapsed ? 'collapsed-on-screen' : ''}>
-        {/* Display reservations directly below the date */}
-        {dayReservations.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
-            {dayReservations.map(r => {
-              let fileExt = '';
-              if (r.file_path) {
-                fileExt = r.file_path.split('.').pop().toLowerCase();
-              }
-              const details = typeof r.details === 'string' ? JSON.parse(r.details) : r.details || {};
-              return (
-                <div 
-                  key={r.id} 
-                  style={{ 
-                    background: 'var(--bg-surface-elevated)', 
-                    border: '1px solid var(--border-glass)', 
-                    borderRadius: '4px', 
-                    padding: '4px 8px', 
-                    fontSize: '0.75rem', 
-                    display: 'flex', 
-                    alignItems: 'center', 
-                    gap: '6px',
-                    color: 'var(--text-primary)'
-                  }}
-                >
-                  <span>🏢 {r.name || r.type}</span>
-                  {details.confirmation && <span style={{ color: 'var(--text-muted)' }}>({details.confirmation})</span>}
-                  {r.file_path && (
-                    <button 
-                      onClick={() => handleViewAttachment(r)}
-                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--accent-primary)' }}
-                      title="View attachment"
-                    >
-                      📎
-                    </button>
-                  )}
-                  {!tripModeActive && (
-                    <button 
-                      onClick={() => handleDeleteReservation(r.id)}
-                      style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--danger)', fontSize: '0.7rem' }}
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Boarding Pass / Outbound Transit Card for Day 1 */}
-        {isFirstDay && selectedTrip && (
-          <div style={{ marginBottom: '14px' }}>
-            <JourneyTransitBanner
-              trip={selectedTrip}
-              type="outbound"
-              title="Day 1 Outbound Journey"
-              userAddresses={userAddresses}
-              firstDayDate={date}
-              firstDayStayName={stayLocation}
-              onUpdateTrip={onUpdateTrip}
-              readOnly={tripModeActive}
-            />
-          </div>
-        )}
-        
-        {dayElements.length === 0 ? (
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', padding: '8px 0', margin: 0 }}>No stops planned for this day.</p>
-        ) : (
-          <div className="timeline" style={{ position: 'relative', paddingLeft: '22px', marginTop: '14px', borderLeft: `2px solid ${dayColor}40`, marginLeft: '6px' }}>
-            {dayElements.map((el, idx) => {
-              const place = el.place;
-              const dist = dayDistancesList[idx - 1];
-              const isHomePlace = el.endpointType?.includes('home') || place?.is_home === true;
-
-              const allPlacesSorted = [...places.filter(p => p.is_folder !== 1 && !p.is_home)].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-              const placeIdx = allPlacesSorted.findIndex(x => x.id === place?.id);
-              const placeNum = placeIdx !== -1 ? placeIdx + 1 : (idx + 1);
-
-              return (
-                <div key={`${place?.id || 'elem'}-${idx}`} className="timeline-item" style={{ paddingBottom: idx === dayElements.length - 1 ? '4px' : '18px' }}>
-                  {idx > 0 && dist !== undefined && (() => {
-                    const isUsingGmaps = typeof window !== 'undefined' && 
-                      localStorage.getItem('google_maps_api_key') && 
-                      localStorage.getItem('google_maps_enabled') !== 'false';
-                    const distVal = typeof dist === 'object' ? dist.distance : dist;
-                    const durVal = typeof dist === 'object' ? dist.duration : 0;
-                    const mode = typeof dist === 'object' ? (dist.mode || 'drive') : 'drive';
-                    const modeIcon = mode === 'walk' ? '🚶' : (mode === 'flight' ? '✈️' : (mode === 'train' ? '🚆' : (mode === 'ferry' ? '⛴️' : '🚗')));
-
-                    return (
-                      <div className="timeline-distance" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: dayColor || 'var(--accent-secondary)' }}>
-                        <span>{modeIcon}</span>
-                        <img 
-                          src={isUsingGmaps ? "/gmaps.png" : "/osm.png"} 
-                          style={{ width: 12, height: 12, objectFit: 'contain' }} 
-                          alt={isUsingGmaps ? "GMaps" : "OSM"}
-                          title={isUsingGmaps ? "Route calculated via Google Maps" : "Route calculated via OpenStreetMap (OSRM)"}
-                        />
-                        <span>
-                          {distVal} km{durVal > 0 ? ` (${formatDuration(durVal)})` : ''}
-                        </span>
-                      </div>
-                    );
-                  })()}
-                  
-                  {el.isFixedEndpoint ? (
-                    <div style={{
-                      background: isHomePlace ? 'var(--endpoint-bg, rgba(74, 222, 128, 0.08))' : `${dayColor}12`,
-                      border: isHomePlace ? '1px solid var(--endpoint-border, rgba(74, 222, 128, 0.35))' : `1px solid ${dayColor}55`,
-                      padding: '10px 14px',
-                      borderRadius: '8px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '12px',
-                      fontSize: '0.85rem',
-                      color: isHomePlace ? 'var(--endpoint-color, #15803d)' : dayColor,
-                      fontWeight: 600,
-                      margin: '6px 0'
-                    }}>
-                      {(() => {
-                        const endpointPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
-                        if (!endpointPhotoUrl) return null;
-                        return (
-                          <img 
-                            src={endpointPhotoUrl} 
-                            alt={place?.name || ''} 
-                            style={{ width: '48px', height: '48px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0, border: '1px solid var(--border-glass)', boxShadow: '0 2px 6px rgba(0,0,0,0.18)' }} 
-                            loading="lazy" 
-                          />
-                        );
-                      })()}
-                      <span>{el.label}</span>
-                    </div>
-                  ) : (
-                    <div className="timeline-card" style={{
-                      background: 'var(--bg-surface-elevated)',
-                      border: '1px solid var(--border-glass)',
-                      borderLeft: isHomePlace ? '4px solid #4ade80' : `4px solid ${dayColor}`,
-                      borderRadius: 'var(--radius-sm)',
-                      padding: '12px 14px',
-                      marginTop: '6px'
-                    }}>
-                      {(() => {
-                        const stopPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
-                        return (
-                          <div style={{ display: 'flex', gap: '14px', alignItems: 'flex-start' }}>
-                            {stopPhotoUrl && (
-                              <img 
-                                src={stopPhotoUrl} 
-                                alt={place ? place.name : 'Place thumbnail'} 
-                                style={{
-                                  width: '64px',
-                                  height: '64px',
-                                  borderRadius: '8px',
-                                  objectFit: 'cover',
-                                  flexShrink: 0,
-                                  border: '1px solid var(--border-glass)',
-                                  boxShadow: '0 2px 8px rgba(0, 0, 0, 0.2)'
-                                }}
-                                loading="lazy"
-                              />
-                            )}
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-                                  <span className="timeline-stop-badge" style={{
-                                    width: '22px',
-                                    height: '22px',
-                                    borderRadius: '50%',
-                                    background: isHomePlace ? '#4ade80' : (dayColor || 'var(--accent-primary)'),
-                                    color: isHomePlace ? '#000' : '#fff',
-                                    fontSize: '0.75rem',
-                                    fontWeight: 'bold',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    flexShrink: 0
-                                  }}>
-                                    {isHomePlace ? '🏠' : placeNum}
-                                  </span>
-                                  <b style={{ color: 'var(--text-primary)', fontSize: '0.95rem' }}>
-                                    {place ? place.name : 'Unknown Stop'}
-                                  </b>
-                                </div>
-                                {!tripModeActive && el.itemObj && (
-                                  <button className="photo-action-btn" onClick={() => handleDeleteItineraryItem(el.itemObj.id)}>
-                                    <X size={12} />
-                                  </button>
-                                )}
-                              </div>
-                              {place && (
-                                <div style={{ marginTop: '3px' }}>
-                                  <span style={{ fontSize: '0.75rem', color: isHomePlace ? '#4ade80' : 'var(--text-secondary)' }}>{place.category}</span>
-                                </div>
-                              )}
-                              {place && place.notes && <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '4px', marginBottom: 0 }}>{place.notes}</p>}
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Boarding Pass / Return Transit Card for Final Day */}
-        {isLastDay && selectedTrip && (
-          <div style={{ marginTop: '14px' }}>
-            <JourneyTransitBanner
-              trip={selectedTrip}
-              type="return"
-              title={selectedTrip.length > 1 ? `Day ${selectedTrip.length} Return Journey` : "Return Journey"}
-              userAddresses={userAddresses}
-              lastDayDate={date}
-              lastDayStayName={stayLocation}
-              onUpdateTrip={onUpdateTrip}
-              readOnly={tripModeActive}
-            />
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};

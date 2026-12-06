@@ -1055,7 +1055,7 @@ export default function App() {
                 justifyContent: 'center',
                 gap: '6px',
                 background: 'var(--accent-primary)',
-                color: '#000',
+                color: '#ffffff',
                 border: 'none',
                 borderRadius: 'var(--radius-sm)',
                 fontWeight: 600,
@@ -1426,6 +1426,7 @@ export default function App() {
                     token={user.token} 
                     selectedTripId={selectedTripId}
                     onSelectTrip={handleTripSelect}
+                    onStartTripMode={() => handleToggleMode('trip')}
                     smtpEnabled={user.smtpEnabled}
                     userEmail={user.email}
                     accountOwner={{

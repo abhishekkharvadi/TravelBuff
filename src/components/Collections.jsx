@@ -1,8 +1,23 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, queueSyncAction, generateUUID } from '../clientDb.js';
-import { Plus, X, Folder, Eye, Compass, Trash2, Edit, Search, ChevronRight, ChevronDown, Sparkles, Layers, Sliders, Check, CheckSquare } from 'lucide-react';
+import { ArrowLeft, Plus, X, Folder, Eye, Compass, Trash2, Edit, Search, ChevronRight, ChevronDown, Sparkles, Layers, Sliders, Check, CheckSquare, Filter, Image as ImageIcon, RotateCcw, Star } from 'lucide-react';
 import MapView from './MapView.jsx';
+import CollectionCoverPickerModal from './collection/CollectionCoverPickerModal.jsx';
+import { collectCollectionCandidatePhotos, resolveCollectionCover } from './collection/collectionCoverUtils.js';
+import {
+  getDescendantLocationIds,
+  getEffectiveTagIds,
+  evaluateSentenceRule,
+  evaluateAutoGroupRules,
+  parseCollectionJsonArray,
+  hasConfiguredAutoRules,
+  extractLegacyClauses,
+  summarizeAutoGroupRules,
+  isValidSentenceRule
+} from '../utils/collectionRules.js';
+
+export { getDescendantLocationIds, evaluateSentenceRule, evaluateAutoGroupRules };
 
 const NestedManualSelector = ({ 
   locations, 
@@ -125,257 +140,22 @@ const NestedManualSelector = ({
   );
 };
 
-// Helper: Recursively get all descendant location IDs for a given folder or location ID
-export const getDescendantLocationIds = (targetId, locations) => {
-  let ids = [targetId];
-  const directChildren = locations.filter(l => l.parent_id && String(l.parent_id) === String(targetId));
-  for (const child of directChildren) {
-    ids.push(child.id);
-    if (child.is_folder === 1) {
-      ids = ids.concat(getDescendantLocationIds(child.id, locations));
-    }
-  }
-  return Array.from(new Set(ids));
-};
-
-// Helper: Evaluates a single sentence rule against an entity (location or place)
-export const evaluateSentenceRule = (entity, isPlace, ruleItem, locations, places, tags, entityTags) => {
-  if (!ruleItem || !ruleItem.values || ruleItem.values.length === 0) return true;
-  const isNot = ruleItem.condition === 'is not';
-  const matchType = ruleItem.match_type || 'OR';
-  const field = (ruleItem.field || '').toLowerCase();
-
-  let isMatch = false;
-
-  if (field === 'location') {
-    // Collect all target location IDs including subfolders and children recursively
-    const expandedTargetIds = new Set();
-    ruleItem.values.forEach(v => {
-      // Check by ID
-      const locById = locations.find(l => l.id === v);
-      if (locById) {
-        getDescendantLocationIds(locById.id, locations).forEach(id => expandedTargetIds.add(id));
-      }
-      // Check by Name
-      const locByName = locations.find(l => l.name.toLowerCase() === v.toLowerCase());
-      if (locByName) {
-        getDescendantLocationIds(locByName.id, locations).forEach(id => expandedTargetIds.add(id));
-      }
-      expandedTargetIds.add(v);
-    });
-
-    if (isPlace) {
-      isMatch = entity.location_id ? expandedTargetIds.has(entity.location_id) : false;
-    } else {
-      isMatch = expandedTargetIds.has(entity.id);
-    }
-  } else if (field === 'category') {
-    if (isPlace) {
-      isMatch = ruleItem.values.some(v => (entity.category || '').toLowerCase() === v.toLowerCase());
-    } else {
-      // Folders do not have categories. Leaf locations match only if they directly contain places with this category.
-      if (entity.is_folder === 1) {
-        isMatch = false;
-      } else {
-        isMatch = places.some(p => p.location_id === entity.id && ruleItem.values.some(v => (p.category || '').toLowerCase() === v.toLowerCase()));
-      }
-    }
-  } else if (field === 'tag') {
-    const itemTagIds = entityTags.filter(et => et.entity_id === entity.id).map(et => et.tag_id);
-    const itemTagNames = tags.filter(t => itemTagIds.includes(t.id)).map(t => t.name.toLowerCase());
-    
-    if (matchType === 'AND') {
-      isMatch = ruleItem.values.every(v => itemTagIds.includes(v) || itemTagNames.includes(v.toLowerCase()));
-    } else {
-      isMatch = ruleItem.values.some(v => itemTagIds.includes(v) || itemTagNames.includes(v.toLowerCase()));
-    }
-  } else if (field === 'keyword') {
-    const kwList = ruleItem.values.map(v => v.trim().toLowerCase()).filter(Boolean);
-    if (kwList.length === 0) return true;
-
-    if (isPlace) {
-      const text = ((entity.name || '') + ' ' + (entity.notes || '') + ' ' + (entity.category || '')).toLowerCase();
-      isMatch = matchType === 'AND' ? kwList.every(kw => text.includes(kw)) : kwList.some(kw => text.includes(kw));
-    } else {
-      const directPlaces = places.filter(p => p.location_id === entity.id);
-      const directPlacesText = directPlaces.map(p => (p.name || '') + ' ' + (p.notes || '') + ' ' + (p.category || '')).join(' ');
-      const text = ((entity.name || '') + ' ' + (entity.notes || '') + ' ' + directPlacesText).toLowerCase();
-      isMatch = matchType === 'AND' ? kwList.every(kw => text.includes(kw)) : kwList.some(kw => text.includes(kw));
-    }
-  } else {
-    isMatch = true;
-  }
-
-  return isNot ? !isMatch : isMatch;
-};
-
-// Helper: Evaluates auto-group rules across locations and places
-export const evaluateAutoGroupRules = (rules, locations, places, tags, entityTags) => {
-  if (!rules || rules.length === 0) return { locations: [], places: [] };
-  const rule = rules[0];
-  const op = rule.operator || 'OR';
-
-  // 1. Sentence-based Advanced Groups
-  if (op === 'ADVANCED') {
-    const groups = rule.groups || [];
-    const outerJoin = rule.outer_join || rule.group_combine_op || 'OR';
-
-    if (groups.length === 0) return { locations: [], places: [] };
-
-    const evalEntityInGroup = (entity, isPlace, group) => {
-      // Check if group has sentence rules
-      if (group.rules && group.rules.length > 0) {
-        const innerJoin = group.inner_join || group.operator || 'AND';
-        if (innerJoin === 'AND') {
-          return group.rules.every(r => evaluateSentenceRule(entity, isPlace, r, locations, places, tags, entityTags));
-        } else {
-          return group.rules.some(r => evaluateSentenceRule(entity, isPlace, r, locations, places, tags, entityTags));
-        }
-      }
-
-      // Legacy group evaluation fallback
-      const targetLocIds = group.location_ids || [];
-      const expandedTargetLocIds = [];
-      targetLocIds.forEach(id => {
-        getDescendantLocationIds(id, locations).forEach(dId => expandedTargetLocIds.push(dId));
-      });
-      const targetTagIds = group.tag_ids || [];
-      const targetCategories = group.categories || [];
-      const keyword = (group.keywords || '').trim().toLowerCase();
-      const kwList = keyword ? keyword.split(',').map(k => k.trim()).filter(Boolean) : [];
-      const groupOp = group.operator || 'AND';
-
-      const hasAny = targetLocIds.length > 0 || targetTagIds.length > 0 || targetCategories.length > 0 || kwList.length > 0;
-      if (!hasAny) return false;
-
-      const locMatches = expandedTargetLocIds.length > 0 ? (isPlace ? expandedTargetLocIds.includes(entity.location_id) : expandedTargetLocIds.includes(entity.id)) : null;
-      let tagMatches = null;
-      if (targetTagIds.length > 0) {
-        const itemTagIds = entityTags.filter(et => et.entity_id === entity.id).map(et => et.tag_id);
-        tagMatches = groupOp === 'AND' ? targetTagIds.every(tid => itemTagIds.includes(tid)) : targetTagIds.some(tid => itemTagIds.includes(tid));
-      }
-      let catMatches = null;
-      if (targetCategories.length > 0) {
-        catMatches = isPlace ? targetCategories.includes(entity.category) : false;
-      }
-      let kwMatches = null;
-      if (kwList.length > 0) {
-        const text = ((entity.name || '') + ' ' + (entity.notes || '') + ' ' + (isPlace ? entity.category || '' : '')).toLowerCase();
-        kwMatches = groupOp === 'AND' ? kwList.every(kw => text.includes(kw)) : kwList.some(kw => text.includes(kw));
-      }
-
-      const active = [locMatches, tagMatches, catMatches, kwMatches].filter(v => v !== null);
-      if (active.length === 0) return false;
-      return groupOp === 'AND' ? active.every(Boolean) : active.some(Boolean);
-    };
-
-    const matchedLocs = locations.filter(loc => {
-      return outerJoin === 'AND'
-        ? groups.every(g => evalEntityInGroup(loc, false, g))
-        : groups.some(g => evalEntityInGroup(loc, false, g));
-    });
-
-    const matchedPlaces = places.filter(p => {
-      return outerJoin === 'AND'
-        ? groups.every(g => evalEntityInGroup(p, true, g))
-        : groups.some(g => evalEntityInGroup(p, true, g));
-    });
-
-    return { locations: matchedLocs, places: matchedPlaces };
-  }
-
-  // 2. Sentence-based Flat Clauses (OR / AND)
-  if (rule.clauses && rule.clauses.length > 0) {
-    const isAnd = op === 'AND';
-    const matchedLocs = locations.filter(loc => {
-      return isAnd
-        ? rule.clauses.every(c => evaluateSentenceRule(loc, false, c, locations, places, tags, entityTags))
-        : rule.clauses.some(c => evaluateSentenceRule(loc, false, c, locations, places, tags, entityTags));
-    });
-
-    const matchedPlaces = places.filter(p => {
-      return isAnd
-        ? rule.clauses.every(c => evaluateSentenceRule(p, true, c, locations, places, tags, entityTags))
-        : rule.clauses.some(c => evaluateSentenceRule(p, true, c, locations, places, tags, entityTags));
-    });
-
-    return { locations: matchedLocs, places: matchedPlaces };
-  }
-
-  // 3. Legacy Flat OR / AND evaluation fallback
-  const targetLocIds = rule.location_ids || [];
-  const expandedTargetLocIds = [];
-  targetLocIds.forEach(id => {
-    getDescendantLocationIds(id, locations).forEach(dId => expandedTargetLocIds.push(dId));
-  });
-  const targetTagIds = rule.tag_ids || [];
-  const targetCategories = rule.categories || [];
-  const keyword = (rule.keywords || '').trim().toLowerCase();
-  const kwList = keyword ? keyword.split(',').map(k => k.trim()).filter(Boolean) : [];
-
-  if (op === 'OR') {
-    const matchedLocs = locations.filter(loc => {
-      const matchesLoc = expandedTargetLocIds.length > 0 && expandedTargetLocIds.includes(loc.id);
-      const locTagIds = entityTags.filter(et => et.entity_id === loc.id).map(et => et.tag_id);
-      const matchesTag = targetTagIds.length > 0 && targetTagIds.some(tid => locTagIds.includes(tid));
-      const matchesKw = kwList.length > 0 && kwList.some(kw => (loc.name || '').toLowerCase().includes(kw) || (loc.notes || '').toLowerCase().includes(kw));
-      return matchesLoc || matchesTag || matchesKw;
-    });
-
-    const matchedPlaces = places.filter(p => {
-      const matchesLoc = expandedTargetLocIds.length > 0 && expandedTargetLocIds.includes(p.location_id);
-      const placeTagIds = entityTags.filter(et => et.entity_id === p.id).map(et => et.tag_id);
-      const matchesTag = targetTagIds.length > 0 && targetTagIds.some(tid => placeTagIds.includes(tid));
-      const matchesCategory = targetCategories.length > 0 && targetCategories.includes(p.category);
-      const matchesKw = kwList.length > 0 && kwList.some(kw => (p.name || '').toLowerCase().includes(kw) || (p.notes || '').toLowerCase().includes(kw) || (p.category || '').toLowerCase().includes(kw));
-      return matchesLoc || matchesTag || matchesCategory || matchesKw;
-    });
-
-    return { locations: matchedLocs, places: matchedPlaces };
-  }
-
-  if (op === 'AND') {
-    const matchedLocs = locations.filter(loc => {
-      if (expandedTargetLocIds.length > 0 && !expandedTargetLocIds.includes(loc.id)) return false;
-      if (targetTagIds.length > 0) {
-        const locTagIds = entityTags.filter(et => et.entity_id === loc.id).map(et => et.tag_id);
-        if (!targetTagIds.every(tid => locTagIds.includes(tid))) return false;
-      }
-      if (kwList.length > 0) {
-        const matchesKw = kwList.every(kw => (loc.name || '').toLowerCase().includes(kw) || (loc.notes || '').toLowerCase().includes(kw));
-        if (!matchesKw) return false;
-      }
-      if (targetCategories.length > 0) return false;
-      return expandedTargetLocIds.length > 0 || targetTagIds.length > 0 || kwList.length > 0;
-    });
-
-    const matchedPlaces = places.filter(p => {
-      if (expandedTargetLocIds.length > 0 && !expandedTargetLocIds.includes(p.location_id)) return false;
-      if (targetCategories.length > 0 && !targetCategories.includes(p.category)) return false;
-      if (targetTagIds.length > 0) {
-        const placeTagIds = entityTags.filter(et => et.entity_id === p.id).map(et => et.tag_id);
-        if (!targetTagIds.every(tid => placeTagIds.includes(tid))) return false;
-      }
-      if (kwList.length > 0) {
-        const matchesKw = kwList.every(kw => (p.name || '').toLowerCase().includes(kw) || (p.notes || '').toLowerCase().includes(kw) || (p.category || '').toLowerCase().includes(kw));
-        if (!matchesKw) return false;
-      }
-      return expandedTargetLocIds.length > 0 || targetCategories.length > 0 || targetTagIds.length > 0 || kwList.length > 0;
-    });
-
-    return { locations: matchedLocs, places: matchedPlaces };
-  }
-
-  return { locations: [], places: [] };
-};
+const DEFAULT_PLACE_CATEGORIES = [
+  'Attraction', 'Activity', 'Beach', 'Cafe', 'Dining', 'Historical', 'Hotel',
+  'Lodging', 'Market', 'Monuments', 'Museum', 'Nature', 'Park', 'Resort',
+  'Restaurant', 'Shopping', 'Stay', 'Temple', 'Trek', 'Viewpoint', 'Waterfall',
+  'Bar', 'Other'
+];
 
 // Subcomponent: Inline Single-Line Rule Creator Bar with Wrap-Around Chip Tags
 const SentenceRuleCreatorBar = ({
   locations,
   places,
   tags,
+  entityTags,
   customCategories,
   onAddRule,
+  onDraftChange,
   buttonLabel = '+ Add Rule'
 }) => {
   const [field, setField] = useState('Location');
@@ -384,56 +164,160 @@ const SentenceRuleCreatorBar = ({
   const [keywordInput, setKeywordInput] = useState('');
   const [isOpenPicker, setIsOpenPicker] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
-  const pickerRef = useRef(null);
+  const keywordInputRef = useRef(null);
+  const pickerPanelRef = useRef(null);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
 
   useEffect(() => {
     if (!isOpenPicker) return;
-
-    const handleClickOutside = (event) => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target)) {
+    pickerPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
         setIsOpenPicker(false);
       }
     };
-
-    document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('touchstart', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('touchstart', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpenPicker]);
 
-  const allCategoryNames = useMemo(() => {
-    return Array.from(new Set([
-      'Restaurant', 'Cafe', 'Food', 'Hotel', 'Resort', 'Lodging', 'Dinner', 'Lunch', 'Snacks', 'Transportation', 'Fuel', 'Entertainment', 'Beach', 'Museum', 'Bar', 'Other',
-      ...customCategories.map(c => c.name)
-    ]));
-  }, [customCategories]);
+  // Build case-deduplicated place categories combining real places, custom place categories, and defaults
+  const allCategoryOptions = useMemo(() => {
+    const catMap = new Map();
+    const upsertCategory = (rawName, incrementCount = false) => {
+      const cleaned = String(rawName || '').trim();
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      const existing = catMap.get(key);
+      if (existing) {
+        if (incrementCount) existing.count += 1;
+        // Prefer Title-cased label over all-lowercase when both exist (e.g. 'Hotel' over 'hotel')
+        if (existing.label === existing.label.toLowerCase() && cleaned !== cleaned.toLowerCase()) {
+          existing.label = cleaned;
+        }
+      } else {
+        catMap.set(key, { label: cleaned, count: incrementCount ? 1 : 0 });
+      }
+    };
 
-  const availableOptions = useMemo(() => {
-    if (field === 'Location') {
-      return locations.map(l => ({
+    (places || []).forEach(p => upsertCategory(p?.category, true));
+    (customCategories || [])
+      .filter(c => !c?.type || c.type !== 'expense')
+      .forEach(c => upsertCategory(c?.name, false));
+    DEFAULT_PLACE_CATEGORIES.forEach(name => upsertCategory(name, false));
+
+    return Array.from(catMap.values())
+      .sort((a, b) => {
+        if (a.count > 0 && b.count === 0) return -1;
+        if (a.count === 0 && b.count > 0) return 1;
+        if (b.count !== a.count) return b.count - a.count;
+        return a.label.localeCompare(b.label);
+      })
+      .map(entry => ({
+        id: entry.label,
+        label: entry.label,
+        count: entry.count,
+        countLabel: entry.count === 1 ? '1 place' : `${entry.count} places`
+      }));
+  }, [places, customCategories]);
+
+  // Annotate tags with effective non-folder location counts (direct + inherited from folders) so active tags surface first
+  const tagOptions = useMemo(() => {
+    const countsByTagId = new Map();
+    const nonFolderLocs = (locations || []).filter(l => l.is_folder !== 1);
+    nonFolderLocs.forEach(loc => {
+      const effIds = getEffectiveTagIds(loc, false, locations, entityTags);
+      effIds.forEach(tid => {
+        countsByTagId.set(tid, (countsByTagId.get(tid) || 0) + 1);
+      });
+    });
+
+    // Also include direct tags on places whose parent location wasn't counted
+    const directEntityCounts = new Map();
+    (entityTags || []).forEach(et => {
+      if (!et) return;
+      const tid = String(et.tag_id);
+      directEntityCounts.set(tid, (directEntityCounts.get(tid) || 0) + 1);
+    });
+
+    return (tags || [])
+      .map(t => {
+        const effCount = countsByTagId.get(String(t.id)) || 0;
+        const count = effCount > 0 ? effCount : (directEntityCounts.get(String(t.id)) || 0);
+        return {
+          id: t.id,
+          label: t.name,
+          count,
+          countLabel: effCount > 0
+            ? (effCount === 1 ? '1 location' : `${effCount} locations`)
+            : (count > 0 ? `${count} tagged` : 'unused')
+        };
+      })
+      .sort((a, b) => {
+        if (a.count > 0 && b.count === 0) return -1;
+        if (a.count === 0 && b.count > 0) return 1;
+        if (b.count !== a.count) return b.count - a.count;
+        return a.label.localeCompare(b.label);
+      });
+  }, [tags, locations, entityTags]);
+
+  const locationOptions = useMemo(() => {
+    return (locations || []).map(l => {
+      const descIds = new Set(getDescendantLocationIds(l.id, locations).map(String));
+      const placeCount = (places || []).filter(p => p.location_id != null && descIds.has(String(p.location_id))).length;
+      return {
         id: l.id,
         label: l.is_folder === 1 ? `📁 ${l.name} (Folder)` : `📍 ${l.name}`,
         is_folder: l.is_folder === 1,
-        name: l.name
-      }));
-    }
-    if (field === 'Category') return allCategoryNames.map(c => ({ id: c, label: c }));
-    if (field === 'Tag') return tags.map(t => ({ id: t.id, label: t.name }));
+        name: l.name,
+        count: placeCount,
+        countLabel: placeCount === 1 ? '1 place' : `${placeCount} places`
+      };
+    });
+  }, [locations, places]);
+
+  const availableOptions = useMemo(() => {
+    if (field === 'Location') return locationOptions;
+    if (field === 'Category') return allCategoryOptions;
+    if (field === 'Tag') return tagOptions;
     return [];
-  }, [field, locations, allCategoryNames, tags]);
+  }, [field, locationOptions, allCategoryOptions, tagOptions]);
 
   const filteredOptions = useMemo(() => {
     if (!pickerSearch.trim()) return availableOptions;
-    return availableOptions.filter(o => o.label.toLowerCase().includes(pickerSearch.toLowerCase()));
+    const q = pickerSearch.trim().toLowerCase();
+    return availableOptions.filter(o => o.label.toLowerCase().includes(q));
   }, [availableOptions, pickerSearch]);
+
+  const currentDraftRule = useMemo(() => {
+    if (field === 'Keyword') {
+      const finalValues = keywordInput.split(',').map(s => s.trim()).filter(Boolean);
+      if (finalValues.length === 0) return null;
+      return { field, condition, values: finalValues, match_type: 'OR' };
+    }
+    if (selectedValues.length === 0) return null;
+    return { field, condition, values: selectedValues, match_type: 'OR' };
+  }, [field, condition, selectedValues, keywordInput]);
+
+  useEffect(() => {
+    onDraftChangeRef.current?.(currentDraftRule);
+  }, [currentDraftRule]);
+
+  useEffect(() => {
+    return () => {
+      onDraftChangeRef.current?.(null);
+    };
+  }, []);
 
   const handleFieldChange = (newField) => {
     setField(newField);
     setSelectedValues([]);
     setKeywordInput('');
     setPickerSearch('');
+    setIsOpenPicker(false);
+    onDraftChangeRef.current?.(null);
   };
 
   const toggleValue = (val) => {
@@ -445,21 +329,19 @@ const SentenceRuleCreatorBar = ({
   };
 
   const handleAdd = () => {
-    let finalValues = [];
-    if (field === 'Keyword') {
-      finalValues = keywordInput.split(',').map(s => s.trim()).filter(Boolean);
-      if (finalValues.length === 0) return;
-    } else {
-      if (selectedValues.length === 0) return;
-      finalValues = selectedValues;
+    if (!currentDraftRule) {
+      if (field === 'Keyword') {
+        keywordInputRef.current?.focus();
+      } else {
+        setIsOpenPicker(true);
+      }
+      return;
     }
 
+    onDraftChangeRef.current?.(null);
     onAddRule({
       id: generateUUID(),
-      field,
-      condition,
-      values: finalValues,
-      match_type: 'OR'
+      ...currentDraftRule
     });
 
     // Reset picker
@@ -469,14 +351,18 @@ const SentenceRuleCreatorBar = ({
     setPickerSearch('');
   };
 
+  const hasDraft = Boolean(currentDraftRule);
+  const fieldPlural = field === 'Category' ? 'Categories' : `${field}s`;
+  const fieldPluralLower = fieldPlural.toLowerCase();
+
   return (
     <div style={{ background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '10px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
         <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
           + Add New Sentence Rule
         </span>
         <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-          Select field, condition, and multiple options
+          Select field, condition, and one or more values
         </span>
       </div>
 
@@ -487,6 +373,7 @@ const SentenceRuleCreatorBar = ({
           <select
             value={field}
             onChange={(e) => handleFieldChange(e.target.value)}
+            aria-label="Rule field"
             style={{ fontSize: '0.8rem', background: 'var(--bg-surface-elevated)', color: 'var(--text-primary)', border: '1px solid var(--border-glass)', borderRadius: '6px', padding: '8px 10px', height: '38px', fontWeight: 600, cursor: 'pointer', width: '100%' }}
           >
             <option value="Location">📁 Location</option>
@@ -499,6 +386,7 @@ const SentenceRuleCreatorBar = ({
           <select
             value={condition}
             onChange={(e) => setCondition(e.target.value)}
+            aria-label="Rule condition"
             style={{ fontSize: '0.8rem', background: 'var(--bg-surface-elevated)', color: 'var(--text-primary)', border: '1px solid var(--border-glass)', borderRadius: '6px', padding: '8px 10px', height: '38px', cursor: 'pointer', width: '100%' }}
           >
             <option value="is">is (IN)</option>
@@ -508,10 +396,11 @@ const SentenceRuleCreatorBar = ({
 
         {/* Tier 2 on mobile (Value Selector + Add Button) */}
         <div className="rule-creator-actions-tier">
-          {/* Value Selector (Wrap-around chip display with popover checklist) */}
-          <div style={{ position: 'relative', width: '100%' }} ref={pickerRef}>
+          {/* Value Selector (Wrap-around chip display) */}
+          <div style={{ position: 'relative', width: '100%' }}>
             {field === 'Keyword' ? (
               <input
+                ref={keywordInputRef}
                 type="text"
                 placeholder="e.g. beach, sunset, cafe (comma-separated)..."
                 value={keywordInput}
@@ -520,124 +409,65 @@ const SentenceRuleCreatorBar = ({
                 style={{ fontSize: '0.8rem', height: '38px', width: '100%', padding: '8px 12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '6px', color: 'var(--text-primary)' }}
               />
             ) : (
-              <div>
-                {/* Selected Chips & Trigger Tray */}
-                <div
-                  onClick={() => setIsOpenPicker(!isOpenPicker)}
-                  style={{
-                    minHeight: '38px', padding: '4px 8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                    background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '6px',
-                    cursor: 'pointer', flexWrap: 'wrap', gap: '4px'
-                  }}
-                >
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', alignItems: 'center', flexGrow: 1 }}>
-                    {selectedValues.length === 0 ? (
-                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', paddingLeft: '4px' }}>
-                        Click to choose {field.toLowerCase()}s...
-                      </span>
-                    ) : (
-                      selectedValues.map(v => {
-                        const opt = availableOptions.find(o => o.id === v);
-                        const label = opt ? opt.label : v;
-                        return (
-                          <span
-                            key={v}
-                            style={{
-                              display: 'inline-flex', alignItems: 'center', gap: '4px',
-                              background: 'rgba(6, 182, 212, 0.18)', border: '1px solid rgba(6, 182, 212, 0.35)',
-                              color: 'var(--accent-secondary)', padding: '2px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600
-                            }}
-                            onClick={(e) => { e.stopPropagation(); toggleValue(v); }}
-                          >
-                            &lt;{label}&gt;
-                            <span style={{ fontSize: '0.85rem', fontWeight: 'bold', marginLeft: '2px', cursor: 'pointer' }}>&times;</span>
-                          </span>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0, paddingLeft: '4px' }}>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', background: 'var(--bg-app)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--border-glass)' }}>
-                      {selectedValues.length} selected
+              <div
+                role="button"
+                tabIndex={0}
+                aria-expanded={isOpenPicker}
+                onClick={() => setIsOpenPicker(prev => !prev)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setIsOpenPicker(prev => !prev);
+                  }
+                }}
+                style={{
+                  minHeight: '38px', padding: '4px 8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                  background: 'var(--bg-surface-elevated)',
+                  border: isOpenPicker ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
+                  borderRadius: '6px',
+                  cursor: 'pointer', flexWrap: 'wrap', gap: '4px'
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', alignItems: 'center', flexGrow: 1 }}>
+                  {selectedValues.length === 0 ? (
+                    <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', paddingLeft: '4px' }}>
+                      Click to choose {fieldPluralLower}...
                     </span>
-                    <ChevronDown size={14} style={{ color: 'var(--text-secondary)' }} />
-                  </div>
+                  ) : (
+                    selectedValues.map(v => {
+                      const opt = availableOptions.find(o => o.id === v);
+                      const label = opt ? opt.label : v;
+                      return (
+                        <span
+                          key={v}
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: '4px',
+                            background: 'rgba(6, 182, 212, 0.18)', border: '1px solid rgba(6, 182, 212, 0.35)',
+                            color: 'var(--accent-secondary)', padding: '2px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600
+                          }}
+                          onClick={(e) => { e.stopPropagation(); toggleValue(v); }}
+                        >
+                          &lt;{label}&gt;
+                          <span style={{ fontSize: '0.85rem', fontWeight: 'bold', marginLeft: '2px', cursor: 'pointer' }}>&times;</span>
+                        </span>
+                      );
+                    })
+                  )}
                 </div>
 
-                {/* Floating Multi-Select Popover Checklist */}
-                {isOpenPicker && (
-                  <div style={{
-                    position: 'absolute', top: '44px', left: 0, right: 0, zIndex: 200,
-                    background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '8px',
-                    padding: '10px', boxShadow: '0 12px 30px rgba(0,0,0,0.65)', maxHeight: '240px', display: 'flex', flexDirection: 'column', gap: '8px'
-                  }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                        Select {field}s
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setIsOpenPicker(false)}
-                        style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '1rem', fontWeight: 'bold' }}
-                      >
-                        &times;
-                      </button>
-                    </div>
-
-                    <input
-                      type="text"
-                      placeholder={`🔍 Search ${field.toLowerCase()}s...`}
-                      value={pickerSearch}
-                      onChange={(e) => setPickerSearch(e.target.value)}
-                      autoFocus
-                      style={{ fontSize: '0.78rem', height: '32px', padding: '6px 10px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '4px', color: 'var(--text-primary)' }}
-                    />
-
-                    <div style={{ overflowY: 'auto', maxHeight: '140px', display: 'flex', flexDirection: 'column', gap: '4px', paddingRight: '2px' }}>
-                      {filteredOptions.length === 0 ? (
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textAlign: 'center', padding: '12px' }}>No options found</span>
-                      ) : (
-                        filteredOptions.map(opt => {
-                          const isChecked = selectedValues.includes(opt.id);
-                          return (
-                            <label
-                              key={opt.id}
-                              style={{
-                                display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', cursor: 'pointer',
-                                padding: '6px 8px', borderRadius: '4px',
-                                background: isChecked ? 'rgba(6, 182, 212, 0.15)' : 'transparent',
-                                border: isChecked ? '1px solid rgba(6, 182, 212, 0.3)' : '1px solid transparent',
-                                color: isChecked ? 'var(--accent-secondary)' : 'var(--text-primary)'
-                              }}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={isChecked}
-                                onChange={() => toggleValue(opt.id)}
-                              />
-                              <span style={{ fontWeight: isChecked ? 600 : 400 }}>{opt.label}</span>
-                            </label>
-                          );
-                        })
-                      )}
-                    </div>
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border-glass)', paddingTop: '6px' }}>
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                        {selectedValues.length} item(s) chosen
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setIsOpenPicker(false)}
-                        className="btn btn-primary"
-                        style={{ fontSize: '0.75rem', padding: '4px 12px', height: '28px', fontWeight: 600 }}
-                      >
-                        Done Selecting
-                      </button>
-                    </div>
-                  </div>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0, paddingLeft: '4px' }}>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', background: 'var(--bg-app)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--border-glass)' }}>
+                    {selectedValues.length} selected
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    style={{
+                      color: 'var(--text-secondary)',
+                      transform: isOpenPicker ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.15s ease'
+                    }}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -647,16 +477,155 @@ const SentenceRuleCreatorBar = ({
             type="button"
             onClick={handleAdd}
             className="btn btn-primary rule-creator-add-btn"
-            style={{ height: '38px', fontSize: '0.8rem', padding: '0 16px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}
+            title={hasDraft ? 'Commit this rule to the list' : `Choose ${fieldPluralLower} first`}
+            style={{
+              height: '38px', fontSize: '0.8rem', padding: '0 16px', fontWeight: 700,
+              display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap',
+              opacity: hasDraft ? 1 : 0.72
+            }}
           >
             {buttonLabel}
           </button>
         </div>
       </div>
 
+      {/* Inline Non-Clipped Multi-Select Checklist Panel */}
+      {field !== 'Keyword' && isOpenPicker && (
+        <div
+          ref={pickerPanelRef}
+          className="rule-inline-picker-panel"
+          style={{
+            background: 'var(--bg-surface-elevated)',
+            border: '1px solid var(--accent-primary)',
+            borderRadius: '8px',
+            padding: '10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              Select {fieldPlural} ({filteredOptions.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setIsOpenPicker(false)}
+              aria-label="Close selector"
+              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '1.05rem', fontWeight: 'bold', lineHeight: 1 }}
+            >
+              &times;
+            </button>
+          </div>
+
+          <input
+            type="text"
+            placeholder={`🔍 Search ${fieldPluralLower}...`}
+            value={pickerSearch}
+            onChange={(e) => setPickerSearch(e.target.value)}
+            autoFocus
+            style={{ fontSize: '0.78rem', height: '32px', padding: '6px 10px', background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '6px', color: 'var(--text-primary)' }}
+          />
+
+          <div style={{ overflowY: 'auto', maxHeight: '190px', display: 'flex', flexDirection: 'column', gap: '4px', paddingRight: '2px' }}>
+            {filteredOptions.length === 0 ? (
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textAlign: 'center', padding: '12px' }}>
+                No matching {fieldPluralLower} found
+              </span>
+            ) : (
+              filteredOptions.map(opt => {
+                const isChecked = selectedValues.includes(opt.id);
+                return (
+                  <label
+                    key={opt.id}
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+                      fontSize: '0.78rem', cursor: 'pointer',
+                      padding: '6px 8px', borderRadius: '6px',
+                      background: isChecked ? 'rgba(6, 182, 212, 0.15)' : 'transparent',
+                      border: isChecked ? '1px solid rgba(6, 182, 212, 0.35)' : '1px solid transparent',
+                      color: isChecked ? 'var(--accent-secondary)' : 'var(--text-primary)'
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleValue(opt.id)}
+                      />
+                      <span style={{ fontWeight: isChecked ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {opt.label}
+                      </span>
+                    </span>
+                    {opt.countLabel && (
+                      <span style={{
+                        fontSize: '0.68rem',
+                        color: opt.count > 0 ? 'var(--text-secondary)' : 'var(--text-muted)',
+                        opacity: opt.count > 0 ? 0.9 : 0.65,
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0
+                      }}>
+                        {opt.countLabel}
+                      </span>
+                    )}
+                  </label>
+                );
+              })
+            )}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+              {selectedValues.length} {selectedValues.length === 1 ? 'item' : 'items'} chosen
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setIsOpenPicker(false)}
+                className="btn btn-secondary"
+                style={{ fontSize: '0.74rem', padding: '4px 12px', height: '30px', fontWeight: 600, width: 'auto' }}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={handleAdd}
+                disabled={selectedValues.length === 0}
+                className="btn btn-primary"
+                style={{
+                  fontSize: '0.75rem', padding: '4px 14px', height: '30px', fontWeight: 700, width: 'auto',
+                  opacity: selectedValues.length === 0 ? 0.5 : 1
+                }}
+              >
+                {buttonLabel}{selectedValues.length > 0 ? ` (${selectedValues.length})` : ''}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Uncommitted Draft Reminder Banner */}
+      {hasDraft && !isOpenPicker && (
+        <div style={{
+          fontSize: '0.74rem',
+          padding: '6px 10px',
+          borderRadius: '6px',
+          background: 'rgba(245, 158, 11, 0.12)',
+          border: '1px solid rgba(245, 158, 11, 0.35)',
+          color: 'var(--warning)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          flexWrap: 'wrap'
+        }}>
+          <span>Draft selected — click <b>{buttonLabel}</b> now, or it will be added automatically when you save.</span>
+        </div>
+      )}
+
       {/* Multiple selections OR helper text */}
       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-        <span>ℹ️ Note: Multiple selections within a single rule (e.g. &lt;Chennai, Surat&gt;) are always matched with <b>OR</b>.</span>
+        <span>ℹ️ Note: Multiple selections within a single rule (e.g. &lt;Chennai, Surat&gt;) are always matched with <b>OR</b>. Location &amp; folder tags apply to child places too.</span>
       </div>
     </div>
   );
@@ -676,18 +645,63 @@ const AutoGroupRuleEditor = ({
   places,
   tags,
   customCategories,
-  entityTags
+  entityTags,
+  onPendingDraftsChange,
+  validationError
 }) => {
-  // Construct live rule for real-time count
+  const [pendingDrafts, setPendingDrafts] = useState({});
+  const onPendingDraftsChangeRef = useRef(onPendingDraftsChange);
+  onPendingDraftsChangeRef.current = onPendingDraftsChange;
+
+  const updatePendingDraft = (key, draftRule) => {
+    setPendingDrafts(prev => {
+      const prevStr = JSON.stringify(prev[key] || null);
+      const nextStr = JSON.stringify(draftRule || null);
+      if (prevStr === nextStr) return prev;
+      const next = { ...prev };
+      if (draftRule) {
+        next[key] = draftRule;
+      } else {
+        delete next[key];
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    onPendingDraftsChangeRef.current?.(pendingDrafts);
+  }, [pendingDrafts]);
+
+  const hasActiveDraft = useMemo(() => {
+    if (operator !== 'ADVANCED') {
+      return Boolean(pendingDrafts.flat && isValidSentenceRule(pendingDrafts.flat));
+    }
+    return groups.some(g => Boolean(pendingDrafts[g.id] && isValidSentenceRule(pendingDrafts[g.id])));
+  }, [operator, pendingDrafts, groups]);
+
+  // Construct live rule for real-time count (includes active uncommitted drafts for immediate feedback)
   const liveRule = useMemo(() => {
+    const previewClauses = operator !== 'ADVANCED' && pendingDrafts.flat && isValidSentenceRule(pendingDrafts.flat)
+      ? [...clauses, pendingDrafts.flat]
+      : clauses;
+    const previewGroups = operator === 'ADVANCED'
+      ? groups.map(g => {
+          const gDraft = pendingDrafts[g.id];
+          if (gDraft && isValidSentenceRule(gDraft)) {
+            return { ...g, rules: [...(g.rules || []), gDraft] };
+          }
+          return g;
+        })
+      : groups;
+
     return {
       type: 'auto',
       operator,
       outer_join: outerJoin,
-      groups: groups,
-      clauses: clauses
+      groups: previewGroups,
+      clauses: previewClauses
     };
-  }, [operator, outerJoin, groups, clauses]);
+  }, [operator, outerJoin, groups, clauses, pendingDrafts]);
 
   const liveCounts = useMemo(() => {
     const res = evaluateAutoGroupRules([liveRule], locations, places, tags, entityTags);
@@ -696,6 +710,45 @@ const AutoGroupRuleEditor = ({
       placesCount: res.places.length
     };
   }, [liveRule, locations, places, tags, entityTags]);
+
+  // Preserve rules cleanly when switching between Flat (OR/AND) and Advanced Groups
+  const handleSwitchOperator = (nextOp) => {
+    if (nextOp === operator) return;
+
+    if (nextOp === 'ADVANCED') {
+      const existingGroupHasRules = (groups || []).some(g => Array.isArray(g.rules) && g.rules.length > 0);
+      if (!existingGroupHasRules && clauses.length > 0) {
+        const firstGroup = groups[0] || { id: generateUUID(), name: 'Group 1', inner_join: 'AND', rules: [] };
+        setGroups([
+          {
+            ...firstGroup,
+            inner_join: operator === 'AND' ? 'AND' : 'OR',
+            rules: [...clauses]
+          },
+          ...groups.slice(1)
+        ]);
+      }
+    } else if (operator === 'ADVANCED') {
+      if (clauses.length === 0) {
+        const seen = new Set();
+        const flattened = [];
+        (groups || []).forEach(g => {
+          (g.rules || []).forEach(r => {
+            const rKey = r.id || JSON.stringify(r);
+            if (!seen.has(rKey)) {
+              seen.add(rKey);
+              flattened.push(r);
+            }
+          });
+        });
+        if (flattened.length > 0) {
+          setClauses(flattened);
+        }
+      }
+    }
+
+    setOperator(nextOp);
+  };
 
   const addFlatClause = (newRule) => {
     setClauses([...clauses, newRule]);
@@ -730,6 +783,7 @@ const AutoGroupRuleEditor = ({
   const removeGroup = (groupId) => {
     if (groups.length <= 1) return;
     setGroups(groups.filter(g => g.id !== groupId));
+    updatePendingDraft(groupId, null);
   };
 
   const updateGroupInnerJoin = (groupId, joinVal) => {
@@ -772,12 +826,12 @@ const AutoGroupRuleEditor = ({
 
   const resolveValueLabel = (field, val) => {
     if (field === 'Location') {
-      const loc = locations.find(l => l.id === val || l.name.toLowerCase() === val.toLowerCase());
+      const loc = locations.find(l => String(l.id) === String(val) || (l.name || '').toLowerCase() === String(val).toLowerCase());
       if (!loc) return val;
       return loc.is_folder === 1 ? `📁 ${loc.name}` : `📍 ${loc.name}`;
     }
     if (field === 'Tag') {
-      const t = tags.find(tg => tg.id === val);
+      const t = tags.find(tg => String(tg.id) === String(val));
       return t ? t.name : val;
     }
     return val;
@@ -799,11 +853,11 @@ const AutoGroupRuleEditor = ({
         <div className="rule-operator-segmented-bar" style={{ background: 'var(--bg-app)', padding: '4px', borderRadius: '10px', border: '2px solid var(--border-glass)' }}>
           <button
             type="button"
-            onClick={() => setOperator('OR')}
+            onClick={() => handleSwitchOperator('OR')}
             style={{
               padding: '8px 12px', fontSize: '0.82rem', borderRadius: '6px', cursor: 'pointer',
               background: operator === 'OR' ? 'var(--accent-primary)' : 'transparent',
-              color: operator === 'OR' ? '#000' : 'var(--text-secondary)',
+              color: operator === 'OR' ? '#ffffff' : 'var(--text-secondary)',
               border: operator === 'OR' ? '1px solid var(--accent-primary)' : '1px solid transparent',
               fontWeight: 700, transition: 'all 0.15s'
             }}
@@ -812,11 +866,11 @@ const AutoGroupRuleEditor = ({
           </button>
           <button
             type="button"
-            onClick={() => setOperator('AND')}
+            onClick={() => handleSwitchOperator('AND')}
             style={{
               padding: '8px 12px', fontSize: '0.82rem', borderRadius: '6px', cursor: 'pointer',
               background: operator === 'AND' ? 'var(--accent-primary)' : 'transparent',
-              color: operator === 'AND' ? '#000' : 'var(--text-secondary)',
+              color: operator === 'AND' ? '#ffffff' : 'var(--text-secondary)',
               border: operator === 'AND' ? '1px solid var(--accent-primary)' : '1px solid transparent',
               fontWeight: 700, transition: 'all 0.15s'
             }}
@@ -825,11 +879,11 @@ const AutoGroupRuleEditor = ({
           </button>
           <button
             type="button"
-            onClick={() => setOperator('ADVANCED')}
+            onClick={() => handleSwitchOperator('ADVANCED')}
             style={{
               padding: '8px 12px', fontSize: '0.82rem', borderRadius: '6px', cursor: 'pointer',
               background: operator === 'ADVANCED' ? 'rgba(168, 85, 247, 0.9)' : 'transparent',
-              color: operator === 'ADVANCED' ? '#fff' : 'var(--text-secondary)',
+              color: operator === 'ADVANCED' ? '#ffffff' : 'var(--text-secondary)',
               border: operator === 'ADVANCED' ? '1px solid #c084fc' : '1px solid transparent',
               fontWeight: 700, transition: 'all 0.15s', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px'
             }}
@@ -933,8 +987,10 @@ const AutoGroupRuleEditor = ({
             locations={locations}
             places={places}
             tags={tags}
+            entityTags={entityTags}
             customCategories={customCategories}
             onAddRule={addFlatClause}
+            onDraftChange={(draft) => updatePendingDraft('flat', draft)}
             buttonLabel="+ Add Rule"
           />
         </div>
@@ -1087,8 +1143,10 @@ const AutoGroupRuleEditor = ({
                       locations={locations}
                       places={places}
                       tags={tags}
+                      entityTags={entityTags}
                       customCategories={customCategories}
                       onAddRule={(newRule) => addRuleToGroup(group.id, newRule)}
+                      onDraftChange={(draft) => updatePendingDraft(group.id, draft)}
                       buttonLabel="+ Add to Group"
                     />
                   </div>
@@ -1117,11 +1175,27 @@ const AutoGroupRuleEditor = ({
         </div>
       )}
 
+      {/* Validation Error Banner */}
+      {validationError && (
+        <div role="alert" style={{
+          marginTop: '12px',
+          padding: '10px 12px',
+          borderRadius: '8px',
+          background: 'rgba(239, 68, 68, 0.14)',
+          border: '1px solid rgba(239, 68, 68, 0.4)',
+          color: 'var(--error)',
+          fontSize: '0.8rem',
+          fontWeight: 600
+        }}>
+          ⚠️ {validationError}
+        </div>
+      )}
+
       {/* Live Match Count Preview Bar */}
-      <div style={{ marginTop: '16px', paddingTop: '12px', borderTop: '1px dashed var(--border-glass)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div style={{ marginTop: '16px', paddingTop: '12px', borderTop: '1px dashed var(--border-glass)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
         <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: 'var(--success)', display: 'inline-block' }}></span>
-          Live Filter Result:
+          <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: liveCounts.locationsCount > 0 || liveCounts.placesCount > 0 ? 'var(--success)' : 'var(--warning)', display: 'inline-block' }}></span>
+          Live Filter Result{hasActiveDraft ? ' (includes draft)' : ''}:
         </span>
         <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--accent-primary)' }}>
           {liveCounts.locationsCount} {liveCounts.locationsCount === 1 ? 'Location' : 'Locations'} &bull; {liveCounts.placesCount} {liveCounts.placesCount === 1 ? 'Place' : 'Places of visit'}
@@ -1131,7 +1205,7 @@ const AutoGroupRuleEditor = ({
   );
 };
 
-export default function Collections({ selectedCol, setSelectedCol, onNavigateToLocation }) {
+export default function Collections({ token, selectedCol, setSelectedCol, onNavigateToLocation }) {
   // Dexie query
   const collections = useLiveQuery(() => db.collections.toArray()) || [];
   const allLocationsRaw = useLiveQuery(() => db.locations.toArray()) || [];
@@ -1144,26 +1218,39 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
   const photos = useLiveQuery(() => db.entity_photos.toArray()) || [];
 
   const getFeaturedPhoto = (entityId) => {
-    const loc = locations.find(l => l.id === entityId);
-    if (loc && loc.local_file_data) {
-      let url = loc.local_file_data;
+    const normalize = (raw) => {
+      if (!raw || typeof raw !== 'string') return '';
+      let url = raw.trim();
+      if (!url) return '';
       if (!url.startsWith('http') && !url.startsWith('data:') && !url.startsWith('/')) url = '/' + url;
       return url;
+    };
+    const isLegacyWikiPng = (url) => /\/uploads\/(?:wiki-[^/?#]+\.png|flag-[^/?#]+)(?:[?#]|$)/i.test(url);
+
+    const loc = locations.find(l => l.id === entityId);
+    const selfUrl = normalize(loc?.local_file_data);
+    if (selfUrl && !(loc?.is_folder === 1 && isLegacyWikiPng(selfUrl))) {
+      return selfUrl;
+    }
+
+    if (loc?.is_folder === 1) {
+      const descIds = getDescendantLocationIds(loc.id, locations);
+      for (const dId of descIds) {
+        if (String(dId) === String(loc.id)) continue;
+        const childLoc = locations.find(l => String(l.id) === String(dId));
+        const childUrl = normalize(childLoc?.local_file_data);
+        if (childUrl && !isLegacyWikiPng(childUrl)) return childUrl;
+      }
+      if (selfUrl) return selfUrl;
     }
 
     const photo = photos.find(p => p.entity_id === entityId);
-    if (photo && photo.file_path) {
-      let url = photo.file_path;
-      if (!url.startsWith('http') && !url.startsWith('data:') && !url.startsWith('/')) url = '/' + url;
-      return url;
-    }
+    const photoUrl = normalize(photo?.file_path);
+    if (photoUrl) return photoUrl;
 
     const childPlace = places.find(p => p.location_id === entityId && p.local_file_data);
-    if (childPlace && childPlace.local_file_data) {
-      let url = childPlace.local_file_data;
-      if (!url.startsWith('http') && !url.startsWith('data:') && !url.startsWith('/')) url = '/' + url;
-      return url;
-    }
+    const placeUrl = normalize(childPlace?.local_file_data);
+    if (placeUrl) return placeUrl;
 
     return 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600';
   };
@@ -1187,6 +1274,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
 
   // Add Form Local State
   const [showAddForm, setShowAddForm] = useState(false);
+  const [expandedColLocIds, setExpandedColLocIds] = useState({});
   const [colName, setColName] = useState('');
   
   // Rule based auto classification (Add Form)
@@ -1197,6 +1285,8 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
     { id: generateUUID(), name: 'Group 1', inner_join: 'AND', rules: [] }
   ]);
   const [outerJoin, setOuterJoin] = useState('OR');
+  const [addPendingDrafts, setAddPendingDrafts] = useState({});
+  const [addRuleError, setAddRuleError] = useState('');
 
   // Manual list (Add Form)
   const [selectedLocs, setSelectedLocs] = useState([]);
@@ -1209,16 +1299,74 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
   const [editClauses, setEditClauses] = useState([]);
   const [editGroups, setEditGroups] = useState([]);
   const [editOuterJoin, setEditOuterJoin] = useState('OR');
+  const [editPendingDrafts, setEditPendingDrafts] = useState({});
+  const [editRuleError, setEditRuleError] = useState('');
 
   // Manual list (Edit Form)
   const [editSelectedLocs, setEditSelectedLocs] = useState([]);
 
-  const [colFilter, setColFilter] = useState('ALL'); // 'ALL', 'MANUAL', 'AUTO'
+  // Resolve freshest synced copy of the open collection
+  const activeCol = selectedCol
+    ? (allCollections.find(c => String(c.id) === String(selectedCol.id)) || selectedCol)
+    : null;
+
+  // Helper: Flush any valid uncommitted composer drafts into clauses/groups on Save
+  const buildAutoRulesWithDrafts = (op, baseClauses, baseGroups, baseOuterJoin, pendingDraftsObj) => {
+    let finalClauses = Array.isArray(baseClauses) ? [...baseClauses] : [];
+    let finalGroups = Array.isArray(baseGroups) ? baseGroups.map(g => ({ ...g, rules: [...(g.rules || [])] })) : [];
+
+    if (op !== 'ADVANCED') {
+      const flatDraft = pendingDraftsObj?.flat;
+      if (flatDraft && isValidSentenceRule(flatDraft)) {
+        finalClauses.push({ id: generateUUID(), ...flatDraft });
+      }
+    } else {
+      finalGroups = finalGroups.map(g => {
+        const gDraft = pendingDraftsObj?.[g.id];
+        if (gDraft && isValidSentenceRule(gDraft)) {
+          return { ...g, rules: [...(g.rules || []), { id: generateUUID(), ...gDraft }] };
+        }
+        return g;
+      });
+    }
+
+    return [{
+      type: 'auto',
+      operator: op,
+      clauses: finalClauses,
+      groups: finalGroups,
+      outer_join: baseOuterJoin
+    }];
+  };
+
+  const [colFilter, setColFilter] = useState('ALL'); // 'ALL', 'MANUAL', 'AUTO', 'SYSTEM'
   const [colSearchQuery, setColSearchQuery] = useState('');
+  const [colSortBy, setColSortBy] = useState('default'); // 'default' | 'name-asc' | 'items-desc'
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [coverPickerCol, setCoverPickerCol] = useState(null);
+  const [brokenCoverIds, setBrokenCoverIds] = useState({});
 
   // Bulk Selection & Delete states
   const [isSelectMode, setIsSelectMode] = useState(false);
   const [selectedColIds, setSelectedColIds] = useState([]);
+
+  const handleSaveCollectionCover = async (targetCol, newCoverUrl) => {
+    if (!targetCol || targetCol.isSystem) return;
+    const updatedCol = {
+      ...targetCol,
+      cover_image: newCoverUrl ? String(newCoverUrl).trim() : null
+    };
+    await queueSyncAction('collections', 'update', updatedCol);
+    setBrokenCoverIds(prev => {
+      if (!prev[targetCol.id]) return prev;
+      const next = { ...prev };
+      delete next[targetCol.id];
+      return next;
+    });
+    if (selectedCol && String(selectedCol.id) === String(targetCol.id)) {
+      setSelectedCol(updatedCol);
+    }
+  };
 
   const toggleCollectionSelect = (colId) => {
     setSelectedColIds(prev => 
@@ -1254,23 +1402,25 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
       return { locations: matchedLocs, places: unvisitedPlaces };
     }
 
-    const rules = col.rules ? (typeof col.rules === 'string' ? JSON.parse(col.rules) : col.rules) : [];
-    const manualIds = col.manual_location_ids ? (typeof col.manual_location_ids === 'string' ? JSON.parse(col.manual_location_ids) : col.manual_location_ids) : [];
+    const rules = parseCollectionJsonArray(col.rules);
+    const manualIds = parseCollectionJsonArray(col.manual_location_ids);
 
-    if (rules && rules.length > 0) {
+    if (rules.length > 0 && rules[0]?.type !== 'manual') {
       return evaluateAutoGroupRules(rules, locations, places, tags, entityTags);
     } else {
       // Manual list (extract locations and places based on prefixes)
-      const locIds = manualIds.filter(id => id.startsWith('loc:') || (!id.startsWith('loc:') && !id.startsWith('place:'))).map(id => id.replace(/^loc:/, ''));
-      const placeIds = manualIds.filter(id => id.startsWith('place:')).map(id => id.replace(/^place:/, ''));
+      const locIds = manualIds.map(String).filter(id => id.startsWith('loc:') || (!id.startsWith('loc:') && !id.startsWith('place:'))).map(id => id.replace(/^loc:/, ''));
+      const placeIds = manualIds.map(String).filter(id => id.startsWith('place:')).map(id => id.replace(/^place:/, ''));
 
       const expandedLocIds = [];
       locIds.forEach(id => {
-        getDescendantLocationIds(id, locations).forEach(dId => expandedLocIds.push(dId));
+        getDescendantLocationIds(id, locations).forEach(dId => expandedLocIds.push(String(dId)));
       });
+      const expandedSet = new Set(expandedLocIds);
+      const placeIdSet = new Set(placeIds);
 
-      const matchedLocs = locations.filter(loc => expandedLocIds.includes(loc.id));
-      const matchedPlaces = places.filter(p => placeIds.includes(p.id) || (p.location_id && expandedLocIds.includes(p.location_id)));
+      const matchedLocs = locations.filter(loc => expandedSet.has(String(loc.id)));
+      const matchedPlaces = places.filter(p => placeIdSet.has(String(p.id)) || (p.location_id != null && expandedSet.has(String(p.location_id))));
 
       return { locations: matchedLocs, places: matchedPlaces };
     }
@@ -1288,17 +1438,16 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
     let manualIdsArray = null;
 
     if (isAuto) {
-      rulesArray = [{ 
-        type: 'auto', 
-        operator: ruleOperator, 
-        clauses: clauses,
-        groups: groups,
-        outer_join: outerJoin
-      }];
+      rulesArray = buildAutoRulesWithDrafts(ruleOperator, clauses, groups, outerJoin, addPendingDrafts);
+      if (!hasConfiguredAutoRules(rulesArray)) {
+        setAddRuleError('Please add at least one filter rule (Location, Category, Tag, or Keyword) before saving.');
+        return;
+      }
     } else {
       manualIdsArray = selectedLocs;
     }
 
+    setAddRuleError('');
     const newColId = generateUUID();
     const newCol = {
       id: newColId,
@@ -1316,6 +1465,8 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
     setClauses([]);
     setGroups([{ id: generateUUID(), name: 'Group 1', inner_join: 'AND', rules: [] }]);
     setOuterJoin('OR');
+    setAddPendingDrafts({});
+    setAddRuleError('');
     setSelectedLocs([]);
     setShowAddForm(false);
   };
@@ -1337,43 +1488,34 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
   };
 
   const handleStartEditCollection = () => {
-    if (!selectedCol) return;
-    setEditColName(selectedCol.name);
-    const rules = selectedCol.rules ? (typeof selectedCol.rules === 'string' ? JSON.parse(selectedCol.rules) : selectedCol.rules) : [];
-    const manualIds = selectedCol.manual_location_ids ? (typeof selectedCol.manual_location_ids === 'string' ? JSON.parse(selectedCol.manual_location_ids) : selectedCol.manual_location_ids) : [];
+    const targetCol = activeCol;
+    if (!targetCol) return;
+    setEditColName(targetCol.name);
+    setEditPendingDrafts({});
+    setEditRuleError('');
+
+    const rules = parseCollectionJsonArray(targetCol.rules);
+    const manualIds = parseCollectionJsonArray(targetCol.manual_location_ids);
     
-    if (rules && rules.length > 0) {
+    if (rules.length > 0 && rules[0]?.type !== 'manual') {
       const r = rules[0];
       setEditIsAuto(true);
       setEditRuleOperator(r.operator || 'OR');
       
       // Hydrate clauses or convert legacy criteria
-      if (r.clauses && r.clauses.length > 0) {
+      if (Array.isArray(r.clauses) && r.clauses.length > 0) {
         setEditClauses(r.clauses);
       } else {
-        const generatedClauses = [];
-        if (r.location_ids && r.location_ids.length > 0) {
-          generatedClauses.push({ id: generateUUID(), field: 'Location', condition: 'is', values: r.location_ids, match_type: 'OR' });
-        }
-        if (r.categories && r.categories.length > 0) {
-          generatedClauses.push({ id: generateUUID(), field: 'Category', condition: 'is', values: r.categories, match_type: 'OR' });
-        }
-        if (r.tag_ids && r.tag_ids.length > 0) {
-          generatedClauses.push({ id: generateUUID(), field: 'Tag', condition: 'is', values: r.tag_ids, match_type: 'OR' });
-        }
-        if (r.keywords && r.keywords.trim()) {
-          generatedClauses.push({ id: generateUUID(), field: 'Keyword', condition: 'is', values: r.keywords.split(',').map(s => s.trim()).filter(Boolean), match_type: 'OR' });
-        }
-        setEditClauses(generatedClauses);
+        setEditClauses(extractLegacyClauses(r, generateUUID));
       }
 
-      // Hydrate groups
-      if (r.groups && r.groups.length > 0) {
+      // Hydrate groups (including legacy criteria inside Advanced groups)
+      if (Array.isArray(r.groups) && r.groups.length > 0) {
         setEditGroups(r.groups.map((g, idx) => ({
           id: g.id || generateUUID(),
           name: g.name || `Group ${idx + 1}`,
           inner_join: g.inner_join || g.operator || 'AND',
-          rules: g.rules || []
+          rules: (Array.isArray(g.rules) && g.rules.length > 0) ? g.rules : extractLegacyClauses(g, generateUUID)
         })));
       } else {
         setEditGroups([{ id: generateUUID(), name: 'Group 1', inner_join: 'AND', rules: [] }]);
@@ -1394,25 +1536,25 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
 
   const handleSaveEditCollection = async (e) => {
     e.preventDefault();
-    if (!editColName.trim()) return;
+    const targetCol = activeCol;
+    if (!targetCol || !editColName.trim()) return;
 
     let rulesArray = null;
     let manualIdsArray = null;
 
     if (editIsAuto) {
-      rulesArray = [{ 
-        type: 'auto', 
-        operator: editRuleOperator, 
-        clauses: editClauses,
-        groups: editGroups,
-        outer_join: editOuterJoin
-      }];
+      rulesArray = buildAutoRulesWithDrafts(editRuleOperator, editClauses, editGroups, editOuterJoin, editPendingDrafts);
+      if (!hasConfiguredAutoRules(rulesArray)) {
+        setEditRuleError('Please add at least one filter rule (Location, Category, Tag, or Keyword) before saving.');
+        return;
+      }
     } else {
       manualIdsArray = editSelectedLocs;
     }
 
+    setEditRuleError('');
     const updatedCol = {
-      ...selectedCol,
+      ...targetCol,
       name: editColName,
       rules: rulesArray,
       manual_location_ids: manualIdsArray
@@ -1420,6 +1562,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
 
     await queueSyncAction('collections', 'update', updatedCol);
     setSelectedCol(updatedCol);
+    setEditPendingDrafts({});
     setShowEditForm(false);
   };
 
@@ -1432,57 +1575,173 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
     }
   };
 
-  if (selectedCol) {
+  const renderCoverPickerModal = () => {
+    if (!coverPickerCol) return null;
+    const latestCol = allCollections.find(c => String(c.id) === String(coverPickerCol.id)) || coverPickerCol;
+    const colItems = getCollectionItems(latestCol);
+    const candidatePhotos = collectCollectionCandidatePhotos({ colItems, locations, places, photos });
+    const currentCover = resolveCollectionCover({ collection: latestCol, colItems, locations, places, photos });
     return (
-      <div className="container">
-        {/* Full Page Details Header */}
-        <div className="page-header" style={{ alignItems: 'center' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-            <h2 style={{ margin: 0 }}>
-              {selectedCol.name}
-            </h2>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            {!selectedCol.isSystem && (
-              <>
-                <button 
-                  className="btn btn-secondary"
-                  onClick={handleStartEditCollection}
-                  style={{ width: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '8px' }}
-                  title="Edit Collection"
-                >
-                  <Edit size={16} />
-                </button>
-                <button 
-                  className="btn" 
-                  onClick={() => handleDeleteCollection(selectedCol.id)} 
-                  style={{ width: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '8px', background: 'rgba(239, 68, 68, 0.15)', color: 'var(--error)', border: '1px solid var(--error-glow)' }}
-                  title="Delete Collection"
-                >
-                  <Trash2 size={16} />
-                </button>
-              </>
+      <CollectionCoverPickerModal
+        isOpen={Boolean(coverPickerCol)}
+        collection={latestCol}
+        currentCover={currentCover}
+        candidatePhotos={candidatePhotos}
+        token={token}
+        onSave={(newUrl) => handleSaveCollectionCover(latestCol, newUrl)}
+        onClose={() => setCoverPickerCol(null)}
+      />
+    );
+  };
+
+  if (activeCol) {
+    const parsedDetailRules = parseCollectionJsonArray(activeCol.rules);
+    const isDetailAuto = !activeCol.isSystem && parsedDetailRules.length > 0 && parsedDetailRules[0]?.type !== 'manual';
+    const isDetailAdv = isDetailAuto && parsedDetailRules[0]?.operator === 'ADVANCED';
+    const detailRuleSummary = isDetailAuto ? summarizeAutoGroupRules(parsedDetailRules, locations, tags) : { hasRules: false, summary: '' };
+    const detailColItems = getCollectionItems(activeCol);
+    const detailCover = resolveCollectionCover({ collection: activeCol, colItems: detailColItems, locations, places, photos });
+    const showDetailHeroImg = Boolean(detailCover.url) && !brokenCoverIds[activeCol.id];
+    const detailTotalPlaces = detailColItems.places.length;
+
+    return (
+      <div className="container container-wide-shell">
+        {/* Scroll-away Cinematic Cover Hero Banner (matching Specific Trip Plan) */}
+        <header className="trip-hero-banner no-print" style={{ marginBottom: '22px' }}>
+          {showDetailHeroImg ? (
+            <img
+              src={detailCover.url}
+              alt=""
+              className="trip-hero-bg-img"
+              fetchpriority="high"
+              onError={() => {
+                setBrokenCoverIds(prev => ({ ...prev, [activeCol.id]: true }));
+              }}
+            />
+          ) : (
+            <div className="trip-hero-bg-gradient" style={{ background: detailCover.fallbackGradient }} aria-hidden="true" />
+          )}
+          <div className="trip-hero-scrim" aria-hidden="true" />
+
+          {/* Top Row: Back + Collection Type Pill + Frosted Change Cover */}
+          <div className="trip-hero-top-bar">
+            <div className="trip-poster-badges">
+              <button
+                type="button"
+                className="trip-hero-cover-btn mobile-icon-btn"
+                onClick={() => setSelectedCol(null)}
+                aria-label="Back to Collections"
+                title="Back to Collections"
+              >
+                <ArrowLeft size={15} aria-hidden="true" />
+                <span className="mobile-btn-label">Collections</span>
+              </button>
+              {activeCol.isSystem ? (
+                <span className="trip-glass-pill" style={{ background: 'rgba(245, 158, 11, 0.82)', color: '#111827', borderColor: 'rgba(254, 243, 199, 0.45)' }}>
+                  ★ System
+                </span>
+              ) : isDetailAuto ? (
+                <span className="trip-glass-pill is-shared">
+                  <Sparkles size={11} aria-hidden="true" />
+                  {isDetailAdv ? 'Auto (Advanced)' : 'Auto-Group'}
+                </span>
+              ) : (
+                <span className="trip-glass-pill">
+                  Manual
+                </span>
+              )}
+            </div>
+
+            {!activeCol.isSystem && (
+              <button
+                type="button"
+                className="trip-hero-cover-btn mobile-icon-btn"
+                onClick={() => setCoverPickerCol(activeCol)}
+                aria-label="Change Cover"
+                title="Customize Collection Cover Photo"
+              >
+                <ImageIcon size={15} aria-hidden="true" />
+                <span className="mobile-btn-label">Change Cover</span>
+              </button>
             )}
           </div>
-        </div>
+
+          {/* Bottom Row: Collection Title & Places Count + Frosted Actions */}
+          <div className="trip-hero-content-row">
+            <div className="trip-hero-identity">
+              <div className="trip-hero-title-row">
+                <h2 className="trip-hero-title">{activeCol.name}</h2>
+              </div>
+              <div className="trip-hero-meta-row">
+                <span>{detailTotalPlaces} {detailTotalPlaces === 1 ? 'place' : 'places'} of visit</span>
+                {activeCol.description && <span>{activeCol.description}</span>}
+              </div>
+            </div>
+
+            {!activeCol.isSystem && (
+              <div className="trip-hero-actions">
+                <button
+                  type="button"
+                  className="trip-hero-btn mobile-icon-btn"
+                  onClick={handleStartEditCollection}
+                  aria-label="Edit Collection"
+                  title="Edit Collection"
+                >
+                  <Edit size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Edit Collection</span>
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-icon-btn is-danger-hero"
+                  onClick={() => handleDeleteCollection(activeCol.id)}
+                  title="Delete Collection"
+                  aria-label="Delete Collection"
+                >
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
 
         {/* Details Content in Side-by-Side Grid */}
         <div className="location-detail-grid">
           {/* Left Column: Details & Locations List */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
-            {selectedCol.rules && (
-              <div style={{ background: 'rgba(6, 182, 212, 0.10)', padding: '12px 16px', borderRadius: 'var(--radius-sm)', border: '1px solid rgba(6, 182, 212, 0.2)' }}>
+            {isDetailAuto && detailRuleSummary.hasRules && (
+              <div style={{ background: 'rgba(6, 182, 212, 0.10)', padding: '12px 16px', borderRadius: 'var(--radius-sm)', border: '1px solid rgba(6, 182, 212, 0.25)' }}>
                 <span style={{ fontSize: '0.85rem', color: 'var(--accent-secondary)', fontWeight: 600 }}>
                   💡 Auto-Group Rule Active
                 </span>
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-                  Locations are automatically grouped based on matching tags. Edit the collection to change manual or auto settings.
+                  {detailRuleSummary.summary}
                 </p>
               </div>
             )}
 
+            {isDetailAuto && !detailRuleSummary.hasRules && (
+              <div style={{ background: 'rgba(245, 158, 11, 0.12)', padding: '12px 16px', borderRadius: 'var(--radius-sm)', border: '1px solid rgba(245, 158, 11, 0.35)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <div>
+                  <span style={{ fontSize: '0.85rem', color: 'var(--warning)', fontWeight: 700 }}>
+                    ⚠️ No Auto-Group Filter Rules Configured
+                  </span>
+                  <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
+                    This Auto-Group collection has no active rules yet, so no locations or places match.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleStartEditCollection}
+                  style={{ width: 'auto', padding: '7px 14px', fontSize: '0.8rem', fontWeight: 600 }}
+                >
+                  Edit Rules
+                </button>
+              </div>
+            )}
+
             {(() => {
-              const colItems = getCollectionItems(selectedCol);
+              const colItems = getCollectionItems(activeCol);
               
               // Build unified Location -> Places hierarchy
               const locationMap = new Map();
@@ -1526,74 +1785,126 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
               }
 
               return (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                  {locationEntries.map(({ location: loc, places: locPlaces }) => (
-                    <div 
-                      key={loc.id} 
-                      style={{
-                        background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)',
-                        padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px'
-                      }}
-                    >
-                      <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-                        <img 
-                          src={getFeaturedPhoto(loc.id)} 
-                          alt={loc.name} 
-                          style={{ width: '56px', height: '56px', borderRadius: '6px', objectFit: 'cover', flexShrink: 0, cursor: 'pointer' }}
-                          onClick={() => onNavigateToLocation && onNavigateToLocation(loc.id, selectedCol.id)}
-                          onError={(e) => { e.target.onerror = null; e.target.src = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600'; }}
-                        />
-                        <div style={{ flexGrow: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <h4 
-                              style={{ color: 'var(--accent-primary-hover)', margin: 0, cursor: 'pointer', fontSize: '1.05rem', fontWeight: 600 }}
-                              onClick={() => onNavigateToLocation && onNavigateToLocation(loc.id, selectedCol.id)}
-                              title="Click to view Location details"
-                            >
-                              📁 {loc.name}
-                            </h4>
-                            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                              (Click to view details)
-                            </span>
-                          </div>
-                          <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-                            {locPlaces.length} {locPlaces.length === 1 ? 'place' : 'places'} of visit
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Nested Child Places */}
-                      {locPlaces.length > 0 && (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '16px', borderLeft: '2px solid var(--border-glass)' }}>
-                          {locPlaces.map(p => (
-                            <div 
-                              key={p.id}
-                              style={{
-                                background: 'var(--bg-app)', border: '1px solid var(--border-glass)',
-                                padding: '8px 12px', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center'
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                  {locationEntries.length > 0 && (
+                    <div className="grid editorial-card-grid">
+                      {locationEntries.map(({ location: loc, places: locPlaces }) => {
+                        const isExpanded = Boolean(expandedColLocIds[loc.id]);
+                        const isFolder = loc.is_folder === 1;
+                        return (
+                          <div key={loc.id} className="collection-card-item-wrap">
+                            <div
+                              className="card"
+                              onClick={() => onNavigateToLocation && onNavigateToLocation(loc.id, activeCol.id)}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  if (onNavigateToLocation) onNavigateToLocation(loc.id, activeCol.id);
+                                }
                               }}
+                              style={{
+                                cursor: 'pointer',
+                                border: isFolder ? 'var(--border-folder-card)' : undefined
+                              }}
+                              title={`Open ${loc.name}`}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                <span style={{ fontSize: '0.85rem', color: p.visited === 1 ? 'var(--success)' : 'var(--text-primary)', fontWeight: 500 }}>
-                                  📍 {p.name}
-                                </span>
-                                {p.visited === 1 && (
-                                  <span style={{ fontSize: '0.7rem', background: 'rgba(16, 185, 129, 0.15)', color: 'var(--success)', padding: '2px 6px', borderRadius: '4px', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
-                                    Visited
-                                  </span>
+                              <div className="card-media">
+                                <img
+                                  src={getFeaturedPhoto(loc.id)}
+                                  alt={loc.name}
+                                  loading="lazy"
+                                  onError={(e) => {
+                                    e.target.onerror = null;
+                                    e.target.src = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600';
+                                  }}
+                                />
+                                {/* Option 1 — Quiet Visited Icon Chip */}
+                                {loc.visited === 1 && (
+                                  <div className="card-top-actions">
+                                    <span
+                                      className="card-status-dot-badge is-visited"
+                                      title="Visited"
+                                      aria-label="Visited"
+                                    >
+                                      ✓
+                                    </span>
+                                  </div>
                                 )}
                               </div>
-                              {p.category && (
-                                <span style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', background: 'var(--bg-surface-elevated)', padding: '2px 8px', borderRadius: '4px', border: '1px solid var(--border-glass)' }}>
-                                  {p.category}
-                                </span>
-                              )}
+
+                              <div className="card-content">
+                                <h3 title={loc.name} className={isFolder ? 'card-title-with-folder' : undefined}>
+                                  {isFolder && (
+                                    <Folder size={15} className="card-title-folder-icon" aria-hidden="true" />
+                                  )}
+                                  <span className="card-title-text">{loc.name}</span>
+                                </h3>
+
+                                <div className="card-footer">
+                                  <div className="card-footer-stat-left">
+                                    <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                                      {locPlaces.length} {locPlaces.length === 1 ? 'place' : 'places'}
+                                    </span>
+                                  </div>
+                                  {locPlaces.length > 0 && (
+                                    <div className="card-footer-inline-meta" onClick={(e) => e.stopPropagation()}>
+                                      <button
+                                        type="button"
+                                        className="card-footer-inline-pill is-interactive"
+                                        aria-expanded={isExpanded}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setExpandedColLocIds(prev => ({
+                                            ...prev,
+                                            [loc.id]: !prev[loc.id]
+                                          }));
+                                        }}
+                                        title={isExpanded ? 'Hide matching places' : `Show ${locPlaces.length} matching place${locPlaces.length === 1 ? '' : 's'}`}
+                                      >
+                                        <span>{isExpanded ? 'Hide places' : 'Places'}</span>
+                                        {isExpanded ? <ChevronDown size={11} aria-hidden="true" /> : <ChevronRight size={11} aria-hidden="true" />}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
                             </div>
-                          ))}
-                        </div>
-                      )}
+
+                            {/* Expandable Nested Child Places Drawer */}
+                            {isExpanded && locPlaces.length > 0 && (
+                              <div className="collection-card-places-drawer">
+                                {locPlaces.map(p => (
+                                  <div key={p.id} className="collection-card-place-row">
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                                      <span
+                                        style={{
+                                          color: p.visited === 1 ? 'var(--success)' : 'var(--text-primary)',
+                                          fontWeight: 500,
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap'
+                                        }}
+                                        title={p.name}
+                                      >
+                                        {p.visited === 1 ? '✓ ' : ''}{p.name}
+                                      </span>
+                                    </div>
+                                    {p.category && (
+                                      <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', background: 'var(--bg-surface)', padding: '2px 7px', borderRadius: '999px', border: '1px solid var(--border-glass)', flexShrink: 0 }}>
+                                        {p.category}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
+                  )}
 
                   {/* Standalone Places */}
                   {unassignedPlaces.length > 0 && (
@@ -1636,7 +1947,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
           {/* Right Column: Leaflet Map View */}
           <div style={{ position: 'sticky', top: '100px', height: 'calc(100vh - 160px)', minHeight: '450px', zIndex: 10 }}>
             {(() => {
-              const colItems = getCollectionItems(selectedCol);
+              const colItems = getCollectionItems(activeCol);
               const mapPoints = [
                 ...colItems.locations.map(l => ({ ...l, category: 'location' })),
                 ...colItems.places.map(p => ({ ...p, type: p.category }))
@@ -1659,7 +1970,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
         {/* Edit Collection Dialog overlay */}
         {showEditForm && (
           <div 
-            onClick={(e) => { if (e.target === e.currentTarget) setShowEditForm(false); }}
+            onClick={(e) => { if (e.target === e.currentTarget) { setShowEditForm(false); setEditRuleError(''); } }}
             style={{
               position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
               background: 'rgba(0,0,0,0.85)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000,
@@ -1679,7 +1990,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
               {/* Sticky Header */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexShrink: 0 }}>
                 <h3 style={{ margin: 0 }}>Edit Collection</h3>
-                <X size={20} style={{ cursor: 'pointer' }} onClick={() => setShowEditForm(false)} />
+                <X size={20} style={{ cursor: 'pointer' }} onClick={() => { setShowEditForm(false); setEditRuleError(''); }} />
               </div>
 
               {/* Form with Scrollable Body */}
@@ -1705,7 +2016,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                         <input
                           type="radio"
                           checked={!editIsAuto}
-                          onChange={() => setEditIsAuto(false)}
+                          onChange={() => { setEditIsAuto(false); setEditRuleError(''); }}
                           style={{ accentColor: 'var(--accent-primary)' }}
                         />
                         Manual Selection
@@ -1714,7 +2025,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                         <input
                           type="radio"
                           checked={editIsAuto}
-                          onChange={() => setEditIsAuto(true)}
+                          onChange={() => { setEditIsAuto(true); setEditRuleError(''); }}
                           style={{ accentColor: 'var(--accent-primary)' }}
                         />
                         Auto-Group
@@ -1725,11 +2036,11 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                   {editIsAuto ? (
                     <AutoGroupRuleEditor
                       operator={editRuleOperator}
-                      setOperator={setEditRuleOperator}
+                      setOperator={(op) => { setEditRuleOperator(op); setEditRuleError(''); }}
                       clauses={editClauses}
-                      setClauses={setEditClauses}
+                      setClauses={(next) => { setEditClauses(next); setEditRuleError(''); }}
                       groups={editGroups}
-                      setGroups={setEditGroups}
+                      setGroups={(next) => { setEditGroups(next); setEditRuleError(''); }}
                       outerJoin={editOuterJoin}
                       setOuterJoin={setEditOuterJoin}
                       locations={locations}
@@ -1737,6 +2048,11 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                       tags={tags}
                       customCategories={customCategories}
                       entityTags={entityTags}
+                      onPendingDraftsChange={(drafts) => {
+                        setEditPendingDrafts(drafts);
+                        if (drafts && Object.keys(drafts).length > 0) setEditRuleError('');
+                      }}
+                      validationError={editRuleError}
                     />
                   ) : (
                     <div className="form-group" style={{ background: 'rgba(255,255,255,0.02)', padding: '16px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-glass)', marginBottom: 0 }}>
@@ -1752,7 +2068,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
 
                   {/* Save and Cancel Action Bar Inside Modal Flow */}
                   <div style={{ display: 'flex', gap: '12px', marginTop: '12px', paddingTop: '16px', borderTop: '1px solid var(--border-glass)', flexShrink: 0 }}>
-                    <button type="button" className="btn btn-secondary" onClick={() => setShowEditForm(false)} style={{ flex: 1, height: '42px', fontWeight: 600 }}>
+                    <button type="button" className="btn btn-secondary" onClick={() => { setShowEditForm(false); setEditRuleError(''); }} style={{ flex: 1, height: '42px', fontWeight: 600 }}>
                       Cancel
                     </button>
                     <button type="submit" className="btn btn-primary" style={{ flex: 2, height: '42px', fontWeight: 700 }}>
@@ -1764,99 +2080,445 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
             </div>
           </div>
         )}
+        {renderCoverPickerModal()}
       </div>
     );
   }
 
+  // Precompute collection entries, item counts, cover photos, and filter counts
+  const enrichedCollections = allCollections.map(col => {
+    const colItems = getCollectionItems(col);
+    const parsedRules = parseCollectionJsonArray(col.rules);
+    const hasRules = parsedRules.length > 0;
+    const isAutoCol = !col.isSystem && hasRules && (parsedRules[0].type === 'auto' || parsedRules[0].type === 'tag' || parsedRules[0].type === 'category');
+    const isEmptyAutoCol = isAutoCol && !hasConfiguredAutoRules(parsedRules);
+    const isAdvRule = hasRules && parsedRules[0].operator === 'ADVANCED';
+    const isManualCol = !col.isSystem && !isAutoCol;
+    const cover = resolveCollectionCover({ collection: col, colItems, locations, places, photos });
+    const destinationPreview = colItems.locations
+      .filter(l => l.is_folder !== 1)
+      .slice(0, 3)
+      .map(l => l.name)
+      .filter(Boolean);
+    return {
+      col,
+      colItems,
+      isAutoCol,
+      isEmptyAutoCol,
+      isAdvRule,
+      isManualCol,
+      cover,
+      destinationPreview,
+      totalCount: colItems.locations.length + colItems.places.length
+    };
+  });
+
+  const typeCounts = {
+    ALL: enrichedCollections.length,
+    MANUAL: enrichedCollections.filter(e => e.isManualCol).length,
+    AUTO: enrichedCollections.filter(e => e.isAutoCol).length,
+    SYSTEM: enrichedCollections.filter(e => e.col.isSystem).length
+  };
+
+  const filteredEntries = enrichedCollections
+    .filter(({ col, colItems, isAutoCol, isManualCol }) => {
+      const q = colSearchQuery.trim().toLowerCase();
+      if (q) {
+        const matchesName = (col.name || '').toLowerCase().includes(q);
+        const matchesDesc = (col.description || '').toLowerCase().includes(q);
+        const matchesMember =
+          colItems.locations.some(l => (l.name || '').toLowerCase().includes(q)) ||
+          colItems.places.some(p => (p.name || '').toLowerCase().includes(q));
+        if (!matchesName && !matchesDesc && !matchesMember) return false;
+      }
+      if (colFilter === 'AUTO') return isAutoCol;
+      if (colFilter === 'MANUAL') return isManualCol;
+      if (colFilter === 'SYSTEM') return Boolean(col.isSystem);
+      return true;
+    })
+    .sort((a, b) => {
+      if (colSortBy === 'name-asc') return (a.col.name || '').localeCompare(b.col.name || '');
+      if (colSortBy === 'items-desc') return b.totalCount - a.totalCount;
+      return 0;
+    });
+
+  const activeColFilterCount =
+    (colSearchQuery.trim() ? 1 : 0) +
+    (colFilter !== 'ALL' ? 1 : 0) +
+    (colSortBy !== 'default' ? 1 : 0);
+
+  const handleResetCollectionFilters = () => {
+    setColSearchQuery('');
+    setColFilter('ALL');
+    setColSortBy('default');
+  };
+
   return (
-    <div className="container">
-      <div className="page-header">
-        <h2>Collections</h2>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {collections.length > 0 && (
-            <button 
+    <div className="container container-wide-shell">
+      <div className="app-sidebar-shell">
+        {/* Mobile Collapsible Filter Toggle Bar (<= 1024px) */}
+        <div className="app-mobile-filter-bar">
+          <button
+            type="button"
+            className={`app-mobile-filter-toggle-btn mobile-icon-btn ${activeColFilterCount > 0 ? 'has-filters' : ''}`}
+            aria-expanded={mobileFiltersOpen}
+            aria-label={mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}
+            title={mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}
+            onClick={() => setMobileFiltersOpen(prev => !prev)}
+          >
+            <Filter size={16} aria-hidden="true" />
+            <span className="mobile-btn-label">{mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}</span>
+            {activeColFilterCount > 0 && (
+              <span className="app-sidebar-count-pill mobile-icon-badge" style={{ background: 'var(--accent-primary)', color: '#ffffff' }}>
+                {activeColFilterCount}
+              </span>
+            )}
+          </button>
+          {activeColFilterCount > 0 && (
+            <button
               type="button"
-              className={`btn ${isSelectMode ? 'btn-primary' : 'btn-secondary'}`}
-              onClick={() => {
-                setIsSelectMode(!isSelectMode);
-                if (isSelectMode) setSelectedColIds([]);
-              }} 
-              style={{
-                width: 'auto',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                fontSize: '0.82rem',
-                height: '38px',
-                padding: '0 12px',
-                borderRadius: '8px',
-                background: isSelectMode ? 'var(--accent-primary)' : undefined,
-                color: isSelectMode ? '#ffffff' : undefined
-              }}
+              className="trip-bento-link-btn mobile-icon-btn"
+              aria-label="Reset Filters"
+              title="Reset Filters"
+              onClick={handleResetCollectionFilters}
             >
-              <CheckSquare size={16} />
-              <span className="desktop-only-text">{isSelectMode ? 'Done Selecting' : 'Select'}</span>
+              <RotateCcw size={15} aria-hidden="true" />
+              <span className="mobile-btn-label">Reset</span>
             </button>
           )}
-          <button className="btn btn-primary" onClick={() => { setShowAddForm(true); }} style={{ width: 'auto', display: 'flex', alignItems: 'center', gap: '8px', height: '38px', borderRadius: '8px' }}>
-            <Folder size={16} />
-            <span className="desktop-only-text">Create Collection</span>
-          </button>
         </div>
-      </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', marginBottom: '24px' }}>
-        <div style={{ display: 'flex', gap: '8px', background: 'rgba(255, 255, 255, 0.03)', padding: '4px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-glass)', alignSelf: 'flex-start', width: 'fit-content' }}>
-          {['ALL', 'MANUAL', 'AUTO'].map(type => (
+        {/* Sticky Left Filter Sidebar */}
+        <aside
+          className={`app-filter-sidebar ${mobileFiltersOpen ? 'is-mobile-open' : ''}`}
+          aria-label="Collection filters"
+        >
+          {/* Search */}
+          <div className="app-sidebar-group">
+            <label htmlFor="collections-sidebar-search" className="app-sidebar-section-label">
+              Search
+            </label>
+            <div className="app-sidebar-search-wrap">
+              <Search size={15} className="app-sidebar-search-icon" aria-hidden="true" />
+              <input
+                id="collections-sidebar-search"
+                type="text"
+                className="app-sidebar-search-input"
+                placeholder="Collection or place..."
+                value={colSearchQuery}
+                onChange={(e) => setColSearchQuery(e.target.value)}
+              />
+              {colSearchQuery && (
+                <button
+                  type="button"
+                  className="app-sidebar-search-clear"
+                  onClick={() => setColSearchQuery('')}
+                  aria-label="Clear collection search"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Collection Type Navigation */}
+          <div className="app-sidebar-group">
+            <span className="app-sidebar-section-label">Collection Type</span>
+            <div className="app-sidebar-nav-list" role="group" aria-label="Filter collections by type">
+              <button
+                type="button"
+                className={`app-sidebar-nav-btn ${colFilter === 'ALL' ? 'is-active' : ''}`}
+                aria-pressed={colFilter === 'ALL'}
+                onClick={() => setColFilter('ALL')}
+              >
+                <span className="app-sidebar-nav-btn-left">
+                  <Layers size={15} aria-hidden="true" />
+                  <span>All Collections</span>
+                </span>
+                <span className="app-sidebar-count-pill">{typeCounts.ALL}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`app-sidebar-nav-btn ${colFilter === 'MANUAL' ? 'is-active' : ''}`}
+                aria-pressed={colFilter === 'MANUAL'}
+                onClick={() => setColFilter('MANUAL')}
+              >
+                <span className="app-sidebar-nav-btn-left">
+                  <Folder size={15} aria-hidden="true" />
+                  <span>Manual Selection</span>
+                </span>
+                <span className="app-sidebar-count-pill">{typeCounts.MANUAL}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`app-sidebar-nav-btn ${colFilter === 'AUTO' ? 'is-active' : ''}`}
+                aria-pressed={colFilter === 'AUTO'}
+                onClick={() => setColFilter('AUTO')}
+              >
+                <span className="app-sidebar-nav-btn-left">
+                  <Sparkles size={15} aria-hidden="true" />
+                  <span>Auto-Group</span>
+                </span>
+                <span className="app-sidebar-count-pill">{typeCounts.AUTO}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`app-sidebar-nav-btn ${colFilter === 'SYSTEM' ? 'is-active' : ''}`}
+                aria-pressed={colFilter === 'SYSTEM'}
+                onClick={() => setColFilter('SYSTEM')}
+              >
+                <span className="app-sidebar-nav-btn-left">
+                  <Star size={15} aria-hidden="true" />
+                  <span>System</span>
+                </span>
+                <span className="app-sidebar-count-pill">{typeCounts.SYSTEM}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Sort By */}
+          <div className="app-sidebar-group">
+            <span className="app-sidebar-section-label">Sort</span>
+            <div className="app-sidebar-field">
+              <select
+                className="app-sidebar-select"
+                value={colSortBy}
+                onChange={(e) => setColSortBy(e.target.value)}
+                aria-label="Sort collections"
+              >
+                <option value="default">Default (System First)</option>
+                <option value="name-asc">Name (A-Z)</option>
+                <option value="items-desc">Most Items</option>
+              </select>
+            </div>
+          </div>
+
+          {activeColFilterCount > 0 && (
             <button
-              key={type}
-              onClick={() => setColFilter(type)}
-              style={{
-                padding: '6px 14px',
-                fontSize: '0.8rem',
-                borderRadius: '4px',
-                border: 'none',
-                cursor: 'pointer',
-                background: colFilter === type ? 'var(--accent-primary)' : 'transparent',
-                color: colFilter === type ? '#000' : 'var(--text-secondary)',
-                fontWeight: 600,
-                transition: 'all 0.2s'
-              }}
+              type="button"
+              className="trip-bento-link-btn"
+              style={{ alignSelf: 'flex-start', paddingLeft: '2px' }}
+              onClick={handleResetCollectionFilters}
             >
-              {type === 'ALL' ? 'All' : type === 'MANUAL' ? 'Manual Selection' : 'Auto-Group'}
+              <RotateCcw size={13} aria-hidden="true" /> Clear all filters ({activeColFilterCount})
             </button>
-          ))}
-        </div>
+          )}
+        </aside>
 
-        <div style={{ position: 'relative', width: '220px' }}>
-          <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
-          <input
-            type="text"
-            className="form-control"
-            style={{ padding: '6px 12px 6px 30px', fontSize: '0.8rem', backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-sm)', width: '100%', color: 'var(--text-primary)' }}
-            placeholder="Search collections..."
-            value={colSearchQuery}
-            onChange={(e) => setColSearchQuery(e.target.value)}
-          />
-        </div>
+        {/* Main Right Canvas */}
+        <section className="trips-main-canvas" aria-label="Collections library">
+          <div className="trips-dashboard-header">
+            <div>
+              <h2 className="trips-dashboard-title">Collections</h2>
+              <p className="trips-dashboard-subtitle">
+                {allCollections.length} {allCollections.length === 1 ? 'collection' : 'collections'} · {collections.length} custom
+                {activeColFilterCount > 0 ? ` · showing ${filteredEntries.length}` : ''}
+              </p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {collections.length > 0 && (
+                <button 
+                  type="button"
+                  className={`btn mobile-icon-btn ${isSelectMode ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => {
+                    setIsSelectMode(!isSelectMode);
+                    if (isSelectMode) setSelectedColIds([]);
+                  }} 
+                  style={{
+                    width: 'auto',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '0.82rem',
+                    height: '38px',
+                    padding: '0 14px',
+                    borderRadius: '10px',
+                    background: isSelectMode ? 'var(--accent-primary)' : undefined,
+                    color: isSelectMode ? '#ffffff' : undefined
+                  }}
+                  aria-label={isSelectMode ? 'Done Selecting' : 'Select Collections'}
+                  title={isSelectMode ? 'Done Selecting' : 'Select multiple collections'}
+                >
+                  <CheckSquare size={16} aria-hidden="true" />
+                  <span className="mobile-btn-label">{isSelectMode ? 'Done Selecting' : 'Select'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary mobile-icon-btn"
+                onClick={() => { setShowAddForm(true); }}
+                aria-label="Create Collection"
+                title="Create Collection"
+                style={{ width: 'auto', display: 'inline-flex', alignItems: 'center', gap: '8px', height: '38px', padding: '0 16px', borderRadius: '10px', fontWeight: 700 }}
+              >
+                <Plus size={17} aria-hidden="true" />
+                <span className="mobile-btn-label">Create Collection</span>
+              </button>
+            </div>
+          </div>
+
+          {filteredEntries.length === 0 ? (
+            <div className="empty-state" style={{ maxWidth: '520px', margin: '12px auto' }}>
+              <Folder size={44} className="empty-state-icon" />
+              <h3>{collections.length === 0 && activeColFilterCount === 0 ? 'No Custom Collections' : 'No Matching Collections'}</h3>
+              <p>
+                {activeColFilterCount > 0
+                  ? 'Try adjusting your search query or sidebar filters.'
+                  : 'Group cities or countries by custom tags (like "Europe Roadtrip") or compile lists manually.'}
+              </p>
+              {activeColFilterCount > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleResetCollectionFilters}
+                  style={{ width: 'auto', marginTop: '14px', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
+                >
+                  <RotateCcw size={15} aria-hidden="true" />
+                  <span>Reset Filters</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => { setShowAddForm(true); }}
+                  style={{ width: 'auto', display: 'inline-flex', alignItems: 'center', gap: '8px', margin: '14px auto 0' }}
+                >
+                  <Folder size={16} aria-hidden="true" />
+                  <span>Create Collection</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            /* Photo-Led Collections Grid (matching Locations card structure) */
+            <div className="grid">
+              {filteredEntries.map(({ col, colItems, isAutoCol, isEmptyAutoCol, isAdvRule, cover, destinationPreview }) => {
+                const totalPlaces = colItems.places.length;
+                const isSelected = selectedColIds.includes(col.id);
+                const showImg = Boolean(cover.url) && !brokenCoverIds[col.id];
+
+                return (
+                  <div 
+                    key={col.id} 
+                    className={`card ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      if (isSelectMode && !col.isSystem) {
+                        toggleCollectionSelect(col.id);
+                      } else {
+                        setSelectedCol(col);
+                      }
+                    }} 
+                    style={{ 
+                      cursor: 'pointer',
+                      border: isSelected ? '1.5px solid var(--accent-primary)' : undefined,
+                      boxShadow: isSelected ? '0 0 15px rgba(124, 58, 237, 0.3)' : undefined
+                    }}
+                  >
+                    {/* Card Cover Media (matching Locations .card-media) */}
+                    <div className="collection-card-media">
+                      {/* Multi-Select Checkbox Overlay (top-left, identical to Locations) */}
+                      {isSelectMode && !col.isSystem && (
+                        <div 
+                          className={`card-select-checkbox ${isSelected ? 'selected' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleCollectionSelect(col.id);
+                          }}
+                          title={isSelected ? 'Deselect' : 'Select'}
+                        >
+                          {isSelected && <Check size={14} strokeWidth={3} />}
+                        </div>
+                      )}
+
+                      {showImg ? (
+                        <img
+                          src={cover.url}
+                          alt={col.name}
+                          loading="lazy"
+                          onError={() => {
+                            setBrokenCoverIds(prev => ({ ...prev, [col.id]: true }));
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="collection-card-media-fallback"
+                          style={{ background: cover.fallbackGradient }}
+                          aria-hidden="true"
+                        >
+                          {col.isSystem ? <Compass size={42} /> : <Folder size={42} />}
+                        </div>
+                      )}
+                      <div className="collection-card-media-scrim" aria-hidden="true" />
+
+                      {/* Top-Right Frosted Badges & Quiet Icon Cover Trigger */}
+                      <div className="collection-card-top-badges">
+                        {col.isSystem ? (
+                          <span className="trip-glass-pill" style={{ background: 'rgba(245, 158, 11, 0.78)', color: '#111827', borderColor: 'rgba(254, 243, 199, 0.45)' }}>
+                            ★ System
+                          </span>
+                        ) : isAutoCol ? (
+                          <span className="trip-glass-pill is-shared">
+                            <Sparkles size={11} aria-hidden="true" />
+                            {isAdvRule ? 'Auto (Advanced)' : 'Auto-Group'}
+                          </span>
+                        ) : (
+                          <span className="trip-glass-pill">
+                            Manual
+                          </span>
+                        )}
+                        {!isSelectMode && !col.isSystem && (
+                          <button
+                            type="button"
+                            className="card-quick-icon-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCoverPickerCol(col);
+                            }}
+                            aria-label={`Change cover photo for ${col.name}`}
+                            title={`Change cover photo for "${col.name}"`}
+                          >
+                            <ImageIcon size={13} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Card Details Body (Slim Symmetrical Progressive Glass Dock) */}
+                    <div className="card-content">
+                      <h3 title={col.name}>{col.name}</h3>
+
+                      <div className="card-footer">
+                        <div className="card-footer-stat-left">
+                          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                            {totalPlaces} {totalPlaces === 1 ? 'place' : 'places'}
+                          </span>
+                        </div>
+                        {isEmptyAutoCol && (
+                          <div className="card-footer-inline-meta">
+                            <span
+                              className="card-footer-inline-pill is-warning"
+                              title="No Auto-Group filter rules set yet — open and click Edit to add rules."
+                            >
+                              ⚠️ No rules
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
-
-      {collections.length === 0 && !showAddForm && (
-        <div className="empty-state">
-          <Folder size={48} className="empty-state-icon" />
-          <h3>No Collections</h3>
-          <p>Group cities or countries by custom tags (like "Europe Roadtrip") or compile lists manually.</p>
-          <button className="btn btn-primary" onClick={() => { setShowAddForm(true); }} style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '0 auto' }}>
-            <Folder size={16} />
-            <span>Create Collection</span>
-          </button>
-        </div>
-      )}
 
       {/* Add Collection Dialog overlay */}
       {showAddForm && (
         <div 
-          onClick={(e) => { if (e.target === e.currentTarget) setShowAddForm(false); }}
+          onClick={(e) => { if (e.target === e.currentTarget) { setShowAddForm(false); setAddRuleError(''); } }}
           style={{
             position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
             background: 'rgba(0,0,0,0.85)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000,
@@ -1876,7 +2538,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
             {/* Sticky Header */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexShrink: 0 }}>
               <h3 style={{ margin: 0 }}>Create New Collection</h3>
-              <X size={20} style={{ cursor: 'pointer' }} onClick={() => setShowAddForm(false)} />
+              <X size={20} style={{ cursor: 'pointer' }} onClick={() => { setShowAddForm(false); setAddRuleError(''); }} />
             </div>
 
             {/* Form with Scrollable Body */}
@@ -1902,7 +2564,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                       <input
                         type="radio"
                         checked={!isAuto}
-                        onChange={() => setIsAuto(false)}
+                        onChange={() => { setIsAuto(false); setAddRuleError(''); }}
                         style={{ accentColor: 'var(--accent-primary)' }}
                       />
                       Manual Selection
@@ -1911,7 +2573,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                       <input
                         type="radio"
                         checked={isAuto}
-                        onChange={() => setIsAuto(true)}
+                        onChange={() => { setIsAuto(true); setAddRuleError(''); }}
                         style={{ accentColor: 'var(--accent-primary)' }}
                       />
                       Auto-Group
@@ -1922,11 +2584,11 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                 {isAuto ? (
                   <AutoGroupRuleEditor
                     operator={ruleOperator}
-                    setOperator={setRuleOperator}
+                    setOperator={(op) => { setRuleOperator(op); setAddRuleError(''); }}
                     clauses={clauses}
-                    setClauses={setClauses}
+                    setClauses={(next) => { setClauses(next); setAddRuleError(''); }}
                     groups={groups}
-                    setGroups={setGroups}
+                    setGroups={(next) => { setGroups(next); setAddRuleError(''); }}
                     outerJoin={outerJoin}
                     setOuterJoin={setOuterJoin}
                     locations={locations}
@@ -1934,6 +2596,11 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
                     tags={tags}
                     customCategories={customCategories}
                     entityTags={entityTags}
+                    onPendingDraftsChange={(drafts) => {
+                      setAddPendingDrafts(drafts);
+                      if (drafts && Object.keys(drafts).length > 0) setAddRuleError('');
+                    }}
+                    validationError={addRuleError}
                   />
                 ) : (
                   <div className="form-group" style={{ background: 'rgba(255,255,255,0.02)', padding: '16px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-glass)', marginBottom: 0 }}>
@@ -1949,7 +2616,7 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
 
                 {/* Save and Cancel Action Bar Inside Modal Flow */}
                 <div style={{ display: 'flex', gap: '12px', marginTop: '12px', paddingTop: '16px', borderTop: '1px solid var(--border-glass)', flexShrink: 0 }}>
-                  <button type="button" className="btn btn-secondary" onClick={() => setShowAddForm(false)} style={{ flex: 1, height: '42px', fontWeight: 600 }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => { setShowAddForm(false); setAddRuleError(''); }} style={{ flex: 1, height: '42px', fontWeight: 600 }}>
                     Cancel
                   </button>
                   <button type="submit" className="btn btn-primary" style={{ flex: 2, height: '42px', fontWeight: 700 }}>
@@ -1961,109 +2628,6 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
           </div>
         </div>
       )}
-
-      {/* Collections list grid */}
-      <div className="grid">
-        {(() => {
-          const filteredCollections = allCollections.filter(col => {
-            if (colSearchQuery.trim() !== '') {
-              if (!col.name.toLowerCase().includes(colSearchQuery.toLowerCase())) {
-                return false;
-              }
-            }
-            if (colFilter === 'ALL') return true;
-            const rules = col.rules ? (typeof col.rules === 'string' ? JSON.parse(col.rules) : col.rules) : [];
-            const hasRules = rules && rules.length > 0;
-            if (colFilter === 'AUTO') {
-              return hasRules && (rules[0].type === 'auto' || rules[0].type === 'tag' || rules[0].type === 'category');
-            }
-            if (colFilter === 'MANUAL') {
-              return !hasRules || rules[0].type === 'manual';
-            }
-            return true;
-          });
-
-          return filteredCollections.map(col => {
-            const colItems = getCollectionItems(col);
-            const totalPlaces = colItems.places.length;
-            const rules = col.rules ? (typeof col.rules === 'string' ? JSON.parse(col.rules) : col.rules) : [];
-            const isAdvRule = rules && rules.length > 0 && rules[0].operator === 'ADVANCED';
-            const isSelected = selectedColIds.includes(col.id);
-
-            return (
-              <div 
-                key={col.id} 
-                className={`card ${isSelected ? 'selected-card' : ''}`}
-                onClick={() => {
-                  if (isSelectMode && !col.isSystem) {
-                    toggleCollectionSelect(col.id);
-                  } else {
-                    setSelectedCol(col);
-                  }
-                }} 
-                style={{ 
-                  minHeight: '140px',
-                  position: 'relative',
-                  cursor: 'pointer',
-                  border: isSelected ? '1.5px solid var(--accent-primary)' : undefined,
-                  boxShadow: isSelected ? '0 0 15px rgba(124, 58, 237, 0.3)' : undefined
-                }}
-              >
-                {/* Select Mode Checkbox */}
-                {isSelectMode && !col.isSystem && (
-                  <div 
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleCollectionSelect(col.id);
-                    }}
-                    style={{
-                      position: 'absolute',
-                      top: '12px',
-                      right: '12px',
-                      width: '22px',
-                      height: '22px',
-                      borderRadius: '5px',
-                      border: isSelected ? 'none' : '2px solid var(--border-glass)',
-                      background: isSelected ? 'var(--accent-primary)' : 'rgba(0,0,0,0.3)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      zIndex: 2,
-                      color: '#ffffff',
-                      boxShadow: isSelected ? '0 2px 6px rgba(124, 58, 237, 0.4)' : undefined
-                    }}
-                  >
-                    {isSelected && <Check size={14} strokeWidth={3} />}
-                  </div>
-                )}
-
-                <div className="card-content">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px', paddingRight: isSelectMode && !col.isSystem ? '28px' : 0 }}>
-                    <Folder style={{ color: 'var(--accent-primary-hover)' }} size={20} />
-                    <h3 style={{ margin: 0 }}>{col.name}</h3>
-                  </div>
-                  
-                  <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flexGrow: 1 }}>
-                    Contains <b>{colItems.locations.length}</b> locations and <b>{totalPlaces}</b> places to visit.
-                  </p>
-
-                  {col.rules && (
-                    <span className="tag-badge" style={{ backgroundColor: isAdvRule ? 'rgba(168, 85, 247, 0.15)' : 'rgba(6, 182, 212, 0.15)', color: isAdvRule ? '#c084fc' : 'var(--accent-secondary)', alignSelf: 'flex-start', marginTop: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      {isAdvRule && <Sparkles size={11} />} {isAdvRule ? 'Auto-Group (Advanced)' : 'Auto-Group Rule'}
-                    </span>
-                  )}
-                  {col.isSystem && (
-                    <span className="tag-badge" style={{ backgroundColor: 'rgba(245, 158, 11, 0.15)', color: 'var(--warning)', alignSelf: 'flex-start', marginTop: '12px' }}>
-                      System Collection
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          });
-        })()}
-      </div>
 
       {/* Floating Bulk Action Bar */}
       {isSelectMode && selectedColIds.length > 0 && (
@@ -2126,6 +2690,8 @@ export default function Collections({ selectedCol, setSelectedCol, onNavigateToL
           </button>
         </div>
       )}
+
+      {renderCoverPickerModal()}
     </div>
   );
 }

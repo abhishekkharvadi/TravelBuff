@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { 
-  MapPin, Plus, Check, Square, Star, Image as ImageIcon, Trash2, Archive, 
+  ArrowLeft, MapPin, Plus, Check, Square, Star, Image as ImageIcon, Trash2, Archive, 
   Search, X, Edit, Edit2, Eye, Navigation, PlusCircle, Compass, RefreshCw,
-  Folder, FolderPlus, FolderInput, Layers, CheckSquare, Filter, Sparkles
+  Folder, FolderPlus, FolderInput, Layers, CheckSquare, Filter, Sparkles,
+  CheckCircle2, Circle, RotateCcw
 } from 'lucide-react';
 import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.js';
 import { trackApiCall } from '../utils/apiTracker.js';
@@ -11,6 +12,11 @@ import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import MapView from './MapView.jsx';
 import MoveToFolderModal from './MoveToFolderModal.jsx';
 import ImmichLocationImportModal from './ImmichLocationImportModal.jsx';
+import SearchableSelect from './SearchableSelect.jsx';
+import LocationCoverPickerModal from './location/LocationCoverPickerModal.jsx';
+import { getCollectionCoverFallbackGradient } from './collection/collectionCoverUtils.js';
+import { formatPhotoUrl } from '../utils/photoResolver.js';
+import { formatAppDate } from '../utils/dateFormatter.js';
 
 const FALLBACK_LOCATION_IMG = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600';
 const FALLBACK_PLACE_IMG = 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?q=80&w=150';
@@ -107,12 +113,19 @@ function FolderCover({ folderId, locations, getFeaturedPhoto }) {
         !isBrokenImgUrl(img)
     );
 
-  // Deduplicate and combine the folder's own cover image and all valid sub-location images
+  const isAutoFlagCover = (url) => typeof url === 'string' && /\/uploads\/(?:wiki-[^/?#]+\.png|flag-[^/?#]+)(?:[?#]|$)/i.test(url);
+
+  // Deduplicate and combine child sub-location photos and the folder's own cover.
+  // When child photos exist, prefer them over legacy auto-fetched wiki-*.png or last-resort flag-* covers
+  // while always honoring user-uploaded/custom covers or newly fetched scenic JPEGs.
+  const includeSelf = isRealSelfImg && !(childImages.length > 0 && isAutoFlagCover(selfImg));
+  const isCustomNonWikiCover = includeSelf && !/\/uploads\/(?:wiki-|flag-)/i.test(selfImg);
   const images = Array.from(
-    new Set([
-      ...(isRealSelfImg ? [selfImg] : []),
-      ...childImages
-    ])
+    new Set(
+      isCustomNonWikiCover
+        ? [selfImg, ...childImages]
+        : [...childImages, ...(includeSelf ? [selfImg] : [])]
+    )
   );
 
   const [index, setIndex] = React.useState(0);
@@ -199,6 +212,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
   // List Filter/Sort State
   const [showFilters, setShowFilters] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [listSearchQuery, setListSearchQuery] = useState('');
   const [filterCountry, setFilterCountry] = useState('');
   const [filterState, setFilterState] = useState('');
@@ -239,6 +253,8 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
   // Selected place detailing inside dialog
   const [selectedPlaceId, setSelectedPlaceId] = useState(null);
+  const [coverPickerLocation, setCoverPickerLocation] = useState(null);
+  const [brokenHeroCoverIds, setBrokenHeroCoverIds] = useState({});
   const [editPlaceName, setEditPlaceName] = useState('');
   const [editPlaceLat, setEditPlaceLat] = useState('');
   const [editPlaceLon, setEditPlaceLon] = useState('');
@@ -780,12 +796,14 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       photoGroups[p.entity_id].push(p);
     });
 
-    // 1. Highest priority: Check entity_photos for explicitly starred photo (is_featured === 1)
+    // 1. Highest priority: Check entity_photos for explicitly starred photo (is_featured === 1), newest first
     Object.keys(photoGroups).forEach(entId => {
       const pList = photoGroups[entId];
-      const featured = pList.find(p => p.is_featured === 1);
-      if (featured && featured.file_path && !isBrokenImgUrl(featured.file_path)) {
-        map[entId] = featured.file_path;
+      const featuredCandidates = pList
+        .filter(p => p.is_featured === 1 && p.file_path && !isBrokenImgUrl(p.file_path))
+        .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+      if (featuredCandidates.length > 0) {
+        map[entId] = featuredCandidates[0].file_path;
       }
     });
 
@@ -1573,6 +1591,15 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         const url = data.fileUrl || data.url;
         if (url) {
           const table = isPlace ? 'places' : 'locations';
+          // Un-feature existing gallery photos for this entity so the newly fetched cover takes effect immediately
+          const existingEntityPhotos = (await db.entity_photos.toArray()).filter(
+            p => String(p.entity_id) === String(entity.id) && p.is_featured
+          );
+          for (const prevPhoto of existingEntityPhotos) {
+            await db.entity_photos.update(prevPhoto.id, { is_featured: 0 });
+            await queueSyncAction('entity_photos', 'update', { ...prevPhoto, is_featured: 0 });
+          }
+
           await db[table].update(entity.id, { local_file_data: url, photo_sync_status: 'completed' });
           await queueSyncAction(table, 'update', { ...entity, local_file_data: url });
           
@@ -1586,14 +1613,168 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
           await db.entity_photos.add(newPhoto);
           await queueSyncAction('entity_photos', 'insert', newPhoto);
+          if (!isPlace && selectedLocation && String(selectedLocation.id) === String(entity.id)) {
+            setSelectedLocation(prev => prev && String(prev.id) === String(entity.id) ? { ...prev, local_file_data: url } : prev);
+          }
+          setBrokenHeroCoverIds(prev => {
+            if (!prev[entity.id]) return prev;
+            const next = { ...prev };
+            delete next[entity.id];
+            return next;
+          });
+          showToast(
+            data.source === 'wikimedia_flag_fallback'
+              ? `Updated cover for "${entity.name}" (official emblem fallback — no alternate scenic photo found).`
+              : `Updated cover image for "${entity.name}".`
+          );
+          return url;
         } else if (data.message) {
           console.log(`[Photo Fetch] ${data.message} for ${searchQuery}`);
+          showToast(`Could not fetch cover for "${entity.name}": ${data.message}`);
         }
+      } else {
+        showToast(`Could not fetch cover for "${entity.name}" (HTTP ${res.status}).`);
       }
     } catch (e) {
       console.error('Failed to fetch photo for entity:', e);
+      showToast(`Failed to fetch cover for "${entity.name}".`);
     } finally {
       setFetchingPhotoEntityIds(prev => ({ ...prev, [entity.id]: false }));
+    }
+    return null;
+  };
+
+  // Resolve hero cover URL (real photo or empty for deterministic gradient fallback)
+  const resolveLocationHeroCover = (targetLoc) => {
+    if (!targetLoc) {
+      return { url: '', fallbackGradient: getCollectionCoverFallbackGradient({ name: 'location' }) };
+    }
+    const fallbackGradient = getCollectionCoverFallbackGradient(targetLoc);
+    if (brokenHeroCoverIds[targetLoc.id]) {
+      return { url: '', fallbackGradient };
+    }
+    const candidate = featuredPhotoMap[targetLoc.id];
+    const formatted = candidate ? formatPhotoUrl(candidate) : '';
+    const isLegacyWikiPng = Boolean(formatted && /\/uploads\/(?:wiki-[^/?#]+\.png|flag-[^/?#]+)(?:[?#]|$)/i.test(formatted));
+    if (formatted && !isBrokenImgUrl(formatted) && !formatted.includes('unsplash.com') && !(targetLoc.is_folder === 1 && isLegacyWikiPng)) {
+      return { url: formatted, fallbackGradient };
+    }
+    // For folders with no direct photo (or a legacy auto-fetched wiki-*.png / last-resort flag-* cover), prefer descendant location photos
+    if (targetLoc.is_folder === 1) {
+      const childLocIds = getAllChildLocationIds(targetLoc.id);
+      for (const cid of childLocIds) {
+        const cUrl = featuredPhotoMap[cid];
+        const fmt = cUrl ? formatPhotoUrl(cUrl) : '';
+        if (fmt && !isBrokenImgUrl(fmt) && !fmt.includes('unsplash.com') && !/\/uploads\/(?:wiki-[^/?#]+\.png|flag-[^/?#]+)(?:[?#]|$)/i.test(fmt)) {
+          return { url: fmt, fallbackGradient };
+        }
+      }
+      if (formatted && !isBrokenImgUrl(formatted) && !formatted.includes('unsplash.com')) {
+        return { url: formatted, fallbackGradient };
+      }
+    }
+    // Fallback to direct child place photo
+    const directPlaceWithPhoto = places.find(p => String(p.location_id) === String(targetLoc.id) && p.local_file_data && !isBrokenImgUrl(p.local_file_data));
+    if (directPlaceWithPhoto?.local_file_data) {
+      const fmt = formatPhotoUrl(directPlaceWithPhoto.local_file_data);
+      if (fmt && !fmt.includes('unsplash.com')) {
+        return { url: fmt, fallbackGradient };
+      }
+    }
+    return { url: '', fallbackGradient };
+  };
+
+  // Collect deduplicated candidate cover photos for a Location or Folder
+  const collectLocationCandidatePhotos = (targetLoc) => {
+    if (!targetLoc) return [];
+    const seen = new Set();
+    const list = [];
+    const addCandidate = (rawUrl, label) => {
+      if (!rawUrl || isBrokenImgUrl(rawUrl)) return;
+      const fmt = formatPhotoUrl(rawUrl);
+      if (!fmt || fmt.includes('unsplash.com') || seen.has(fmt)) return;
+      seen.add(fmt);
+      list.push({ url: rawUrl, label: label || targetLoc.name });
+    };
+
+    // 1. Direct gallery photos on this location/folder
+    photos
+      .filter(p => String(p.entity_id) === String(targetLoc.id))
+      .sort((a, b) => (b.is_featured || 0) - (a.is_featured || 0))
+      .forEach((p, idx) => addCandidate(p.file_path, `${targetLoc.name}${idx > 0 ? ` #${idx + 1}` : ''}`));
+    if (targetLoc.local_file_data) {
+      addCandidate(targetLoc.local_file_data, targetLoc.name);
+    }
+
+    // 2. Child locations (for folders) and places
+    const scopeLocIds = targetLoc.is_folder === 1
+      ? [targetLoc.id, ...getAllChildLocationIds(targetLoc.id)]
+      : [targetLoc.id];
+    const scopeSet = new Set(scopeLocIds.map(String));
+
+    locations
+      .filter(l => String(l.id) !== String(targetLoc.id) && scopeSet.has(String(l.id)))
+      .forEach(l => {
+        if (l.local_file_data) addCandidate(l.local_file_data, l.name);
+        photos
+          .filter(p => String(p.entity_id) === String(l.id))
+          .forEach(p => addCandidate(p.file_path, l.name));
+      });
+
+    places
+      .filter(p => p.location_id != null && scopeSet.has(String(p.location_id)))
+      .forEach(pl => {
+        if (pl.local_file_data) addCandidate(pl.local_file_data, pl.name);
+        photos
+          .filter(ph => String(ph.entity_id) === String(pl.id))
+          .forEach(ph => addCandidate(ph.file_path, pl.name));
+      });
+
+    return list;
+  };
+
+  // Persist chosen/uploaded cover URL onto a Location or Folder
+  const handleSaveLocationCover = async (targetLoc, newUrl) => {
+    if (!targetLoc || !newUrl) return;
+    const cleanUrl = String(newUrl).trim();
+    if (!cleanUrl) return;
+
+    const existingPhotos = photos.filter(p => String(p.entity_id) === String(targetLoc.id));
+    const matchingPhoto = existingPhotos.find(p => formatPhotoUrl(p.file_path) === formatPhotoUrl(cleanUrl));
+
+    if (matchingPhoto) {
+      await handleSetFeaturedPhoto(matchingPhoto);
+    } else {
+      // Un-feature existing gallery photos for this location so the newly chosen cover leads
+      for (const p of existingPhotos) {
+        if (p.is_featured) {
+          await db.entity_photos.update(p.id, { is_featured: 0 });
+          await queueSyncAction('entity_photos', 'update', { ...p, is_featured: 0 });
+        }
+      }
+      const newPhoto = {
+        id: generateUUID(),
+        entity_id: targetLoc.id,
+        file_path: cleanUrl,
+        is_featured: 1,
+        created_at: new Date().toISOString()
+      };
+      await db.entity_photos.add(newPhoto);
+      await queueSyncAction('entity_photos', 'insert', newPhoto);
+
+      const updatedLoc = { ...targetLoc, local_file_data: cleanUrl, photo_sync_status: 'completed' };
+      await db.locations.update(targetLoc.id, { local_file_data: cleanUrl, photo_sync_status: 'completed' });
+      await queueSyncAction('locations', 'update', updatedLoc);
+    }
+
+    setBrokenHeroCoverIds(prev => {
+      if (!prev[targetLoc.id]) return prev;
+      const next = { ...prev };
+      delete next[targetLoc.id];
+      return next;
+    });
+    if (selectedLocation && String(selectedLocation.id) === String(targetLoc.id)) {
+      setSelectedLocation(prev => prev && String(prev.id) === String(targetLoc.id) ? { ...prev, local_file_data: cleanUrl } : prev);
     }
   };
 
@@ -1863,13 +2044,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
   const formatImmichDate = (dateString) => {
     if (!dateString) return null;
-    const date = new Date(dateString);
-    if (isNaN(date.getTime())) return null;
-    const parts = date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }).split(' ');
-    if (parts.length === 3) {
-      return `${parts[0]}-${parts[1]}-${parts[2]}`;
-    }
-    return date.toLocaleDateString();
+    return formatAppDate(dateString);
   };
 
   const getAlbumDates = (album) => {
@@ -1894,6 +2069,27 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
   const renderModals = () => (
     <>
+      {/* Location / Folder Cover Picker Modal */}
+      {coverPickerLocation && (() => {
+        const liveTarget = locations.find(l => String(l.id) === String(coverPickerLocation.id)) || coverPickerLocation;
+        const heroCover = resolveLocationHeroCover(liveTarget);
+        const candidates = collectLocationCandidatePhotos(liveTarget);
+        return (
+          <LocationCoverPickerModal
+            isOpen={Boolean(coverPickerLocation)}
+            location={liveTarget}
+            currentCoverUrl={heroCover.url}
+            fallbackGradient={heroCover.fallbackGradient}
+            candidatePhotos={candidates}
+            token={token}
+            isFetching={Boolean(fetchingPhotoEntityIds[liveTarget.id])}
+            onFetchCover={(loc) => handleFetchPhotoForEntity(loc, false)}
+            onSave={(newUrl) => handleSaveLocationCover(liveTarget, newUrl)}
+            onClose={() => setCoverPickerLocation(null)}
+          />
+        );
+      })()}
+
       {/* Delete Folder Custom Dialog Modal */}
       {folderToDelete && (
         <div style={{
@@ -2529,37 +2725,98 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
   };
 
   if (selectedLocation) {
+    const locHeroCover = resolveLocationHeroCover(selectedLocation);
+    const locCrumbs = getSelectedLocationBreadcrumbs();
+    const locDirectPlacesCount = places.filter(p => String(p.location_id) === String(selectedLocation.id)).length;
+    const locRegionLabel = [selectedLocation.state, selectedLocation.country].filter(Boolean).join(', ');
+
     return (
-      <div className="container">
+      <div className="container container-wide-shell">
         {renderModals()}
-        {returnToCollectionId && (
-          <button 
-            type="button"
-            className="btn btn-secondary"
-            onClick={onReturnToCollection}
-            style={{ marginBottom: '16px', display: 'inline-flex', alignItems: 'center', gap: '6px', width: 'auto' }}
-          >
-            ← Back to Collection
-          </button>
-        )}
-        {/* Detail page header with Title (left) and Visited/Delete (right) */}
-        <div className="page-header" style={{ alignItems: 'center' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-            {isEditingName ? (
+
+        {/* Scroll-away Cinematic Cover Hero Banner (matching Specific Trip Plan) */}
+        <header className="trip-hero-banner no-print" style={{ marginBottom: '22px' }}>
+          {locHeroCover.url ? (
+            <img
+              src={locHeroCover.url}
+              alt=""
+              className="trip-hero-bg-img"
+              fetchpriority="high"
+              onError={() => {
+                markBrokenImageUrl(locHeroCover.url);
+                setBrokenHeroCoverIds(prev => ({ ...prev, [selectedLocation.id]: true }));
+              }}
+            />
+          ) : (
+            <div className="trip-hero-bg-gradient" style={{ background: locHeroCover.fallbackGradient }} aria-hidden="true" />
+          )}
+          <div className="trip-hero-scrim" aria-hidden="true" />
+
+          {/* Top Row: Back / Breadcrumbs / Visited Badge + Change Cover */}
+          <div className="trip-hero-top-bar">
+            <div className="trip-poster-badges">
+              {returnToCollectionId && (
+                <button
+                  type="button"
+                  className="trip-hero-cover-btn mobile-icon-btn"
+                  onClick={onReturnToCollection}
+                  aria-label="Back to Collection"
+                  title="Back to Collection"
+                >
+                  <ArrowLeft size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Back to Collection</span>
+                </button>
+              )}
+              {locCrumbs.length > 0 && (
+                <nav className="detail-hero-breadcrumbs" aria-label="Folder breadcrumbs">
+                  {locCrumbs.map((crumb, idx) => (
+                    <React.Fragment key={crumb.id}>
+                      <button
+                        type="button"
+                        className="detail-hero-crumb-btn"
+                        onClick={() => {
+                          setSelectedLocation(null);
+                          setCurrentFolderId(crumb.id);
+                        }}
+                      >
+                        {crumb.name}
+                      </button>
+                      {idx < locCrumbs.length - 1 && (
+                        <span className="detail-hero-crumb-sep" aria-hidden="true">/</span>
+                      )}
+                    </React.Fragment>
+                  ))}
+                </nav>
+              )}
+              <span className={`trip-glass-pill ${selectedLocation.visited === 1 ? 'is-active-status' : ''}`}>
+                {selectedLocation.visited === 1 ? '✓ Visited' : '○ Not Visited'}
+              </span>
+            </div>
+
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              {!isEditingName && (
+                <button
+                  type="button"
+                  className="trip-hero-cover-btn mobile-icon-btn"
+                  onClick={() => setCoverPickerLocation(selectedLocation)}
+                  aria-label="Change Cover"
+                  title="Customize location cover photo"
+                >
+                  <ImageIcon size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Change Cover</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Row: Inline Editor OR Editorial Title + Frosted Action Strip */}
+          {isEditingName ? (
+            <div className="trip-hero-edit-card" style={{ marginTop: '14px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <input
                   type="text"
                   className="form-control"
-                  style={{
-                    fontSize: '1.2rem',
-                    fontWeight: 'bold',
-                    background: '#1a1a24',
-                    border: '1px solid var(--border-glass)',
-                    color: 'white',
-                    padding: '4px 8px',
-                    borderRadius: 'var(--radius-sm)',
-                    width: '200px'
-                  }}
+                  style={{ fontSize: '1.05rem', fontWeight: 700, padding: '6px 10px', height: '38px', flex: '1 1 200px' }}
                   value={tempName}
                   onChange={(e) => setTempName(e.target.value)}
                   placeholder="Location Name"
@@ -2569,15 +2826,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                   type="number"
                   step="any"
                   className="form-control"
-                  style={{
-                    fontSize: '1rem',
-                    background: '#1a1a24',
-                    border: '1px solid var(--border-glass)',
-                    color: 'white',
-                    padding: '4px 8px',
-                    borderRadius: 'var(--radius-sm)',
-                    width: '120px'
-                  }}
+                  style={{ fontSize: '0.9rem', padding: '6px 10px', height: '38px', width: '130px' }}
                   value={tempLat}
                   onChange={(e) => setTempLat(e.target.value)}
                   onPaste={(e) => handleCoordsPaste(e, setTempLat, setTempLon)}
@@ -2587,194 +2836,141 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                   type="number"
                   step="any"
                   className="form-control"
-                  style={{
-                    fontSize: '1rem',
-                    background: '#1a1a24',
-                    border: '1px solid var(--border-glass)',
-                    color: 'white',
-                    padding: '4px 8px',
-                    borderRadius: 'var(--radius-sm)',
-                    width: '120px'
-                  }}
+                  style={{ fontSize: '0.9rem', padding: '6px 10px', height: '38px', width: '130px' }}
                   value={tempLon}
                   onChange={(e) => setTempLon(e.target.value)}
                   onPaste={(e) => handleCoordsPaste(e, setTempLat, setTempLon)}
                   placeholder="Longitude"
                 />
-                <button 
-                  className="btn btn-primary" 
+                <button
+                  type="button"
+                  className="btn btn-primary"
                   onClick={handleSaveName}
-                  style={{ width: 'auto', padding: '4px 10px', fontSize: '0.85rem' }}
+                  style={{ width: 'auto', padding: '0 14px', height: '38px', fontSize: '0.84rem', fontWeight: 700 }}
                 >
                   Save
                 </button>
-                <button 
-                  className="btn btn-secondary" 
+                <button
+                  type="button"
+                  className="btn btn-secondary"
                   onClick={() => setIsEditingName(false)}
-                  style={{ width: 'auto', padding: '4px 10px', fontSize: '0.85rem' }}
+                  style={{ width: 'auto', padding: '0 12px', height: '38px', fontSize: '0.84rem' }}
                 >
                   Cancel
                 </button>
               </div>
-            ) : (
-              <div>
-                {(() => {
-                  const crumbs = getSelectedLocationBreadcrumbs();
-                  if (crumbs.length === 0) return null;
-                  return (
-                    <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      {crumbs.map((crumb, idx) => (
-                        <React.Fragment key={crumb.id}>
-                          <span
-                            onClick={() => {
-                              setSelectedLocation(null);
-                              setCurrentFolderId(crumb.id);
-                            }}
-                            style={{ cursor: 'pointer', color: 'var(--accent-secondary)' }}
-                          >
-                            {crumb.name}
-                          </span>
-                          <span style={{ color: 'var(--text-muted)' }}>&gt;</span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  );
-                })()}
-                <h2 
-                  onClick={() => { 
-                    setIsEditingName(true); 
-                    setTempName(selectedLocation.name);
-                    setTempLat(selectedLocation.latitude !== null && selectedLocation.latitude !== undefined ? selectedLocation.latitude.toString() : '');
-                    setTempLon(selectedLocation.longitude !== null && selectedLocation.longitude !== undefined ? selectedLocation.longitude.toString() : '');
-                  }} 
-                  style={{ margin: 0, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-                  title="Click to edit name and coordinates"
-                >
-                  {selectedLocation.name} <span style={{ fontSize: '1rem', opacity: 0.6 }}>✏️</span>
-                </h2>
-                {(selectedLocation.state || selectedLocation.country) && (
-                  <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span>📍</span>
-                    <span>
-                      {[selectedLocation.state, selectedLocation.country].filter(Boolean).join(', ')}
-                    </span>
-                  </div>
-                )}
+            </div>
+          ) : (
+            <div className="trip-hero-content-row">
+              <div className="trip-hero-identity">
+                <div className="trip-hero-title-row">
+                  <h2
+                    className="trip-hero-title"
+                    onClick={() => {
+                      setIsEditingName(true);
+                      setTempName(selectedLocation.name);
+                      setTempLat(selectedLocation.latitude !== null && selectedLocation.latitude !== undefined ? selectedLocation.latitude.toString() : '');
+                      setTempLon(selectedLocation.longitude !== null && selectedLocation.longitude !== undefined ? selectedLocation.longitude.toString() : '');
+                    }}
+                    style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '10px' }}
+                    title="Click to edit name and coordinates"
+                  >
+                    <span>{selectedLocation.name}</span>
+                    <Edit2 size={16} style={{ opacity: 0.78, flexShrink: 0 }} aria-hidden="true" />
+                  </h2>
+                </div>
+                <div className="trip-hero-meta-row">
+                  {locRegionLabel && <span>{locRegionLabel}</span>}
+                  <span>{locDirectPlacesCount} {locDirectPlacesCount === 1 ? 'place' : 'places'} of visit</span>
+                  {visitsHistory.length > 0 && (
+                    <span>Visited on {visitsHistory.length} {visitsHistory.length === 1 ? 'trip' : 'trips'}</span>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-          <div className="header-actions-strip">
-            <button 
-              onClick={() => handleToggleVisited(selectedLocation)}
-              style={{
-                background: selectedLocation.visited === 1 ? 'var(--success-glow)' : 'rgba(255,255,255,0.05)',
-                border: '1px solid var(--border-glass)', borderRadius: '20px', padding: '0 16px',
-                fontSize: '0.8rem', fontWeight: 600, color: selectedLocation.visited === 1 ? 'var(--success)' : 'var(--text-secondary)',
-                cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px', height: '36px',
-                whiteSpace: 'nowrap', flexShrink: 0
-              }}
-              title={selectedLocation.visited === 1 ? "Mark as not visited" : "Mark as visited"}
-            >
-              {selectedLocation.visited === 1 ? '✓ Visited' : '○ Not Visited'}
-            </button>
-            <button 
-              onClick={async () => {
-                const newIsFolder = selectedLocation.is_folder === 1 ? 0 : 1;
-                const updated = { ...selectedLocation, is_folder: newIsFolder };
-                await db.locations.update(selectedLocation.id, { is_folder: newIsFolder });
-                await queueSyncAction('locations', 'update', updated);
-                setSelectedLocation(updated);
 
-                if (newIsFolder === 1 && (!selectedLocation.notes || !selectedLocation.notes.trim() || !selectedLocation.local_file_data)) {
-                  trackApiCall('Wikipedia');
-                  fetch('/api/import/search-photo', {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      'Authorization': `Bearer ${token}`
-                    },
-                    body: JSON.stringify({
-                      query: selectedLocation.name,
-                      latitude: selectedLocation.latitude,
-                      longitude: selectedLocation.longitude
-                    })
-                  })
-                    .then(res => res.ok ? res.json() : null)
-                    .then(async (data) => {
-                      if (data) {
-                        const updates = { photo_sync_status: 'completed' };
-                        if (data.fileUrl) updates.local_file_data = data.fileUrl;
-                        if (data.description && (!selectedLocation.notes || !selectedLocation.notes.trim())) {
-                          updates.notes = data.description;
-                        }
-                        await db.locations.update(selectedLocation.id, updates);
-                        await queueSyncAction('locations', 'update', {
-                          ...updated,
-                          ...updates
-                        });
-                        setSelectedLocation(prev => prev && prev.id === selectedLocation.id ? { ...prev, ...updates } : prev);
-                      }
-                    })
-                    .catch(err => console.error('Wikipedia fetch on folder conversion failed:', err));
-                }
-              }}
-              style={{
-                height: '36px',
-                padding: '0 14px',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                background: selectedLocation.is_folder === 1 ? 'rgba(6, 182, 212, 0.2)' : 'rgba(255,255,255,0.05)',
-                border: selectedLocation.is_folder === 1 ? '1px solid rgba(6, 182, 212, 0.4)' : '1px solid var(--border-glass)',
-                borderRadius: '20px',
-                color: selectedLocation.is_folder === 1 ? 'var(--accent-secondary)' : 'var(--text-secondary)',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                flexShrink: 0
-              }}
-              title={selectedLocation.is_folder === 1 ? "Folder (Click to convert to regular location)" : "Convert to Folder (allows grouping other locations inside)"}
-            >
-              {selectedLocation.is_folder === 1 ? <Folder size={15} /> : <FolderPlus size={15} />}
-              <span>{selectedLocation.is_folder === 1 ? 'Folder' : 'Convert to Folder'}</span>
-            </button>
-            <button 
-              onClick={() => openMoveModal([selectedLocation])}
-              style={{
-                height: '36px',
-                padding: '0 14px',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                background: 'rgba(255,255,255,0.05)',
-                border: '1px solid var(--border-glass)',
-                borderRadius: '20px',
-                color: 'var(--text-secondary)',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                flexShrink: 0
-              }}
-              title="Move this location to a folder or top level"
-            >
-              <FolderInput size={15} />
-              <span>Move</span>
-            </button>
-            <button 
-              onClick={() => handleArchiveLocation(selectedLocation.id)} 
-              style={{ 
-                width: '36px', height: '36px', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', 
-                background: 'rgba(234, 179, 8, 0.15)', color: '#eab308', border: '1px solid rgba(234, 179, 8, 0.3)', 
-                borderRadius: '50%', cursor: 'pointer', flexShrink: 0 
-              }}
-              title="Archive Location"
-            >
-              <Archive size={16} />
-            </button>
-          </div>
-        </div>
+              <div className="trip-hero-actions">
+                <button
+                  type="button"
+                  className={`trip-hero-btn mobile-icon-btn ${selectedLocation.visited === 1 ? 'is-visited-hero' : ''}`}
+                  onClick={() => handleToggleVisited(selectedLocation)}
+                  aria-label={selectedLocation.visited === 1 ? 'Visited (click to mark not visited)' : 'Mark Visited'}
+                  title={selectedLocation.visited === 1 ? 'Mark as not visited' : 'Mark as visited'}
+                >
+                  {selectedLocation.visited === 1 ? <CheckCircle2 size={15} aria-hidden="true" /> : <Circle size={15} aria-hidden="true" />}
+                  <span className="mobile-btn-label">{selectedLocation.visited === 1 ? 'Visited' : 'Mark Visited'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-btn mobile-icon-btn"
+                  onClick={async () => {
+                    const newIsFolder = selectedLocation.is_folder === 1 ? 0 : 1;
+                    const updated = { ...selectedLocation, is_folder: newIsFolder };
+                    await db.locations.update(selectedLocation.id, { is_folder: newIsFolder });
+                    await queueSyncAction('locations', 'update', updated);
+                    setSelectedLocation(updated);
+
+                    if (newIsFolder === 1 && (!selectedLocation.notes || !selectedLocation.notes.trim() || !selectedLocation.local_file_data)) {
+                      trackApiCall('Wikipedia');
+                      fetch('/api/import/search-photo', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          'Authorization': `Bearer ${token}`
+                        },
+                        body: JSON.stringify({
+                          query: selectedLocation.name,
+                          latitude: selectedLocation.latitude,
+                          longitude: selectedLocation.longitude
+                        })
+                      })
+                        .then(res => res.ok ? res.json() : null)
+                        .then(async (data) => {
+                          if (data) {
+                            const updates = { photo_sync_status: 'completed' };
+                            if (data.fileUrl) updates.local_file_data = data.fileUrl;
+                            if (data.description && (!selectedLocation.notes || !selectedLocation.notes.trim())) {
+                              updates.notes = data.description;
+                            }
+                            await db.locations.update(selectedLocation.id, updates);
+                            await queueSyncAction('locations', 'update', {
+                              ...updated,
+                              ...updates
+                            });
+                            setSelectedLocation(prev => prev && prev.id === selectedLocation.id ? { ...prev, ...updates } : prev);
+                          }
+                        })
+                        .catch(err => console.error('Wikipedia fetch on folder conversion failed:', err));
+                    }
+                  }}
+                  aria-label={selectedLocation.is_folder === 1 ? 'Convert folder to regular location' : 'Convert to Folder'}
+                  title={selectedLocation.is_folder === 1 ? 'Folder (Click to convert to regular location)' : 'Convert to Folder (allows grouping other locations inside)'}
+                >
+                  {selectedLocation.is_folder === 1 ? <Folder size={15} aria-hidden="true" /> : <FolderPlus size={15} aria-hidden="true" />}
+                  <span className="mobile-btn-label">{selectedLocation.is_folder === 1 ? 'Folder' : 'Convert to Folder'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-btn mobile-icon-btn"
+                  onClick={() => openMoveModal([selectedLocation])}
+                  aria-label="Move location"
+                  title="Move this location to a folder or top level"
+                >
+                  <FolderInput size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Move</span>
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-icon-btn is-warning-hero"
+                  onClick={() => handleArchiveLocation(selectedLocation.id)}
+                  title="Archive Location"
+                  aria-label="Archive Location"
+                >
+                  <Archive size={16} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+        </header>
 
         {/* Split Page Layout: Left for Options/Lists, Right for Map */}
         <div className="location-detail-grid">
@@ -3407,7 +3603,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                             </span>
                             {place.created_at && (
                               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                                • Added: {new Date(place.created_at).toLocaleDateString()}
+                                • Added: {formatAppDate(place.created_at)}
                               </span>
                             )}
                           </div>
@@ -3526,13 +3722,14 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       }
       if (!hasTag) return false;
     }
-    // Category
+    // Category (case-insensitive matching across deduplicated place categories)
     if (filterCategory) {
+      const targetCatLower = filterCategory.trim().toLowerCase();
       const locPlaces = places.filter(p => String(p.location_id) === String(loc.id));
-      let hasCategory = locPlaces.some(p => p.category === filterCategory);
+      let hasCategory = locPlaces.some(p => (p.category || '').trim().toLowerCase() === targetCatLower);
       if (!hasCategory && loc.is_folder === 1) {
         const childLocIds = getAllChildLocationIds(loc.id);
-        hasCategory = places.some(p => childLocIds.includes(p.location_id) && p.category === filterCategory);
+        hasCategory = places.some(p => childLocIds.includes(p.location_id) && (p.category || '').trim().toLowerCase() === targetCatLower);
       }
       if (!hasCategory) return false;
     }
@@ -3668,79 +3865,49 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                 alt={loc.name} 
               />
             )}
-            <div style={{ position: 'absolute', top: '12px', right: '12px', display: 'flex', gap: '6px', zIndex: 10 }}>
-              {/* Quick Action: Move to Folder */}
+            {/* Option 1 — Quiet Icon Chips (Visited / Partial Dot + Icon-Only Move Circle) */}
+            <div className="card-top-actions">
+              {(() => {
+                const status = loc.is_folder === 1
+                  ? getFolderVisitedStatus(loc.id)
+                  : (loc.visited === 1 ? 'visited' : 'unvisited');
+                if (status === 'visited') {
+                  return (
+                    <span
+                      className="card-status-dot-badge is-visited"
+                      title="Visited"
+                      aria-label="Visited"
+                    >
+                      ✓
+                    </span>
+                  );
+                }
+                if (status === 'partial') {
+                  return (
+                    <span
+                      className="card-status-dot-badge is-partial"
+                      title="Partially Visited"
+                      aria-label="Partially Visited"
+                    >
+                      ◐
+                    </span>
+                  );
+                }
+                return null;
+              })()}
               {!isSelectMode && (
                 <button
                   type="button"
+                  className="card-quick-icon-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     openMoveModal([loc]);
                   }}
-                  style={{
-                    background: 'rgba(0, 0, 0, 0.65)',
-                    border: '1px solid rgba(255, 255, 255, 0.25)',
-                    color: '#ffffff',
-                    borderRadius: '12px',
-                    padding: '4px 8px',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    fontSize: '0.72rem',
-                    fontWeight: 600,
-                    backdropFilter: 'blur(4px)',
-                    transition: 'all 0.15s ease'
-                  }}
+                  aria-label={`Move ${loc.name} to folder`}
                   title={`Move "${loc.name}" to folder`}
                 >
-                  <FolderInput size={13} />
-                  <span className="desktop-only-text">Move</span>
+                  <FolderInput size={14} aria-hidden="true" />
                 </button>
-              )}
-
-              {loc.is_folder === 1 ? (
-                (() => {
-                  const status = getFolderVisitedStatus(loc.id);
-                  if (status === 'visited') {
-                    return (
-                      <>
-                        <div className="card-badge folder" style={{ position: 'static', background: 'var(--accent-secondary)' }}>
-                          📂 Folder
-                        </div>
-                        <div className="card-badge visited" style={{ position: 'static' }}>
-                          Visited
-                        </div>
-                      </>
-                    );
-                  } else if (status === 'partial') {
-                    return (
-                      <>
-                        <div className="card-badge folder" style={{ position: 'static', background: 'var(--accent-secondary)' }}>
-                          📂 Folder
-                        </div>
-                        <div className="card-badge" style={{ position: 'static', color: '#f97316', borderColor: 'rgba(249, 115, 22, 0.3)' }}>
-                          Visited
-                        </div>
-                      </>
-                    );
-                  } else {
-                    return (
-                      <>
-                        <div className="card-badge folder" style={{ position: 'static', background: 'var(--accent-secondary)' }}>
-                          📂 Folder
-                        </div>
-                        <div className="card-badge" style={{ position: 'static' }}>
-                          Not Visited
-                        </div>
-                      </>
-                    );
-                  }
-                })()
-              ) : (
-                <div className={`card-badge ${loc.visited === 1 ? 'visited' : ''}`} style={{ position: 'static' }}>
-                  {loc.visited === 1 ? 'Visited' : 'Not Visited'}
-                </div>
               )}
             </div>
           </div>
@@ -3752,8 +3919,8 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                 display: 'inline-flex', 
                 alignItems: 'center', 
                 gap: '4px', 
-                marginBottom: '4px',
-                background: 'rgba(6, 182, 212, 0.1)',
+                marginBottom: '2px',
+                background: 'rgba(6, 182, 212, 0.14)',
                 padding: '2px 6px',
                 borderRadius: '4px',
                 width: 'fit-content'
@@ -3762,86 +3929,80 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                 <span>{getAncestorFolderNames(loc.parent_id).join(' > ')}</span>
               </div>
             )}
-            <h3>{loc.name}</h3>
-            {loc.notes && <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flexGrow: 1, marginBottom: '4px' }}>{loc.notes.substring(0, 100)}...</p>}
-            
-            {/* Source URLs Links */}
-            {(() => {
-              if (!loc.source_urls) return null;
-              try {
-                const urls = JSON.parse(loc.source_urls);
-                if (!Array.isArray(urls) || urls.length === 0) return null;
-                return (
-                  <div className="location-sources" style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginBottom: '8px' }} onClick={(e) => e.stopPropagation()}>
-                    {urls.map((u, idx) => {
-                      let display = 'Source';
-                      try { display = new URL(u).hostname.replace('www.', ''); } catch (_) {}
-                      return (
-                        <a 
-                          key={idx} 
-                          href={u} 
-                          target="_blank" 
-                          rel="noopener noreferrer" 
-                          style={{ 
-                            fontSize: '0.7rem', 
-                            background: 'rgba(255,255,255,0.06)', 
-                            padding: '2px 6px', 
-                            borderRadius: '4px', 
-                            border: '1px solid var(--border-glass)',
-                            color: 'var(--accent-primary)',
-                            textDecoration: 'none',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '2px'
-                          }}
-                        >
-                          🔗 {display}
-                        </a>
-                      );
-                    })}
-                  </div>
-                );
-              } catch (_) {
-                return null;
-              }
-            })()}
+            <h3 title={loc.name} className={loc.is_folder === 1 ? 'card-title-with-folder' : undefined}>
+              {loc.is_folder === 1 && (
+                <Folder size={15} className="card-title-folder-icon" aria-hidden="true" />
+              )}
+              <span className="card-title-text">{loc.name}</span>
+            </h3>
 
             <div className="card-footer">
-              <div className="location-info">
-                <span>📍</span>
-                <span>
-                  {[loc.state, loc.country].filter(Boolean).join(', ') || 'Global'}
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              <div className="card-footer-stat-left">
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                   {places.filter(p => String(p.location_id) === String(loc.id)).length} {places.filter(p => String(p.location_id) === String(loc.id)).length === 1 ? 'place' : 'places'}
                 </span>
                 {loc.is_folder === 1 && (
-                  <span style={{ fontSize: '0.75rem', color: 'var(--accent-secondary)' }}>
+                  <span style={{ fontSize: '0.78rem', color: 'var(--accent-secondary)' }}>
                     • {locations.filter(l => String(l.parent_id) === String(loc.id)).length} {locations.filter(l => String(l.parent_id) === String(loc.id)).length === 1 ? 'location' : 'locations'}
                   </span>
                 )}
               </div>
-            </div>
 
-            {/* Tags Pills */}
-            {locTags.length > 0 && (
-              <div className="card-tags">
-                {locTags.map(tag => (
-                  <span 
-                    key={tag.id} 
-                    className="tag-badge-mini" 
-                    style={{ 
-                      background: tag.color ? `${tag.color}22` : 'rgba(255, 255, 255, 0.08)',
-                      borderColor: tag.color ? `${tag.color}55` : 'var(--border-glass)'
-                    }}
-                  >
-                    <span>{tag.name}</span>
-                  </span>
-                ))}
-              </div>
-            )}
+              {/* Inline Tags & Source Chip (keeps all card heights 100% symmetrical) */}
+              {(() => {
+                let parsedUrls = [];
+                if (loc.source_urls) {
+                  try {
+                    const arr = JSON.parse(loc.source_urls);
+                    if (Array.isArray(arr)) parsedUrls = arr.filter(Boolean);
+                  } catch (_) {}
+                }
+                if (locTags.length === 0 && parsedUrls.length === 0) return null;
+                const firstTag = locTags[0];
+                const extraTagCount = Math.max(0, locTags.length - 1);
+                const allTagNames = locTags.map(t => t.name).join(', ');
+                const firstUrl = parsedUrls[0];
+                let firstHost = 'Source';
+                if (firstUrl) {
+                  try { firstHost = new URL(firstUrl).hostname.replace(/^www\./, ''); } catch (_) {}
+                }
+                return (
+                  <div className="card-footer-inline-meta" onClick={(e) => e.stopPropagation()}>
+                    {firstTag && (
+                      <span
+                        className="card-footer-inline-pill"
+                        title={allTagNames}
+                      >
+                        {firstTag.color && (
+                          <span
+                            className="card-footer-tag-dot"
+                            style={{ background: firstTag.color }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{firstTag.name}</span>
+                      </span>
+                    )}
+                    {extraTagCount > 0 && (
+                      <span className="card-footer-inline-pill is-count" title={allTagNames}>
+                        +{extraTagCount}
+                      </span>
+                    )}
+                    {firstUrl && (
+                      <a
+                        href={firstUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="card-footer-inline-pill"
+                        title={parsedUrls.join('\n')}
+                      >
+                        🔗 {firstHost}
+                      </a>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
           </div>
         </div>
       );
@@ -4291,7 +4452,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                       </span>
                       {place.created_at && (
                         <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                          • Added: {new Date(place.created_at).toLocaleDateString()}
+                          • Added: {formatAppDate(place.created_at)}
                         </span>
                       )}
                     </div>
@@ -4325,6 +4486,18 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         </div>
       </div>
     );
+  };
+
+  const resetAllLocationFilters = () => {
+    setListSearchQuery('');
+    setFilterCountry('');
+    setFilterState('');
+    setFilterTag('');
+    setFilterCategory('');
+    setFilterDateAdded('');
+    setFilterVisited('');
+    setFilterSource('');
+    setSortBy('date-desc');
   };
 
   const renderFiltersToolbar = () => (
@@ -4527,16 +4700,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => {
-                setListSearchQuery('');
-                setFilterCountry('');
-                setFilterState('');
-                setFilterTag('');
-                setFilterCategory('');
-                setFilterDateAdded('');
-                setFilterVisited('');
-                setSortBy('date-desc');
-              }}
+              onClick={resetAllLocationFilters}
               style={{ padding: '4px 12px', fontSize: '0.75rem', width: 'auto', height: '28px', display: 'flex', alignItems: 'center' }}
             >
               Reset
@@ -4547,288 +4711,250 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     </div>
   );
 
+  // Derived sidebar filter options & counts for Root Locations view
+  const rootScopeLocations = locations.filter(loc => {
+    const parentId = loc.parent_id;
+    const hasActiveParent = parentId && parentId !== 'null' && parentId !== 'undefined' && locations.some(l => String(l.id) === String(parentId));
+    return !hasActiveParent;
+  });
+
+  const rootVisitedCounts = (() => {
+    let visited = 0;
+    let notVisited = 0;
+    rootScopeLocations.forEach(loc => {
+      const isVis = loc.is_folder === 1 ? getFolderVisitedStatus(loc.id) === 'visited' : loc.visited === 1;
+      if (isVis) visited += 1;
+      else notVisited += 1;
+    });
+    return { all: rootScopeLocations.length, visited, notVisited };
+  })();
+
+  const availableCountries = Array.from(new Set(locations.map(l => l.country).filter(Boolean))).sort();
+  const availableStates = Array.from(
+    new Set((filterCountry ? locations.filter(l => l.country === filterCountry) : locations).map(l => l.state).filter(Boolean))
+  ).sort();
+  const availableCategories = (() => {
+    const catMap = new Map();
+    places.forEach(p => {
+      const cleaned = String(p.category || '').trim();
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      const existing = catMap.get(key);
+      if (!existing || (existing === existing.toLowerCase() && cleaned !== cleaned.toLowerCase())) {
+        catMap.set(key, cleaned);
+      }
+    });
+    return Array.from(catMap.values()).sort((a, b) => a.localeCompare(b));
+  })();
+  const availableSources = (() => {
+    const set = new Set();
+    locations.forEach(loc => {
+      if (!loc.source_urls) return;
+      try {
+        const urls = JSON.parse(loc.source_urls);
+        if (Array.isArray(urls)) {
+          urls.forEach(u => {
+            try {
+              const host = new URL(u).hostname.replace('www.', '');
+              if (host) set.add(host);
+            } catch (_) {}
+          });
+        }
+      } catch (_) {}
+    });
+    return Array.from(set).sort();
+  })();
+
+  const activeLocationFilterCount =
+    (listSearchQuery.trim() ? 1 : 0) +
+    (filterVisited ? 1 : 0) +
+    (filterCountry ? 1 : 0) +
+    (filterState ? 1 : 0) +
+    (filterTag ? 1 : 0) +
+    (filterCategory ? 1 : 0) +
+    (filterSource ? 1 : 0) +
+    (filterDateAdded ? 1 : 0) +
+    (sortBy !== 'date-desc' ? 1 : 0);
+
   return (
-    <div className="container">
-      <div className="page-header">
-        {!currentFolderId ? (
-          <h2>Locations & Regions</h2>
-        ) : (
-          <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', margin: 0 }}>
-            {(() => {
-              const crumbs = getBreadcrumbs() || [];
-              return crumbs.map((crumb, idx) => {
-                const isLast = idx === crumbs.length - 1;
-                return (
-                  <React.Fragment key={crumb.id}>
-                    <span
-                      onClick={() => !isLast && setCurrentFolderId(crumb.id)}
-                      style={{
-                        cursor: isLast ? 'default' : 'pointer',
-                        color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)'
-                      }}
-                    >
-                      {crumb.name}
-                    </span>
-                    {!isLast && <span style={{ color: 'var(--text-muted)' }}>&gt;</span>}
-                  </React.Fragment>
-                );
-              });
-            })()}
-          </h2>
-        )}
-        <div className="header-actions-strip">
-          {currentFolderId ? (
-            <>
-              {/* 0. Visited */}
-              {currentFolder && (
-                <button 
-                  type="button"
-                  onClick={() => handleToggleVisited(currentFolder)}
-                  style={{
-                    background: currentFolder.visited === 1 ? 'var(--success-glow)' : 'rgba(255,255,255,0.05)',
-                    border: '1px solid var(--border-glass)', borderRadius: '20px', padding: '0 16px',
-                    fontSize: '0.8rem', fontWeight: 600, color: currentFolder.visited === 1 ? 'var(--success)' : 'var(--text-secondary)',
-                    cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px', height: '36px',
-                    whiteSpace: 'nowrap', flexShrink: 0
-                  }}
-                  title={currentFolder.visited === 1 ? "Mark as not visited" : "Mark as visited"}
-                >
-                  {currentFolder.visited === 1 ? '✓ Visited' : '○ Not Visited'}
-                </button>
-              )}
+    <div className="container container-wide-shell">
+      {currentFolderId ? (() => {
+        const folderHeroCover = resolveLocationHeroCover(currentFolder);
+        const folderCrumbs = getBreadcrumbs() || [];
+        const folderParentCrumbs = folderCrumbs.slice(0, -1);
+        const folderVisitedStatus = currentFolder ? getFolderVisitedStatus(currentFolder.id) : 'not-visited';
+        const folderAllChildIds = currentFolder ? [currentFolder.id, ...getAllChildLocationIds(currentFolder.id)] : [];
+        const folderChildSet = new Set(folderAllChildIds.map(String));
+        const folderTotalPlaces = places.filter(p => p.location_id != null && folderChildSet.has(String(p.location_id))).length;
+        const folderDirectSubLocs = locations.filter(l => String(l.parent_id) === String(currentFolderId)).length;
 
-              {/* 1. Move */}
-              <button 
-                type="button"
-                onClick={() => {
-                  if (currentFolder) openMoveModal([currentFolder]);
-                }} 
-                style={{ 
-                  height: '36px',
-                  padding: '0 14px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: 'rgba(255,255,255,0.05)',
-                  border: '1px solid var(--border-glass)',
-                  borderRadius: '20px',
-                  color: 'var(--text-secondary)',
-                  fontSize: '0.8rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
+        return (
+        <>
+          {/* Scroll-away Cinematic Cover Hero Banner for Open Folder */}
+          <header className="trip-hero-banner no-print" style={{ marginBottom: '22px' }}>
+            {folderHeroCover.url ? (
+              <img
+                src={folderHeroCover.url}
+                alt=""
+                className="trip-hero-bg-img"
+                fetchpriority="high"
+                onError={() => {
+                  if (currentFolder) {
+                    markBrokenImageUrl(folderHeroCover.url);
+                    setBrokenHeroCoverIds(prev => ({ ...prev, [currentFolder.id]: true }));
+                  }
                 }}
-                title="Move this folder to another folder or top level"
-              >
-                <FolderInput size={15} />
-                <span>Move</span>
-              </button>
+              />
+            ) : (
+              <div className="trip-hero-bg-gradient" style={{ background: folderHeroCover.fallbackGradient }} aria-hidden="true" />
+            )}
+            <div className="trip-hero-scrim" aria-hidden="true" />
 
-              {/* 2. Select */}
-              <button 
-                type="button"
-                onClick={() => {
-                  setIsSelectMode(!isSelectMode);
-                  setSelectedLocIds([]);
-                }} 
-                style={{ 
-                  height: '36px',
-                  padding: '0 14px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: isSelectMode ? 'var(--accent-primary)' : 'rgba(255,255,255,0.05)',
-                  color: isSelectMode ? '#ffffff' : 'var(--text-secondary)',
-                  border: isSelectMode ? 'none' : '1px solid var(--border-glass)',
-                  borderRadius: '20px',
-                  fontSize: '0.8rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
-                }}
-                title={isSelectMode ? "Cancel selection mode" : "Select multiple locations to move or delete"}
-              >
-                <Layers size={15} />
-                <span>{isSelectMode ? 'Cancel Selection' : 'Select'}</span>
-              </button>
-
-              {/* 3. Add Location */}
-              <button 
-                type="button"
-                onClick={openAddLocationModal} 
-                style={{ 
-                  height: '36px',
-                  padding: '0 14px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: 'var(--accent-primary)',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: '20px',
-                  fontSize: '0.8rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
-                }}
-                title="Add new location in this folder"
-              >
-                <Plus size={15} />
-                <span>Add Location</span>
-              </button>
-
-              {/* 4. Filter */}
-              <button 
-                type="button"
-                onClick={() => setShowFilters(!showFilters)} 
-                style={{ 
-                  width: '36px', height: '36px', padding: 0,
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  background: showFilters ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255,255,255,0.05)',
-                  color: showFilters ? 'var(--accent-primary-hover)' : 'var(--text-secondary)',
-                  border: showFilters ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                  borderRadius: '50%',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-                title={showFilters ? "Hide filters" : "Show search & filters"}
-              >
-                <Filter size={16} />
-              </button>
-
-              {/* 5. Delete Folder */}
-              <button 
-                type="button"
-                onClick={() => handleArchiveLocation(currentFolderId)} 
-                style={{ 
-                  width: '36px', height: '36px', padding: 0,
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  background: 'rgba(234, 179, 8, 0.15)',
-                  color: '#eab308', 
-                  border: '1px solid rgba(234, 179, 8, 0.3)',
-                  borderRadius: '50%',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-                title="Archive this folder"
-              >
-                <Archive size={16} />
-              </button>
-            </>
-          ) : (
-            <>
-              {/* Main Locations: 1. Select */}
-              <button 
-                type="button"
-                onClick={() => {
-                  setIsSelectMode(!isSelectMode);
-                  setSelectedLocIds([]);
-                }} 
-                style={{ 
-                  height: '36px',
-                  padding: '0 14px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: isSelectMode ? 'var(--accent-primary)' : 'rgba(255,255,255,0.05)',
-                  color: isSelectMode ? '#ffffff' : 'var(--text-secondary)',
-                  border: isSelectMode ? 'none' : '1px solid var(--border-glass)',
-                  borderRadius: '20px',
-                  fontSize: '0.8rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
-                }}
-                title={isSelectMode ? "Cancel selection mode" : "Select multiple locations to move or delete"}
-              >
-                <Layers size={15} />
-                <span>{isSelectMode ? 'Cancel Selection' : 'Select'}</span>
-              </button>
-
-              {/* Main Locations: 2. Filter */}
-              <button 
-                type="button"
-                onClick={() => setShowFilters(!showFilters)} 
-                style={{ 
-                  width: '36px', height: '36px', padding: 0,
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  background: showFilters ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255,255,255,0.05)',
-                  color: showFilters ? 'var(--accent-primary-hover)' : 'var(--text-secondary)',
-                  border: showFilters ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                  borderRadius: '50%',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-                title={showFilters ? "Hide filters" : "Show search & filters"}
-              >
-                <Filter size={16} />
-              </button>
-
-              {/* First-time Import from Immich (shown only if Immich configured & not yet imported) */}
-              {isImmichConfigured && !hasImportedImmich && (
+            {/* Top Row: Folder & Status Badges + Parent Breadcrumbs + Change Cover */}
+            <div className="trip-hero-top-bar">
+              <div className="trip-poster-badges">
                 <button
                   type="button"
-                  onClick={() => setShowImmichImportModal(true)}
-                  style={{
-                    height: '36px',
-                    padding: '0 14px',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    background: 'rgba(99, 102, 241, 0.15)',
-                    color: 'var(--accent-primary-hover)',
-                    border: '1px solid rgba(99, 102, 241, 0.35)',
-                    borderRadius: '20px',
-                    fontSize: '0.8rem',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    whiteSpace: 'nowrap',
-                    flexShrink: 0
+                  className="trip-hero-cover-btn mobile-icon-btn"
+                  aria-label={folderParentCrumbs.length > 0 ? `Back to ${folderParentCrumbs[folderParentCrumbs.length - 1].name}` : 'Back to All Locations'}
+                  title={folderParentCrumbs.length > 0 ? `Back to ${folderParentCrumbs[folderParentCrumbs.length - 1].name}` : 'Back to All Locations'}
+                  onClick={() => {
+                    if (folderParentCrumbs.length > 0) {
+                      setCurrentFolderId(folderParentCrumbs[folderParentCrumbs.length - 1].id);
+                    } else {
+                      setCurrentFolderId(null);
+                    }
                   }}
-                  title="Import visited cities and destinations from your Immich photo timeline"
                 >
-                  <Sparkles size={15} />
-                  <span>Import from Immich</span>
+                  <ArrowLeft size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">
+                    {folderParentCrumbs.length > 0 ? folderParentCrumbs[folderParentCrumbs.length - 1].name : 'All Locations'}
+                  </span>
+                </button>
+                {folderParentCrumbs.length > 1 && (
+                  <nav className="detail-hero-breadcrumbs" aria-label="Folder breadcrumbs">
+                    {folderParentCrumbs.map((crumb, idx) => (
+                      <React.Fragment key={crumb.id}>
+                        <button
+                          type="button"
+                          className="detail-hero-crumb-btn"
+                          onClick={() => setCurrentFolderId(crumb.id)}
+                        >
+                          {crumb.name}
+                        </button>
+                        {idx < folderParentCrumbs.length - 1 && (
+                          <span className="detail-hero-crumb-sep" aria-hidden="true">/</span>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </nav>
+                )}
+                <span className="trip-glass-pill is-shared">
+                  📂 Folder
+                </span>
+                <span className={`trip-glass-pill ${folderVisitedStatus === 'visited' ? 'is-active-status' : ''}`}>
+                  {folderVisitedStatus === 'visited' ? '✓ Visited' : folderVisitedStatus === 'partial' ? '◐ Partially Visited' : '○ Not Visited'}
+                </span>
+              </div>
+
+              {currentFolder && (
+                <button
+                  type="button"
+                  className="trip-hero-cover-btn mobile-icon-btn"
+                  onClick={() => setCoverPickerLocation(currentFolder)}
+                  aria-label="Change Cover"
+                  title="Customize folder cover photo"
+                >
+                  <ImageIcon size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Change Cover</span>
                 </button>
               )}
+            </div>
 
-              {/* Main Locations: 3. Add Location */}
-              <button 
-                type="button"
-                onClick={openAddLocationModal} 
-                style={{ 
-                  height: '36px',
-                  padding: '0 14px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  background: 'var(--accent-primary)',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: '20px',
-                  fontSize: '0.8rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
-                }}
-                title="Add new location"
-              >
-                <Plus size={15} />
-                <span>Add Location</span>
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+            {/* Bottom Row: Folder Title & Stats + Frosted Folder Actions */}
+            <div className="trip-hero-content-row">
+              <div className="trip-hero-identity">
+                <div className="trip-hero-title-row">
+                  <h2 className="trip-hero-title">
+                    {currentFolder?.name || 'Folder'}
+                  </h2>
+                </div>
+                <div className="trip-hero-meta-row">
+                  <span>{folderDirectSubLocs} {folderDirectSubLocs === 1 ? 'location' : 'locations'}</span>
+                  <span>{folderTotalPlaces} {folderTotalPlaces === 1 ? 'place' : 'places'} of visit</span>
+                </div>
+              </div>
 
-      {currentFolderId ? (
-        /* Folder View: Two-Column Layout (Matching Specific Location Page) */
-        <div className="location-detail-grid">
+              <div className="trip-hero-actions">
+                {currentFolder && (
+                  <button
+                    type="button"
+                    className={`trip-hero-btn mobile-icon-btn ${currentFolder.visited === 1 ? 'is-visited-hero' : ''}`}
+                    onClick={() => handleToggleVisited(currentFolder)}
+                    aria-label={currentFolder.visited === 1 ? 'Visited (click to mark not visited)' : 'Mark Visited'}
+                    title={currentFolder.visited === 1 ? 'Mark as not visited' : 'Mark as visited'}
+                  >
+                    {currentFolder.visited === 1 ? <CheckCircle2 size={15} aria-hidden="true" /> : <Circle size={15} aria-hidden="true" />}
+                    <span className="mobile-btn-label">{currentFolder.visited === 1 ? 'Visited' : 'Mark Visited'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="trip-hero-btn mobile-icon-btn"
+                  onClick={() => { if (currentFolder) openMoveModal([currentFolder]); }}
+                  aria-label="Move folder"
+                  title="Move this folder to another folder or top level"
+                >
+                  <FolderInput size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">Move</span>
+                </button>
+                <button
+                  type="button"
+                  className={`trip-hero-btn mobile-icon-btn ${isSelectMode ? 'is-primary-hero' : ''}`}
+                  onClick={() => {
+                    setIsSelectMode(!isSelectMode);
+                    setSelectedLocIds([]);
+                  }}
+                  aria-label={isSelectMode ? 'Cancel Selection' : 'Select Locations'}
+                  title={isSelectMode ? 'Cancel selection mode' : 'Select multiple locations to move or delete'}
+                >
+                  <Layers size={15} aria-hidden="true" />
+                  <span className="mobile-btn-label">{isSelectMode ? 'Cancel Selection' : 'Select'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-btn is-primary-hero mobile-icon-btn"
+                  onClick={openAddLocationModal}
+                  aria-label="Add Location"
+                  title="Add new location in this folder"
+                >
+                  <Plus size={16} aria-hidden="true" />
+                  <span className="mobile-btn-label">Add Location</span>
+                </button>
+                <button
+                  type="button"
+                  className={`trip-hero-icon-btn ${showFilters ? 'is-primary-hero' : ''}`}
+                  onClick={() => setShowFilters(!showFilters)}
+                  title={showFilters ? 'Hide filters' : 'Show search & filters'}
+                  aria-label={showFilters ? 'Hide filters' : 'Show search & filters'}
+                >
+                  <Filter size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="trip-hero-icon-btn is-warning-hero"
+                  onClick={() => handleArchiveLocation(currentFolderId)}
+                  title="Archive this folder"
+                  aria-label="Archive this folder"
+                >
+                  <Archive size={16} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {/* Folder View: Two-Column Layout (Matching Specific Location Page) */}
+          <div className="location-detail-grid">
           {/* Left Column: Details, Sub-Locations, Places */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
             {/* Visit History */}
@@ -5055,7 +5181,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
               {renderFiltersToolbar()}
 
               {processedLocations.length > 0 ? (
-                <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '16px', marginBottom: '24px' }}>
+                <div className="grid editorial-card-grid" style={{ marginBottom: '24px' }}>
                   {renderLocationCards(processedLocations)}
                 </div>
               ) : (
@@ -5075,29 +5201,382 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             ...processedLocations.filter(l => !isNaN(parseFloat(l.latitude)) && !isNaN(parseFloat(l.longitude))).map(l => ({ ...l, type: l.is_folder === 1 ? 'Folder' : 'Location' })),
             ...places.filter(p => String(p.location_id) === String(currentFolderId) && !isNaN(parseFloat(p.latitude)) && !isNaN(parseFloat(p.longitude))).map(p => ({ ...p, type: p.category || 'Attraction' }))
           ])}
-        </div>
-      ) : (
-        /* Root Level View */
-        <>
-          {renderFiltersToolbar()}
-
-          {/* Root Empty State */}
-          {locations.length === 0 && !showAddForm && (
-            <div className="empty-state" style={{ marginBottom: '20px' }}>
-              <MapPin size={48} className="empty-state-icon" />
-              <h3>No Locations Yet</h3>
-              <p>Start tracking your travel map by adding your first location or country.</p>
-              <button className="btn btn-primary" onClick={() => setShowAddForm(true)} style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '0 auto' }}>
-                <MapPin size={16} />
-                <span>Add Location</span>
-              </button>
-            </div>
-          )}
-
-          <div className="grid">
-            {renderLocationCards(processedLocations)}
           </div>
         </>
+        );
+      })() : (
+        /* Root Level View: Unified Sticky Left Filter Sidebar + Photo Grid Canvas */
+        <div className="app-sidebar-shell">
+          {/* Mobile Collapsible Filter Toggle Bar (<= 1024px) */}
+          <div className="app-mobile-filter-bar">
+            <button
+              type="button"
+              className={`app-mobile-filter-toggle-btn mobile-icon-btn ${activeLocationFilterCount > 0 ? 'has-filters' : ''}`}
+              aria-expanded={mobileFiltersOpen}
+              aria-label={mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}
+              title={mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}
+              onClick={() => setMobileFiltersOpen(prev => !prev)}
+            >
+              <Filter size={16} aria-hidden="true" />
+              <span className="mobile-btn-label">{mobileFiltersOpen ? 'Hide Filters' : 'Filters & Search'}</span>
+              {activeLocationFilterCount > 0 && (
+                <span className="app-sidebar-count-pill mobile-icon-badge" style={{ background: 'var(--accent-primary)', color: '#ffffff' }}>
+                  {activeLocationFilterCount}
+                </span>
+              )}
+            </button>
+            {activeLocationFilterCount > 0 && (
+              <button
+                type="button"
+                className="trip-bento-link-btn mobile-icon-btn"
+                aria-label="Reset Filters"
+                title="Reset Filters"
+                onClick={resetAllLocationFilters}
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+                <span className="mobile-btn-label">Reset</span>
+              </button>
+            )}
+          </div>
+
+          {/* Sticky Left Filter Sidebar */}
+          <aside
+            className={`app-filter-sidebar ${mobileFiltersOpen ? 'is-mobile-open' : ''}`}
+            aria-label="Location filters"
+          >
+            {/* Search */}
+            <div className="app-sidebar-group">
+              <label htmlFor="locations-sidebar-search" className="app-sidebar-section-label">
+                Search
+              </label>
+              <div className="app-sidebar-search-wrap">
+                <Search size={15} className="app-sidebar-search-icon" aria-hidden="true" />
+                <input
+                  id="locations-sidebar-search"
+                  type="text"
+                  className="app-sidebar-search-input"
+                  placeholder="Location, place, or notes..."
+                  value={listSearchQuery}
+                  onChange={(e) => setListSearchQuery(e.target.value)}
+                />
+                {listSearchQuery && (
+                  <button
+                    type="button"
+                    className="app-sidebar-search-clear"
+                    onClick={() => setListSearchQuery('')}
+                    aria-label="Clear location search"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Visited Status Navigation */}
+            <div className="app-sidebar-group">
+              <span className="app-sidebar-section-label">Status</span>
+              <div className="app-sidebar-nav-list" role="group" aria-label="Filter locations by visited status">
+                <button
+                  type="button"
+                  className={`app-sidebar-nav-btn ${filterVisited === '' ? 'is-active' : ''}`}
+                  aria-pressed={filterVisited === ''}
+                  onClick={() => setFilterVisited('')}
+                >
+                  <span className="app-sidebar-nav-btn-left">
+                    <Layers size={15} aria-hidden="true" />
+                    <span>All Locations</span>
+                  </span>
+                  <span className="app-sidebar-count-pill">{rootVisitedCounts.all}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`app-sidebar-nav-btn ${filterVisited === 'visited' ? 'is-active' : ''}`}
+                  aria-pressed={filterVisited === 'visited'}
+                  onClick={() => setFilterVisited('visited')}
+                >
+                  <span className="app-sidebar-nav-btn-left">
+                    <CheckCircle2 size={15} aria-hidden="true" />
+                    <span>Visited</span>
+                  </span>
+                  <span className="app-sidebar-count-pill">{rootVisitedCounts.visited}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`app-sidebar-nav-btn ${filterVisited === 'not-visited' ? 'is-active' : ''}`}
+                  aria-pressed={filterVisited === 'not-visited'}
+                  onClick={() => setFilterVisited('not-visited')}
+                >
+                  <span className="app-sidebar-nav-btn-left">
+                    <Circle size={15} aria-hidden="true" />
+                    <span>Not Visited</span>
+                  </span>
+                  <span className="app-sidebar-count-pill">{rootVisitedCounts.notVisited}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Geography & Classification Filters */}
+            <div className="app-sidebar-group">
+              <span className="app-sidebar-section-label">Filters</span>
+
+              <div className="app-sidebar-field">
+                <label htmlFor="loc-filter-country" className="app-sidebar-field-label">Country</label>
+                <SearchableSelect
+                  id="loc-filter-country"
+                  value={filterCountry}
+                  onChange={(nextVal) => {
+                    setFilterCountry(nextVal);
+                    setFilterState('');
+                  }}
+                  options={availableCountries}
+                  allLabel="All Countries"
+                  searchPlaceholder="Search countries..."
+                />
+              </div>
+
+              {availableStates.length > 0 && (
+                <div className="app-sidebar-field">
+                  <label htmlFor="loc-filter-state" className="app-sidebar-field-label">State / Region</label>
+                  <SearchableSelect
+                    id="loc-filter-state"
+                    value={filterState}
+                    onChange={setFilterState}
+                    options={availableStates}
+                    allLabel="All States"
+                    searchPlaceholder="Search states..."
+                  />
+                </div>
+              )}
+
+              {tags.length > 0 && (
+                <div className="app-sidebar-field">
+                  <label htmlFor="loc-filter-tag" className="app-sidebar-field-label">Tag</label>
+                  <SearchableSelect
+                    id="loc-filter-tag"
+                    value={filterTag}
+                    onChange={setFilterTag}
+                    options={tags.map(t => ({ value: t.id, label: t.name, color: t.color }))}
+                    allLabel="All Tags"
+                    searchPlaceholder="Search tags..."
+                  />
+                </div>
+              )}
+
+              {availableCategories.length > 0 && (
+                <div className="app-sidebar-field">
+                  <label htmlFor="loc-filter-category" className="app-sidebar-field-label">Place Category</label>
+                  <SearchableSelect
+                    id="loc-filter-category"
+                    value={filterCategory}
+                    onChange={setFilterCategory}
+                    options={availableCategories}
+                    allLabel="All Categories"
+                    searchPlaceholder="Search categories..."
+                  />
+                </div>
+              )}
+
+              {availableSources.length > 0 && (
+                <div className="app-sidebar-field">
+                  <label htmlFor="loc-filter-source" className="app-sidebar-field-label">Source Website</label>
+                  <SearchableSelect
+                    id="loc-filter-source"
+                    value={filterSource}
+                    onChange={setFilterSource}
+                    options={availableSources}
+                    allLabel="All Sources"
+                    searchPlaceholder="Search websites..."
+                  />
+                </div>
+              )}
+
+              <div className="app-sidebar-field">
+                <label htmlFor="loc-filter-date" className="app-sidebar-field-label">Date Added</label>
+                <select
+                  id="loc-filter-date"
+                  className="app-sidebar-select"
+                  value={filterDateAdded}
+                  onChange={(e) => setFilterDateAdded(e.target.value)}
+                >
+                  <option value="">Any Time</option>
+                  <option value="today">Added Today</option>
+                  <option value="week">Added This Week</option>
+                  <option value="month">Added This Month</option>
+                  <option value="year">Added This Year</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Sort By */}
+            <div className="app-sidebar-group">
+              <span className="app-sidebar-section-label">Sort</span>
+              <div className="app-sidebar-field">
+                <select
+                  className="app-sidebar-select"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value)}
+                  aria-label="Sort locations"
+                >
+                  <option value="date-desc">Date Added (Newest)</option>
+                  <option value="date-asc">Date Added (Oldest)</option>
+                  <option value="name-asc">Name (A-Z)</option>
+                  <option value="name-desc">Name (Z-A)</option>
+                  <option value="country-asc">Country (A-Z)</option>
+                  <option value="state-asc">State (A-Z)</option>
+                </select>
+              </div>
+            </div>
+
+            {activeLocationFilterCount > 0 && (
+              <button
+                type="button"
+                className="trip-bento-link-btn"
+                style={{ alignSelf: 'flex-start', paddingLeft: '2px' }}
+                onClick={resetAllLocationFilters}
+              >
+                <RotateCcw size={13} aria-hidden="true" /> Clear all filters ({activeLocationFilterCount})
+              </button>
+            )}
+
+            {/* Tools Section (Archived Items & First-Time Immich Import) */}
+            {(totalArchivedCount > 0 || (isImmichConfigured && !hasImportedImmich)) && (
+              <>
+                <hr className="app-sidebar-divider" />
+                <div className="app-sidebar-group">
+                  <span className="app-sidebar-section-label">Tools</span>
+                  {isImmichConfigured && !hasImportedImmich && (
+                    <button
+                      type="button"
+                      className="app-sidebar-utility-btn"
+                      onClick={() => setShowImmichImportModal(true)}
+                      title="Import visited cities and destinations from your Immich photo timeline"
+                    >
+                      <Sparkles size={15} style={{ color: 'var(--accent-primary)', flexShrink: 0 }} aria-hidden="true" />
+                      <span>Import from Immich</span>
+                    </button>
+                  )}
+                  {totalArchivedCount > 0 && (
+                    <button
+                      type="button"
+                      className="app-sidebar-utility-btn"
+                      onClick={() => onNavigate && onNavigate('archived')}
+                      style={{ justifyContent: 'space-between' }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                        <Archive size={15} style={{ color: '#eab308', flexShrink: 0 }} aria-hidden="true" />
+                        <span>Archived Items</span>
+                      </span>
+                      <span className="app-sidebar-count-pill" style={{ background: 'rgba(234, 179, 8, 0.18)', color: '#eab308' }}>
+                        {totalArchivedCount}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </aside>
+
+          {/* Main Right Canvas */}
+          <section className="trips-main-canvas" aria-label="Locations and regions library">
+            <div className="trips-dashboard-header">
+              <div>
+                <h2 className="trips-dashboard-title">Locations & Regions</h2>
+                <p className="trips-dashboard-subtitle">
+                  {locations.length === 0
+                    ? 'Build your personal travel library of destinations, folders, and places.'
+                    : `${rootScopeLocations.length} ${rootScopeLocations.length === 1 ? 'item' : 'items'} · ${availableCountries.length} ${availableCountries.length === 1 ? 'country' : 'countries'}${activeLocationFilterCount > 0 ? ` · showing ${processedLocations.length}` : ''}`}
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                {locations.length > 0 && (
+                  <button
+                    type="button"
+                    className={`btn mobile-icon-btn ${isSelectMode ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setIsSelectMode(!isSelectMode);
+                      setSelectedLocIds([]);
+                    }}
+                    style={{
+                      width: 'auto',
+                      height: '38px',
+                      padding: '0 14px',
+                      borderRadius: '10px',
+                      fontSize: '0.82rem',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      background: isSelectMode ? 'var(--accent-primary)' : undefined,
+                      color: isSelectMode ? '#ffffff' : undefined
+                    }}
+                    aria-label={isSelectMode ? 'Cancel Selection' : 'Select Locations'}
+                    title={isSelectMode ? "Cancel selection mode" : "Select multiple locations to move or archive"}
+                  >
+                    <Layers size={16} aria-hidden="true" />
+                    <span className="mobile-btn-label">{isSelectMode ? 'Cancel Selection' : 'Select'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary mobile-icon-btn"
+                  onClick={openAddLocationModal}
+                  style={{
+                    width: 'auto',
+                    height: '38px',
+                    padding: '0 16px',
+                    borderRadius: '10px',
+                    fontSize: '0.84rem',
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '7px'
+                  }}
+                  aria-label="Add Location"
+                  title="Add new location"
+                >
+                  <Plus size={17} aria-hidden="true" />
+                  <span className="mobile-btn-label">Add Location</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Root Empty States */}
+            {locations.length === 0 && !showAddForm ? (
+              <div className="empty-state" style={{ maxWidth: '520px', margin: '12px auto' }}>
+                <MapPin size={48} className="empty-state-icon" />
+                <h3>No Locations Yet</h3>
+                <p>Start tracking your travel map by adding your first location or country.</p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={openAddLocationModal}
+                  style={{ width: 'auto', display: 'inline-flex', alignItems: 'center', gap: '8px', margin: '14px auto 0' }}
+                >
+                  <MapPin size={16} aria-hidden="true" />
+                  <span>Add Location</span>
+                </button>
+              </div>
+            ) : processedLocations.length === 0 ? (
+              <div className="empty-state" style={{ maxWidth: '520px', margin: '12px auto' }}>
+                <Search size={42} className="empty-state-icon" />
+                <h3>No Matching Locations</h3>
+                <p>No locations match your current search or sidebar filters.</p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={resetAllLocationFilters}
+                  style={{ width: 'auto', marginTop: '14px', display: 'inline-flex', alignItems: 'center', gap: '7px' }}
+                >
+                  <RotateCcw size={15} aria-hidden="true" />
+                  <span>Reset Filters</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid">
+                {renderLocationCards(processedLocations)}
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* Floating Bulk Action Bar (Option C) */}
@@ -5191,43 +5670,6 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             title="Done selecting"
           >
             <X size={15} />
-          </button>
-        </div>
-      )}
-
-      {/* Bottom Archived Items Link - Only on main root Locations page when archived items exist */}
-      {!selectedLocation && currentFolderId === null && totalArchivedCount > 0 && (
-        <div style={{ marginTop: '36px', marginBottom: '24px', display: 'flex', justifyContent: 'center' }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onNavigate && onNavigate('archived')}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '8px 18px',
-              fontSize: '0.85rem',
-              fontWeight: 500,
-              borderRadius: '20px',
-              background: 'rgba(255, 255, 255, 0.04)',
-              border: '1px solid var(--border-glass)',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer'
-            }}
-          >
-            <Archive size={15} style={{ color: '#eab308' }} />
-            <span>View Archived Items</span>
-            <span style={{
-              background: 'rgba(234, 179, 8, 0.18)',
-              color: '#eab308',
-              padding: '2px 8px',
-              borderRadius: '10px',
-              fontSize: '0.75rem',
-              fontWeight: 600
-            }}>
-              {totalArchivedCount}
-            </span>
           </button>
         </div>
       )}
