@@ -821,7 +821,7 @@ Power TravelBuff's smart features—including travel guide extraction, automated
 ### Google Maps Integration (Optional)
 TravelBuff defaults to free OpenStreetMap and Leaflet maps out of the box. You can optionally enable Google Maps for alternative map displays and routing:
 * **Google Maps API Key**: Enter your Google Maps API key.
-* **Required APIs**: For full functionality, enable **Maps JavaScript API**, **Directions API**, **Distance Matrix API**, **Geocoding API**, and **Places API** in your Google Cloud Console.
+* **Required APIs**: For full functionality, enable **Maps JavaScript API**, **Routes API** (replaces legacy Directions & Distance Matrix APIs), **Geocoding API**, and **Places API** in your Google Cloud Console.
 * **Cost & Billing Notice**: Google provides $200 in free monthly credits (approx. 28,000 map loads). Google requires an active Billing Account attached to your Google Cloud project to activate the Maps JavaScript API. If billing is inactive, the key is unauthorized, or Google Maps is disabled, TravelBuff automatically falls back to OpenStreetMap and Leaflet with zero disruption.
 
 ---
@@ -988,7 +988,16 @@ TravelBuff is built as an installable Progressive Web App (PWA) with complete of
 
 ## 14. Release Notes & Version History
 
-### Version 8.0.0 (Current Release)
+### Version 8.0.1 (Current Release)
+* **Resilient WebSocket Keep-Alive & Seamless Reconnection**:
+  - Added dual-layer WebSocket heartbeats (30s server RFC 6455 `ping`/`pong` with dead-socket cleanup plus visible-tab client `PING`/`PONG` probes) so reverse proxies and NAT gateways no longer drop idle tabs every ~5 minutes.
+  - Replaced immediate `"Offline"` flashes on brief socket drops with fast jittered backoff (~500 ms) inside an 8-second grace period, revision-gated reconnect syncs (skipping redundant full pulls when unchanged), clean logout socket teardown, and idempotent sync event listeners while keeping true offline and Trip Mode fallback instant.
+* **Modern Google Maps Routes API Migration (`MapView.jsx`)**:
+  - Migrated Google Maps driving/walking polylines from deprecated `google.maps.DirectionsService` to `google.maps.routes.Route.computeRoutes()` (`importLibrary('routes')`, `fields: ['path']`) with bounded route caching, graceful OSRM → geodesic straight-line fallback, and updated **Routes API** guidance and usage tracking in Settings.
+* **World Atlas Live GPS Map Keyless Tiles**:
+  - Switched the World Atlas Live GPS Leaflet basemap from gated CARTO tiles to keyless OpenStreetMap tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`) with automatic Light and Dark theme styling, eliminating `"API KEY REQUIRED"` map watermarks.
+
+### Version 8.0.0
 * **Home Page Command Center (`#/home`), Actionable AI Concierge & Needs Attention Inbox**:
   - Introduced a full-width centered greeting hero, Google/ChatGPT-style centerpiece universal search bar (`⌘K` + full `↑`/`↓`/`Enter`/`Esc` keyboard navigation) with Recent Searches, Quick Commands (instant shortcuts to Trips, Collections, Locations, World Atlas, Notifications & Inbox, Account Details, Settings/Configuration, Feedback, and Online Documentation at `https://travelbuff.app/#docs`), and expanded instant local search across Trips, Locations, Places, Reservations/Bookings, Trip Notes, Collections, Tags, and all 195+ World Atlas Countries.
   - Upgraded the optional AI concierge (`POST /api/ai/home-assist`) with a single unified card state (never overlapping local search results), an **Inline Mini-Trip Builder** (editable name, optional start date, duration, per-stop checkboxes, 1-click `Create Trip & Open`, and `Customize in Full Trip Wizard` handoff), per-place `+ Save Place` / `+ Add to Trip ▾` / `Map` actions, `Save to Trip Notes`, **"Near Me" Live Location Grounding** (checks granted Browser GPS or fresh OwnTracks GPS `<= 24h` with local/Nominatim reverse-geocoding and prompts cleanly via an interactive Location Card at `0` tokens when no live location is available instead of guessing upcoming trips), and **Hybrid Destination News** combining an AI Travel-Impact Summary with live, clickable Google News RSS headlines (3s timeout, 30m cache, graceful fallback).

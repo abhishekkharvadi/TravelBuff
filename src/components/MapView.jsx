@@ -67,6 +67,99 @@ const loadGoogleMapsScript = (apiKey) => {
   });
 };
 
+const ROUTE_PATH_CACHE_LIMIT = 500;
+const googleRoutePathCache = new Map();
+
+const setCachedRoutePath = (key, path) => {
+  if (googleRoutePathCache.size >= ROUTE_PATH_CACHE_LIMIT) {
+    const oldestKey = googleRoutePathCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      googleRoutePathCache.delete(oldestKey);
+    }
+  }
+  googleRoutePathCache.set(key, path);
+};
+
+const fetchGoogleRoadRoutePath = async (p1, p2, mode, RouteClass) => {
+  const lat1 = parseFloat(p1.latitude);
+  const lng1 = parseFloat(p1.longitude);
+  const lat2 = parseFloat(p2.latitude);
+  const lng2 = parseFloat(p2.longitude);
+  const travelMode = mode === 'walk' ? 'WALKING' : 'DRIVING';
+  const gCacheKey = `groutes:${travelMode}:${lat1.toFixed(5)},${lng1.toFixed(5)}->${lat2.toFixed(5)},${lng2.toFixed(5)}`;
+
+  if (googleRoutePathCache.has(gCacheKey)) {
+    return googleRoutePathCache.get(gCacheKey);
+  }
+
+  // 1. Primary: Modern Google Maps JS Routes Library (Route.computeRoutes)
+  if (RouteClass && !window.__tb_gmaps_routes_blocked) {
+    try {
+      trackApiCall('Google Maps Routes');
+      const { routes } = await RouteClass.computeRoutes({
+        origin: { lat: lat1, lng: lng1 },
+        destination: { lat: lat2, lng: lng2 },
+        travelMode,
+        fields: ['path']
+      });
+      const rawPath = routes?.[0]?.path;
+      if (Array.isArray(rawPath) && rawPath.length > 0) {
+        const normalized = rawPath.map((pt) => ({
+          lat: typeof pt.lat === 'function' ? pt.lat() : pt.lat,
+          lng: typeof pt.lng === 'function' ? pt.lng() : pt.lng
+        }));
+        setCachedRoutePath(gCacheKey, normalized);
+        return normalized;
+      }
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      const isPermissionOrNotEnabled =
+        /PERMISSION_DENIED|REQUEST_DENIED|403|not enabled|not activated|API key/i.test(msg);
+      if (isPermissionOrNotEnabled) {
+        if (!window.__tb_gmaps_routes_blocked) {
+          window.__tb_gmaps_routes_blocked = true;
+          console.warn(
+            '[MapView] Google Maps Routes API is not enabled for this API key. Falling back to OpenStreetMap (OSRM) road geometry. Enable "Routes API" in Google Cloud Console to use Google routing.',
+            err
+          );
+        }
+      } else {
+        console.warn('[MapView] Google Route.computeRoutes failed, falling back to OSRM:', err);
+      }
+    }
+  }
+
+  // 2. Fallback: Free OSRM road geometry (consistent with TripPlanning & TripMode)
+  const profile = mode === 'walk' ? 'foot' : 'driving';
+  const osrmCacheKey = `osrm:${profile}:${lat1.toFixed(5)},${lng1.toFixed(5)}->${lat2.toFixed(5)},${lng2.toFixed(5)}`;
+  if (googleRoutePathCache.has(osrmCacheKey)) {
+    return googleRoutePathCache.get(osrmCacheKey);
+  }
+  try {
+    trackApiCall('OSRM Routing');
+    const res = await fetch(
+      `https://router.project-osrm.org/route/v1/${profile}/${lng1},${lat1};${lng2},${lat2}?overview=full&geometries=geojson`
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const coords = data?.routes?.[0]?.geometry?.coordinates;
+      if (Array.isArray(coords) && coords.length > 0) {
+        const normalized = coords.map(([lng, lat]) => ({ lat, lng }));
+        setCachedRoutePath(osrmCacheKey, normalized);
+        return normalized;
+      }
+    }
+  } catch (osrmErr) {
+    console.warn('[MapView] OSRM route fallback failed, using straight line:', osrmErr);
+  }
+
+  // 3. Final offline fallback: geodesic straight segment
+  return [
+    { lat: lat1, lng: lng1 },
+    { lat: lat2, lng: lng2 }
+  ];
+};
+
 const checkIsDark = () => {
   if (document.body.classList.contains('light-theme')) return false;
   const savedTheme = localStorage.getItem('tb_theme') || 'system';
@@ -439,10 +532,8 @@ export default function MapView({
             }
           });
 
-          // Draw Google driving paths
+          // Draw Google driving/walking routes (using modern Routes library with OSRM fallback)
           if (drawLine && validPoints.length > 0) {
-            const directionsService = new window.google.maps.DirectionsService();
-
             const dayGroups = {};
             validPoints.forEach(pt => {
               const dayKey = pt.dayLabel || 'All';
@@ -450,6 +541,7 @@ export default function MapView({
               dayGroups[dayKey].push(pt);
             });
 
+            const roadSegments = [];
             let colorIdx = 0;
             Object.keys(dayGroups).forEach(dayKey => {
               if (dayKey === 'All') return;
@@ -525,51 +617,46 @@ export default function MapView({
                     trackPolyline.setMap(null);
                   }
                 } else {
-                  const request = {
-                    origin: { lat: parseFloat(p1.latitude), lng: parseFloat(p1.longitude) },
-                    destination: { lat: parseFloat(p2.latitude), lng: parseFloat(p2.longitude) },
-                    travelMode: mode === 'walk' ? window.google.maps.TravelMode.WALKING : window.google.maps.TravelMode.DRIVING
-                  };
-
-                  trackApiCall('Google Maps Directions');
-                  directionsService.route(request, (result, status) => {
-                    if (!active) return;
-                    if (status === 'OK') {
-                      const routePolyline = new window.google.maps.Polyline({
-                        path: result.routes[0].overview_path,
-                        geodesic: true,
-                        strokeColor: color,
-                        strokeOpacity: 0.85,
-                        strokeWeight: 4,
-                        map: googleMap
-                      });
-                      if (active) {
-                        googlePolylinesRef.current.push(routePolyline);
-                      } else {
-                        routePolyline.setMap(null);
-                      }
-                    } else {
-                      const routePolyline = new window.google.maps.Polyline({
-                        path: [
-                          { lat: parseFloat(p1.latitude), lng: parseFloat(p1.longitude) },
-                          { lat: parseFloat(p2.latitude), lng: parseFloat(p2.longitude) }
-                        ],
-                        geodesic: true,
-                        strokeColor: color,
-                        strokeOpacity: 0.8,
-                        strokeWeight: 4,
-                        map: googleMap
-                      });
-                      if (active) {
-                        googlePolylinesRef.current.push(routePolyline);
-                      } else {
-                        routePolyline.setMap(null);
-                      }
-                    }
-                  });
+                  roadSegments.push({ p1, p2, mode, color });
                 }
               }
             });
+
+            if (roadSegments.length > 0) {
+              // Fetch street-following routes asynchronously so markers, GPS track, and camera fitBounds render immediately
+              (async () => {
+                let RouteClass = null;
+                if (!window.__tb_gmaps_routes_blocked && typeof window.google?.maps?.importLibrary === 'function') {
+                  try {
+                    const routesLib = await window.google.maps.importLibrary('routes');
+                    RouteClass = routesLib?.Route || null;
+                  } catch (routesLibErr) {
+                    console.warn('[MapView] Failed to load Google Maps routes library, falling back to OSRM:', routesLibErr);
+                  }
+                }
+
+                if (!active) return;
+                await Promise.all(
+                  roadSegments.map(async ({ p1, p2, mode, color }) => {
+                    const path = await fetchGoogleRoadRoutePath(p1, p2, mode, RouteClass);
+                    if (!active) return;
+                    const routePolyline = new window.google.maps.Polyline({
+                      path,
+                      geodesic: true,
+                      strokeColor: color,
+                      strokeOpacity: path.length > 2 ? 0.85 : 0.8,
+                      strokeWeight: 4,
+                      map: googleMap
+                    });
+                    if (active) {
+                      googlePolylinesRef.current.push(routePolyline);
+                    } else {
+                      routePolyline.setMap(null);
+                    }
+                  })
+                );
+              })();
+            }
           }
 
           // Render GPS Track polyline on Google Map

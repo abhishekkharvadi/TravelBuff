@@ -150,8 +150,9 @@ export default function AtlasView({
   // PNG Export feedback
   const [exportingPng, setExportingPng] = useState(false);
 
+  const isOffline = syncStatus === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false);
+
   const fetchAtlasSummary = useCallback(async () => {
-    const isOffline = syncStatus === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false);
     if (!token || isOffline) {
       setOfflineError(true);
       setLoading(false);
@@ -175,7 +176,7 @@ export default function AtlasView({
     } finally {
       setLoading(false);
     }
-  }, [token, syncStatus, selectedYear, includeOwnTracks]);
+  }, [token, isOffline, selectedYear, includeOwnTracks]);
 
   useEffect(() => {
     fetchAtlasSummary();
@@ -272,7 +273,6 @@ export default function AtlasView({
       leafletMapRef.current = null;
     }
 
-    const isLight = document.body.classList.contains('light-theme');
     const map = L.map(leafletContainerRef.current, {
       center: [24, 14],
       zoom: 2,
@@ -282,16 +282,10 @@ export default function AtlasView({
     });
     leafletMapRef.current = map;
 
-    L.tileLayer(
-      isLight
-        ? 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png'
-        : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-      {
-        attribution: '&copy; OpenStreetMap &copy; CARTO',
-        subdomains: 'abcd',
-        maxZoom: 19
-      }
-    ).addTo(map);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      maxZoom: 19
+    }).addTo(map);
 
     // Draw shaded GeoJSON polygons for stamped countries
     const features = [];

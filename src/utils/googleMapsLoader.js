@@ -1,6 +1,7 @@
 export const resetGoogleMapsAuthFailure = () => {
   if (typeof window !== 'undefined') {
     window.__tb_gmaps_auth_failed = false;
+    window.__tb_gmaps_routes_blocked = false;
   }
 };
 

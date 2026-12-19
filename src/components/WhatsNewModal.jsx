@@ -4,6 +4,13 @@ import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
   {
+    icon: <ShieldCheck size={22} style={{ color: '#10b981' }} />,
+    title: 'Seamless WebSocket Sync Stability, Modern Google Routes & Keyless Live GPS Map',
+    badge: 'v8.0.1',
+    badgeColor: '#059669',
+    desc: 'Eliminated recurring 5-minute WebSocket idle disconnects and false "Server not connected" flashes with dual-layer server/client heartbeats, fast silent backoff reconnection inside an 8-second grace period, revision-gated resyncs, and clean logout teardown. Migrated Google Maps street routing from deprecated DirectionsService to google.maps.routes.Route.computeRoutes() with in-memory path caching and graceful OSRM fallback, and switched the World Atlas Live GPS Map to keyless OpenStreetMap tiles to resolve CARTO "API KEY REQUIRED" map watermarks.'
+  },
+  {
     icon: <Home size={22} style={{ color: '#8b5cf6' }} />,
     title: 'Home Command Center, Actionable AI Concierge & Needs Attention Inbox',
     badge: 'v8.0.0',

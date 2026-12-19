@@ -2,6 +2,19 @@
 
 All notable changes to TravelBuff will be documented in this file.
 
+## [v8.0.1] - 2026-12-19
+
+### 🛠️ Bug Fixes & Stability Improvements
+- **Resilient WebSocket Keep-Alive & Seamless Reconnection**:
+  - Added dual-layer WebSocket keep-alive heartbeats (`server.js` 30-second RFC 6455 `ping`/`pong` with automatic zombie-socket cleanup + visible-tab client `PING`/`PONG` liveness probes in `src/sync.js`) to prevent recurring ~5-minute reverse-proxy and NAT idle disconnects.
+  - Replaced the jarring immediate `"Offline"` flash and 5-second reconnect wait with fast jittered exponential backoff (~500 ms) inside an 8-second offline grace period while keeping genuine browser offline (`navigator.onLine === false`) and HTTP sync failure detection instantaneous.
+  - Added lightweight in-memory per-user sync revisions (`SYNC_STATE` / `SYNC_REQUIRED`) so no-op silent reconnects skip redundant full IndexedDB and attachment re-downloads, fixed logout WebSocket teardown (`disconnectWebSocket`), guarded `initSyncManager` against duplicate global listeners, and prevented `AtlasView` from needlessly re-fetching on routine `synced ↔ syncing` transitions.
+- **Google Maps `Route.computeRoutes()` Migration**:
+  - Replaced the deprecated `google.maps.DirectionsService` call in `MapView.jsx` with the modern Google Maps JavaScript Routes library (`importLibrary('routes')` → `Route.computeRoutes()` with minimal `fields: ['path']`), bounded in-memory route path caching, and graceful OSRM road-geometry → geodesic straight-line fallback when the Routes API is unavailable (with zero impact when Google Maps is disabled or unconfigured).
+  - Updated Google Maps setup guidance and the 6-month API Usage log in `Settings.jsx` to reflect the unified **Routes API** while preserving historical `Google Maps Directions` counts.
+- **World Atlas Live GPS Map Keyless OpenStreetMap Tiles**:
+  - Replaced gated CARTO basemap tiles (`basemaps.cartocdn.com`, which began displaying `"API KEY REQUIRED"` watermarks) in `AtlasView.jsx` with keyless standard OpenStreetMap tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`), automatically supporting both Light and Dark themes via existing CSS styling.
+
 ## [v8.0.0] - 2026-12-10
 
 ### 🚀 Major Features & Enhancements

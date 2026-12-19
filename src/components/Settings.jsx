@@ -4257,8 +4257,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                     <p style={{ margin: '0 0 10px 0' }}>The following APIs must be enabled for this key in your Google Cloud Console:</p>
                     <ul style={{ margin: '0 0 12px 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       <li><b>Maps JavaScript API</b>: Renders the map canvas and plots markers.</li>
-                      <li><b>Directions API</b>: Computes actual street path geometries between stops.</li>
-                      <li><b>Distance Matrix API</b>: Calculates travel distances and driving durations.</li>
+                      <li><b>Routes API</b>: Computes street route polylines, travel distances, and durations (replaces legacy Directions &amp; Distance Matrix APIs).</li>
                       <li><b>Geocoding API</b>: Resolves coordinates for locations and curation queue rows.</li>
                       <li><b>Places API</b>: Provides autocomplete recommendations when searching areas.</li>
                     </ul>
@@ -6269,7 +6268,7 @@ export default function SettingsComponent({ token, userId, username, displayName
               }
               const apis = [
                 'Google Maps JavaScript',
-                'Google Maps Directions',
+                'Google Maps Routes',
                 'Google Maps Distance Matrix',
                 'Google Maps Geocoding',
                 'Google Maps Places',
@@ -6287,7 +6286,9 @@ export default function SettingsComponent({ token, userId, username, displayName
               apis.forEach(api => {
                 const row = [api];
                 months.forEach(m => {
-                  const count = (logs[m] && logs[m][api]) || 0;
+                  const count = api === 'Google Maps Routes'
+                    ? ((logs[m] && logs[m]['Google Maps Routes']) || 0) + ((logs[m] && logs[m]['Google Maps Directions']) || 0)
+                    : ((logs[m] && logs[m][api]) || 0);
                   row.push(count);
                 });
                 csvContent += row.join(",") + "\n";
@@ -6335,7 +6336,7 @@ export default function SettingsComponent({ token, userId, username, displayName
                 }
                 const apis = [
                 'Google Maps JavaScript',
-                'Google Maps Directions',
+                'Google Maps Routes',
                 'Google Maps Distance Matrix',
                 'Google Maps Geocoding',
                 'Google Maps Places',
@@ -6352,7 +6353,9 @@ export default function SettingsComponent({ token, userId, username, displayName
                   <tr key={api} style={{ borderBottom: '1px solid var(--border-glass)', color: 'var(--text-primary)' }}>
                     <td style={{ padding: '12px 8px', fontWeight: '500' }}>{api}</td>
                     {months.map(m => {
-                      const count = (logs[m] && logs[m][api]) || 0;
+                      const count = api === 'Google Maps Routes'
+                        ? ((logs[m] && logs[m]['Google Maps Routes']) || 0) + ((logs[m] && logs[m]['Google Maps Directions']) || 0)
+                        : ((logs[m] && logs[m][api]) || 0);
                       return (
                         <td key={m} style={{ padding: '12px 8px' }}>
                           {count > 0 ? (

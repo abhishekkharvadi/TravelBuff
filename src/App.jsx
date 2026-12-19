@@ -21,7 +21,7 @@ import OnboardingChecklist from './components/OnboardingChecklist.jsx';
 import ImmichImportProgressModal from './components/ImmichImportProgressModal.jsx';
 import WhatsNewModal from './components/WhatsNewModal.jsx';
 import { immichImportQueue } from './services/immichImportQueue.js';
-import { initSyncManager, registerSyncStatusListener } from './sync.js';
+import { initSyncManager, registerSyncStatusListener, disconnectWebSocket, performSync } from './sync.js';
 import { populateLocalDb, clearLocalDb } from './clientDb.js';
 import { reconcileMissingFolderCovers } from './utils/photoReconciler.js';
 import { APP_VERSION } from './version.js';
@@ -917,14 +917,15 @@ export default function App() {
   }, [userMenuOpen, mobileMenuOpen, importDropdownOpen]);
 
   const initSync = (token) => {
+    const getFreshToken = () => localStorage.getItem('tb_token') || sessionStorage.getItem('tb_session_token') || token;
     registerSyncStatusListener((status) => {
       setSyncStatus(status);
       if (status === 'synced') {
-        fetchUserConfig(token);
+        fetchUserConfig(getFreshToken());
       }
     });
     // Start background sync hooks
-    initSyncManager(() => token);
+    initSyncManager(getFreshToken);
   };
 
   const handleLoginSuccess = async (data, trustDevice) => {
@@ -1001,6 +1002,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    disconnectWebSocket();
     localStorage.removeItem('tb_token');
     localStorage.removeItem('tb_username');
     localStorage.removeItem('tb_userId');
@@ -1088,7 +1090,7 @@ export default function App() {
       setRefreshing(true);
       console.log('[Pull to Refresh] Syncing database...');
       try {
-        await initSyncManager(() => user?.token);
+        await performSync(user?.token);
         await new Promise(r => setTimeout(r, 1000));
       } catch (err) {
         console.error(err);

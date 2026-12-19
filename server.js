@@ -111,6 +111,21 @@ app.use(express.json({ limit: '500mb' }));
 // Wrap express with HTTP server
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
+const SERVER_BOOT_ID = crypto.randomBytes(6).toString('hex');
+const userSyncRevisions = new Map();
+
+function getUserSyncRevision(userId) {
+  const key = String(userId);
+  const rev = userSyncRevisions.get(key) || 0;
+  return `${SERVER_BOOT_ID}:${rev}`;
+}
+
+function bumpUserSyncRevision(userId) {
+  const key = String(userId);
+  const next = (userSyncRevisions.get(key) || 0) + 1;
+  userSyncRevisions.set(key, next);
+  return `${SERVER_BOOT_ID}:${next}`;
+}
 
 // Handle WebSocket connection upgrade with JWT validation
 server.on('upgrade', (request, socket, head) => {
@@ -165,9 +180,10 @@ const dbMutex = new Mutex();
 
 // Broadcast changes to user's client sockets
 function notifyUserClients(userId, excludeWs = null) {
+  const revision = bumpUserSyncRevision(userId);
   wss.clients.forEach((client) => {
     if (client.userId === userId && client.readyState === 1 && client !== excludeWs) {
-      client.send(JSON.stringify({ type: 'SYNC_REQUIRED' }));
+      client.send(JSON.stringify({ type: 'SYNC_REQUIRED', revision }));
     }
   });
 }
@@ -326,11 +342,72 @@ async function getSharedTripReferencedIds(userId) {
   };
 }
 
+const WS_HEARTBEAT_INTERVAL_MS = Math.max(1000, Number(process.env.WS_HEARTBEAT_INTERVAL_MS) || 30000);
+const WS_MAX_MISSED_PONGS = 2;
+
 wss.on('connection', (ws) => {
+  ws.missedPongs = 0;
   console.log(`[WebSocket] Client connected for user ID: ${ws.userId}`);
+
+  ws.on('pong', () => {
+    ws.missedPongs = 0;
+  });
+
+  ws.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg?.type === 'PING') {
+        ws.missedPongs = 0;
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'PONG', ts: Date.now() }));
+        }
+      }
+    } catch (_) {
+      // Ignore malformed client frames
+    }
+  });
+
+  ws.on('error', (err) => {
+    console.warn(`[WebSocket] Socket error for user ID ${ws.userId}:`, err?.message || err);
+  });
+
   ws.on('close', () => {
     console.log(`[WebSocket] Client disconnected for user ID: ${ws.userId}`);
   });
+
+  // Send current user revision so silent reconnects can skip redundant full pulls
+  if (ws.readyState === 1) {
+    try {
+      ws.send(JSON.stringify({
+        type: 'SYNC_STATE',
+        revision: getUserSyncRevision(ws.userId)
+      }));
+    } catch (_) {}
+  }
+});
+
+// Periodic RFC 6455 ping keeps reverse proxies/NAT alive and reaps dead sockets
+const wsHeartbeatTimer = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.readyState !== 1) return;
+    if (ws.missedPongs >= WS_MAX_MISSED_PONGS) {
+      console.warn(`[WebSocket] Terminating unresponsive socket for user ID: ${ws.userId}`);
+      ws.terminate();
+      return;
+    }
+    ws.missedPongs += 1;
+    try {
+      ws.ping();
+    } catch (_) {
+      ws.terminate();
+    }
+  });
+}, WS_HEARTBEAT_INTERVAL_MS);
+if (typeof wsHeartbeatTimer.unref === 'function') {
+  wsHeartbeatTimer.unref();
+}
+wss.on('close', () => {
+  clearInterval(wsHeartbeatTimer);
 });
 
 // Ensure upload directory exists
