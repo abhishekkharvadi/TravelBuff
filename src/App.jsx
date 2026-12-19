@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Cloud, CloudLightning, RefreshCw, LogOut, MapPin, ClipboardList, Settings, Compass, Moon, Edit, Map, Sparkles, User, X, Archive, MessageSquarePlus } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { Cloud, CloudLightning, RefreshCw, LogOut, MapPin, ClipboardList, Settings, Compass, Moon, Edit, Map, Sparkles, User, X, Archive, MessageSquarePlus, Home, Globe, ArrowLeft, Bell, Check, CheckCircle2, Clock, EyeOff, RotateCcw, ChevronDown } from 'lucide-react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from './clientDb.js';
+import HomePage from './components/HomePage.jsx';
+import AtlasView from './components/AtlasView.jsx';
 import AiImportModal from './components/AiImportModal.jsx';
 import AiReviewQueue from './components/AiReviewQueue.jsx';
 import AccountModal from './components/AccountModal.jsx';
@@ -23,7 +25,22 @@ import { initSyncManager, registerSyncStatusListener } from './sync.js';
 import { populateLocalDb, clearLocalDb } from './clientDb.js';
 import { reconcileMissingFolderCovers } from './utils/photoReconciler.js';
 import { APP_VERSION } from './version.js';
-import { parseRoute, buildHash, navigateToHash, slugify } from './router.js';
+import { parseRoute, buildHash, navigateToHash, slugify, getDefaultLandingTab } from './router.js';
+import { setWeatherPrefs } from './utils/weatherCache.js';
+import { formatAppDate } from './utils/dateFormatter.js';
+import {
+  ATTENTION_PREFS_EVENT,
+  SNOOZE_PRESETS,
+  computeClientAttentionItems,
+  ignoreAttentionItem,
+  markTripCompletedFromInbox,
+  partitionAttentionItems,
+  readAttentionDismissals,
+  restoreAllAttentionItems,
+  restoreAttentionItem,
+  snoozeAttentionItem,
+  syncAttentionDismissalsFromServer
+} from './utils/homeActionService.js';
 
 const isSignificantUpdate = (lastSeen, current) => {
   if (!current) return false;
@@ -47,6 +64,12 @@ const isSignificantUpdate = (lastSeen, current) => {
   return (currMajor !== lastMajor) || (currMinor !== lastMinor);
 };
 
+const EMPTY_NAV_ATTENTION_DATA = Object.freeze({
+  trips: [],
+  itineraries: [],
+  reservations: []
+});
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [activeMode, setActiveMode] = useState(localStorage.getItem('tb_activeMode') || 'planning'); // 'planning' or 'trip'
@@ -55,8 +78,9 @@ export default function App() {
     localStorage.setItem('tb_activeMode', activeMode);
   }, [activeMode]);
 
-  const [activeTab, setActiveTab] = useState('locations'); // 'locations', 'collections', 'trips', 'settings'
+  const [activeTab, setActiveTab] = useState(() => parseRoute().tab || getDefaultLandingTab()); // 'home', 'atlas', 'trips', 'locations', 'collections', 'settings', 'archived'
   const [syncStatus, setSyncStatus] = useState('synced'); // 'synced', 'syncing', 'offline', 'error'
+  const [displaySyncStatus, setDisplaySyncStatus] = useState('synced');
   const [isInitializing, setIsInitializing] = useState(true);
   const [selectedLocation, setSelectedLocation] = useState(null);
   const [selectedCol, setSelectedCol] = useState(null);
@@ -70,6 +94,86 @@ export default function App() {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [resumeMarkdown, setResumeMarkdown] = useState(null);
+
+  // Deep-link states from Home Search & Needs Attention Bell
+  const [initialAtlasCountry, setInitialAtlasCountry] = useState(null);
+  const [initialTripSubTab, setInitialTripSubTab] = useState(null);
+  const [initialTripWizardReq, setInitialTripWizardReq] = useState(null);
+  const [launchNewTripSignal, setLaunchNewTripSignal] = useState(0);
+  const [attentionBellOpen, setAttentionBellOpen] = useState(false);
+  const [bellCompletingId, setBellCompletingId] = useState(null);
+  const [bellSnoozeOpenId, setBellSnoozeOpenId] = useState(null);
+  const [bellShowHidden, setBellShowHidden] = useState(false);
+  const [attentionDismissals, setAttentionDismissals] = useState(() => readAttentionDismissals(user?.userId));
+  const attentionBellRef = useRef(null);
+
+  useEffect(() => {
+    setAttentionDismissals(readAttentionDismissals(user?.userId));
+    const onPrefsChanged = (e) => {
+      const next = e?.detail?.map || readAttentionDismissals(user?.userId);
+      setAttentionDismissals(next);
+    };
+    window.addEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
+  }, [user?.userId]);
+
+  // Consolidated live Dexie feed for global Needs Attention Bell popover (single subscription prevents back-to-back App re-renders)
+  const navAttentionData = useLiveQuery(
+    async () => ({
+      trips: await db.trips.toArray(),
+      itineraries: await db.itinerary_items.toArray(),
+      reservations: await db.reservations.toArray()
+    }),
+    [],
+    EMPTY_NAV_ATTENTION_DATA
+  );
+  const { activeItems: globalAttentionItems, hiddenItems: globalHiddenAttentionItems } = useMemo(() => {
+    const raw = computeClientAttentionItems({
+      trips: navAttentionData.trips,
+      itineraries: navAttentionData.itineraries,
+      reservations: navAttentionData.reservations
+    });
+    return partitionAttentionItems(raw, attentionDismissals);
+  }, [navAttentionData, attentionDismissals]);
+
+  // Memoize accountOwner so unrelated App renders never cascade into TripPlanning/TripsDashboardView
+  const tripAccountOwner = useMemo(() => {
+    if (!user) return null;
+    return {
+      userId: user.userId,
+      name: user.displayName || user.username || 'Me',
+      displayName: user.displayName || '',
+      username: user.username,
+      immichPersonId: user.immichPersonId || null,
+      immichPersonName: user.immichPersonName || null,
+      profilePicture: user.profilePicture || null
+    };
+  }, [
+    user?.userId,
+    user?.displayName,
+    user?.username,
+    user?.immichPersonId,
+    user?.immichPersonName,
+    user?.profilePicture
+  ]);
+
+  useEffect(() => {
+    if (!attentionBellOpen) return undefined;
+    const onDocDown = (e) => {
+      if (attentionBellRef.current && !attentionBellRef.current.contains(e.target)) {
+        setAttentionBellOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setAttentionBellOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [attentionBellOpen]);
 
   // Immich background task queue state
   const [immichQueueState, setImmichQueueState] = useState(immichImportQueue.getState());
@@ -100,6 +204,39 @@ export default function App() {
   const [hasUpdateNotification, setHasUpdateNotification] = useState(false);
   const [isFeedbackHighlighted, setIsFeedbackHighlighted] = useState(false);
 
+  // Debounce visual 'syncing' pill expansion so quick (<550ms) startup/background syncs never jitter navbar width
+  useEffect(() => {
+    if (syncStatus !== 'syncing') {
+      setDisplaySyncStatus(syncStatus);
+      return undefined;
+    }
+    const timer = setTimeout(() => setDisplaySyncStatus('syncing'), 550);
+    return () => clearTimeout(timer);
+  }, [syncStatus]);
+
+  // Signal open full-screen modals cleanly (pauses background GPU slideshows without mutating root scrollbars)
+  const isAnyModalOpen = Boolean(
+    showWhatsNewModal ||
+    showAiImport ||
+    showAiReview ||
+    showAccountModal ||
+    showFeedbackModal ||
+    showReauthModal ||
+    showImmichProgressModal
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    if (isAnyModalOpen) {
+      document.documentElement.dataset.modalOpen = 'true';
+    } else {
+      delete document.documentElement.dataset.modalOpen;
+    }
+    window.dispatchEvent(new CustomEvent('tb_modal_open_changed', { detail: { open: isAnyModalOpen } }));
+    return () => {
+      delete document.documentElement.dataset.modalOpen;
+    };
+  }, [isAnyModalOpen]);
+
   useEffect(() => {
     try {
       const lastSeenVersion = localStorage.getItem('tb_last_seen_version');
@@ -127,11 +264,11 @@ export default function App() {
 
   const handleCloseWhatsNew = useCallback(() => {
     setShowWhatsNewModal(false);
+    setHasUpdateNotification(false);
   }, []);
 
   const handleOpenWhatsNew = async () => {
     setShowWhatsNewModal(true);
-    setHasUpdateNotification(false);
     try {
       localStorage.setItem('tb_last_seen_version', APP_VERSION);
     } catch (e) {}
@@ -388,6 +525,56 @@ export default function App() {
     }
   };
 
+  const handleOpenTripFromHome = async (tripId) => {
+    setActiveMode('planning');
+    setActiveTab('trips');
+    await handleTripSelect(tripId);
+  };
+
+  const handleOpenTripTabFromHome = async (tripId, subTab = 'itinerary') => {
+    setInitialTripSubTab(subTab || 'itinerary');
+    setActiveMode('planning');
+    setActiveTab('trips');
+    await handleTripSelect(tripId);
+  };
+
+  const handleOpenAtlasCountryFromHome = (iso2) => {
+    setInitialAtlasCountry(iso2 || null);
+    setActiveMode('planning');
+    handleTabSelect('atlas');
+  };
+
+  const handleLaunchTripWizardFromHome = (wizardReq) => {
+    setInitialTripWizardReq({ ...wizardReq, ts: Date.now() });
+    setActiveMode('planning');
+    setSelectedTripId(null);
+    handleTabSelect('trips');
+  };
+
+  const handleLaunchNewTripFromHome = () => {
+    setLaunchNewTripSignal((n) => n + 1);
+    setActiveMode('planning');
+    setSelectedTripId(null);
+    handleTabSelect('trips');
+  };
+
+  const handleOpenLocationFromHome = async (locId, isFolder = false) => {
+    setActiveMode('planning');
+    setActiveTab('locations');
+    if (isFolder) {
+      setSelectedLocation(null);
+      await handleFolderSelect(locId);
+    } else {
+      await handleLocationSelect(locId);
+    }
+  };
+
+  const handleOpenCollectionFromHome = async (col) => {
+    setActiveMode('planning');
+    setActiveTab('collections');
+    await handleCollectionSelect(col);
+  };
+
   const handleNavigateToLocationFromCollection = async (locId, colId) => {
     setSelectedLocation(locId);
     setReturnToCollectionId(colId);
@@ -457,24 +644,30 @@ export default function App() {
   );
   const pendingCount = pendingImports?.length || 0;
 
-  const allLocationsForReconcile = useLiveQuery(
-    () => db.locations ? db.locations.toArray() : Promise.resolve([]),
-    [], []
-  );
-  const allPhotosForReconcile = useLiveQuery(
-    () => db.entity_photos ? db.entity_photos.toArray() : Promise.resolve([]),
-    [], []
-  );
-
   const hasReconciledRef = useRef(false);
 
-  // Startup background cover photo reconciler (max 2 attempts per folder, strictly once on startup)
+  // One-shot startup background cover photo reconciler (never keeps permanent root useLiveQuery subscriptions)
   useEffect(() => {
-    if (!hasReconciledRef.current && user?.token && allLocationsForReconcile && allLocationsForReconcile.length > 0) {
-      hasReconciledRef.current = true;
-      reconcileMissingFolderCovers(allLocationsForReconcile, allPhotosForReconcile || [], user.token);
-    }
-  }, [user?.token, allLocationsForReconcile]);
+    if (hasReconciledRef.current || !user?.token || syncStatus !== 'synced') return undefined;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (cancelled || hasReconciledRef.current) return;
+      try {
+        const [locs, photos] = await Promise.all([
+          db.locations ? db.locations.toArray() : Promise.resolve([]),
+          db.entity_photos ? db.entity_photos.toArray() : Promise.resolve([])
+        ]);
+        if (!cancelled && locs.length > 0) {
+          hasReconciledRef.current = true;
+          reconcileMissingFolderCovers(locs, photos || [], user.token);
+        }
+      } catch (_) {}
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [user?.token, syncStatus]);
 
   // 1. Recover session on mount
   useEffect(() => {
@@ -535,8 +728,17 @@ export default function App() {
     };
   }, []);
 
-  const fetchUserConfig = async (token) => {
+  const configFetchInFlightRef = useRef(false);
+  const lastConfigFetchAtRef = useRef(0);
+
+  const fetchUserConfig = async (token, { force = false } = {}) => {
     if (!token) return;
+    const now = Date.now();
+    if (!force && (configFetchInFlightRef.current || now - lastConfigFetchAtRef.current < 2000)) {
+      return;
+    }
+    configFetchInFlightRef.current = true;
+    lastConfigFetchAtRef.current = now;
     try {
       const res = await fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` }
@@ -545,7 +747,7 @@ export default function App() {
       const refreshedToken = res.headers?.get('X-Refreshed-Token');
       if (refreshedToken) {
         localStorage.setItem('tb_token', refreshedToken);
-        setUser(prev => prev ? { ...prev, token: refreshedToken } : prev);
+        setUser(prev => (prev && prev.token !== refreshedToken ? { ...prev, token: refreshedToken } : prev));
       }
 
       if (res.status === 401 || res.status === 403) {
@@ -560,8 +762,8 @@ export default function App() {
           if (data.isAdmin !== undefined) {
             setUser(prev => {
               if (!prev) return prev;
-              return { 
-                ...prev, 
+              const next = {
+                ...prev,
                 isAdmin: data.isAdmin,
                 profilePicture: data.profilePicture !== undefined ? data.profilePicture : prev.profilePicture,
                 displayName: data.displayName !== undefined ? data.displayName : prev.displayName,
@@ -572,6 +774,17 @@ export default function App() {
                 tripReminderDays: data.tripReminderDays !== undefined ? data.tripReminderDays : prev.tripReminderDays,
                 smtpEnabled: data.smtpEnabled !== undefined ? data.smtpEnabled : prev.smtpEnabled
               };
+              const unchanged =
+                next.isAdmin === prev.isAdmin &&
+                next.profilePicture === prev.profilePicture &&
+                next.displayName === prev.displayName &&
+                next.immichPersonId === prev.immichPersonId &&
+                next.immichPersonName === prev.immichPersonName &&
+                next.email === prev.email &&
+                next.emailNotificationsEnabled === prev.emailNotificationsEnabled &&
+                next.tripReminderDays === prev.tripReminderDays &&
+                next.smtpEnabled === prev.smtpEnabled;
+              return unchanged ? prev : next;
             });
             localStorage.setItem('tb_isAdmin', data.isAdmin ? '1' : '0');
             if (data.profilePicture) localStorage.setItem('tb_profilePicture', data.profilePicture);
@@ -581,6 +794,27 @@ export default function App() {
             if (data.email !== undefined) localStorage.setItem('tb_email', data.email || '');
           }
           if (data.config) {
+            if (data.config.default_landing_page) {
+              localStorage.setItem('tb_default_landing_page', data.config.default_landing_page);
+              if (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/') {
+                setActiveTab((prevTab) => (prevTab === data.config.default_landing_page ? prevTab : data.config.default_landing_page));
+              }
+            }
+            if (data.config.atlas_include_owntracks !== undefined && data.config.atlas_include_owntracks !== null) {
+              localStorage.setItem('tb_atlas_include_owntracks', data.config.atlas_include_owntracks ? '1' : '0');
+            }
+            if (data.config.weather_enabled !== undefined || data.config.temp_unit) {
+              setWeatherPrefs({
+                enabled: data.config.weather_enabled !== undefined && data.config.weather_enabled !== null ? data.config.weather_enabled !== 0 : undefined,
+                unit: data.config.temp_unit || undefined
+              });
+            }
+            if (data.config.dismissed_notifications !== undefined && data.config.dismissed_notifications !== null) {
+              setAttentionDismissals((prevMap) => {
+                const syncedMap = syncAttentionDismissalsFromServer(data.id || user?.userId, data.config.dismissed_notifications);
+                return JSON.stringify(prevMap) === JSON.stringify(syncedMap) ? prevMap : syncedMap;
+              });
+            }
             if (data.config.last_seen_version !== undefined && data.config.last_seen_version !== null) {
               localStorage.setItem('tb_last_seen_version', data.config.last_seen_version);
               if (data.config.last_seen_version !== APP_VERSION && isSignificantUpdate(data.config.last_seen_version, APP_VERSION)) {
@@ -604,6 +838,8 @@ export default function App() {
       }
     } catch (err) {
       console.warn('Failed to fetch user config (offline or network error):', err);
+    } finally {
+      configFetchInFlightRef.current = false;
     }
   };
 
@@ -780,7 +1016,7 @@ export default function App() {
     await clearLocalDb();
     setUser(null);
     setActiveMode('planning');
-    setActiveTab('locations');
+    setActiveTab(getDefaultLandingTab());
   };
 
   const handleProfileUpdated = (updated) => {
@@ -912,44 +1148,77 @@ export default function App() {
       <header className="app-header">
         <div 
           className="brand" 
-          onClick={() => { setActiveMode('planning'); setActiveTab('locations'); setSelectedLocation(null); setCurrentFolderId(null); }}
+          onClick={() => { setActiveMode('planning'); handleTabSelect(getDefaultLandingTab()); }}
           style={{ cursor: 'pointer' }}
           role="button"
           tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setActiveMode('planning');
+              handleTabSelect(getDefaultLandingTab());
+            }
+          }}
         >
           <img 
             src={theme === 'light' || (theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? '/logo-light.png' : '/logo-dark.png'} 
             alt="TravelBuff" 
-          style={{ height: '32px', display: 'block', objectFit: 'contain' }}
+            style={{ height: '32px', display: 'block', objectFit: 'contain' }}
           />
         </div>
 
-        {/* Top PWA Navbar inside Header (Only displayed in Planning Mode, hidden on mobile) */}
+        {/* Streamlined Top PWA Navbar (5 Primary Tabs — Planning Mode, hidden on mobile) */}
         {activeMode === 'planning' && (
-          <nav className="header-nav no-print">
+          <nav className="header-nav no-print" aria-label="Primary">
+            <button
+              id="tour-nav-home"
+              type="button"
+              className={`nav-link ${activeTab === 'home' ? 'active' : ''}`}
+              aria-current={activeTab === 'home' ? 'page' : undefined}
+              onClick={() => handleTabSelect('home')}
+            >
+              <Home size={18} aria-hidden="true" />
+              <span>Home</span>
+            </button>
+            <button
+              id="tour-nav-atlas"
+              type="button"
+              className={`nav-link ${activeTab === 'atlas' ? 'active' : ''}`}
+              aria-current={activeTab === 'atlas' ? 'page' : undefined}
+              onClick={() => handleTabSelect('atlas')}
+            >
+              <Globe size={18} aria-hidden="true" />
+              <span>Atlas</span>
+            </button>
+            <button
+              id="tour-nav-trips"
+              type="button"
+              className={`nav-link ${activeTab === 'trips' ? 'active' : ''}`}
+              aria-current={activeTab === 'trips' ? 'page' : undefined}
+              onClick={() => handleTabSelect('trips')}
+            >
+              <ClipboardList size={18} aria-hidden="true" />
+              <span>Trips</span>
+            </button>
             <button
               id="tour-nav-locations"
+              type="button"
               className={`nav-link ${activeTab === 'locations' ? 'active' : ''}`}
+              aria-current={activeTab === 'locations' ? 'page' : undefined}
               onClick={() => { handleTabSelect('locations'); setSelectedLocation(null); setCurrentFolderId(null); }}
             >
-              <MapPin size={20} />
+              <MapPin size={18} aria-hidden="true" />
               <span>Locations</span>
             </button>
             <button
               id="tour-nav-collections"
+              type="button"
               className={`nav-link ${activeTab === 'collections' ? 'active' : ''}`}
+              aria-current={activeTab === 'collections' ? 'page' : undefined}
               onClick={() => { handleTabSelect('collections'); setSelectedCol(null); }}
             >
-              <Compass size={20} />
+              <Compass size={18} aria-hidden="true" />
               <span>Collections</span>
-            </button>
-            <button
-              id="tour-nav-trips"
-              className={`nav-link ${activeTab === 'trips' ? 'active' : ''}`}
-              onClick={() => handleTabSelect('trips')}
-            >
-              <ClipboardList size={20} />
-              <span>Trips</span>
             </button>
           </nav>
         )}
@@ -992,55 +1261,258 @@ export default function App() {
             </div>
           )}
 
-          {/* Sync Status Badge */}
-          <div className={`sync-badge ${syncStatus}`}>
-            {syncStatus === 'synced' && (
-              <>
-                <Cloud size={14} />
-                <span className="sync-text">Synced</span>
-              </>
-            )}
-            {syncStatus === 'syncing' && (
-              <>
-                <RefreshCw size={14} className="sync-spinner" />
-                <span className="sync-text">Syncing</span>
-              </>
-            )}
-            {syncStatus === 'offline' && (
-              <>
-                <Cloud size={14} />
-                <span className="sync-text">Offline</span>
-              </>
-            )}
-            {syncStatus === 'error' && (
-              <>
-                <CloudLightning size={14} />
-                <span className="sync-text">Sync Error</span>
-              </>
-            )}
+          {/* Quiet Sync Status Indicator with Instant Hover/Focus Tooltip */}
+          <div className="tb-sync-tooltip-wrap">
+            <div
+              className={`sync-badge ${displaySyncStatus} ${displaySyncStatus === 'synced' ? 'is-dot-only' : ''}`}
+              tabIndex={0}
+              aria-describedby="tb-sync-tooltip"
+              aria-label={`Sync status: ${displaySyncStatus}`}
+            >
+              {displaySyncStatus === 'synced' && <span className="sync-status-dot" aria-hidden="true" />}
+              {displaySyncStatus === 'syncing' && (
+                <>
+                  <RefreshCw size={13} className="sync-spinner" aria-hidden="true" />
+                  <span className="sync-text">Syncing</span>
+                </>
+              )}
+              {displaySyncStatus === 'offline' && (
+                <>
+                  <Cloud size={13} aria-hidden="true" />
+                  <span className="sync-text">Offline</span>
+                </>
+              )}
+              {displaySyncStatus === 'error' && (
+                <>
+                  <CloudLightning size={13} aria-hidden="true" />
+                  <span className="sync-text">Sync Error</span>
+                </>
+              )}
+            </div>
+            <span id="tb-sync-tooltip" role="tooltip" className="tb-sync-tooltip">
+              {displaySyncStatus === 'synced'
+                ? 'Synced · All changes saved'
+                : displaySyncStatus === 'syncing'
+                ? 'Syncing changes with server...'
+                : displaySyncStatus === 'offline'
+                ? 'Offline · Trip Mode stays available locally'
+                : 'Sync error · Retry when back online'}
+            </span>
           </div>
 
-          {/* Mode toggle */}
-          <div id="tour-nav-trip-mode" className="mode-switch-wrapper">
-            <button
-              className={`mode-btn ${activeMode === 'planning' ? 'active' : ''}`}
-              onClick={() => handleToggleMode('planning')}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-              title="Planning"
-            >
-              <Edit size={16} />
-              <span className="desktop-only-text">Planning</span>
-            </button>
-            <button
-              className={`mode-btn ${activeMode === 'trip' ? 'active' : ''}`}
-              onClick={() => handleToggleMode('trip')}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-              title="Trip Mode"
-            >
-              <Map size={16} />
-              <span className="desktop-only-text">Trip Mode</span>
-            </button>
-          </div>
+          {/* Global Needs Attention Notification Bell Popover */}
+          {activeMode === 'planning' && (
+            <div className="tb-bell-wrap no-print" ref={attentionBellRef}>
+              <button
+                type="button"
+                className={`tb-bell-btn ${attentionBellOpen ? 'is-open' : ''}`}
+                onClick={() => setAttentionBellOpen((prev) => !prev)}
+                aria-expanded={attentionBellOpen}
+                aria-label={`Trip notifications (${globalAttentionItems.length} pending)`}
+                title="Needs Attention"
+              >
+                <Bell size={16} aria-hidden="true" />
+                {globalAttentionItems.length > 0 && (
+                  <span className="tb-bell-badge" aria-hidden="true">
+                    {globalAttentionItems.length > 9 ? '9+' : globalAttentionItems.length}
+                  </span>
+                )}
+              </button>
+
+              {attentionBellOpen && (
+                <div className="tb-bell-popover" role="region" aria-label="Needs Attention inbox">
+                  <div className="tb-bell-popover-head">
+                    <strong>Needs Attention</strong>
+                    {globalAttentionItems.length > 0 ? (
+                      <span className="tb-attention-count-pill">{globalAttentionItems.length}</span>
+                    ) : (
+                      <span className="tb-attention-all-clear">
+                        <CheckCircle2 size={13} aria-hidden="true" /> All clear
+                      </span>
+                    )}
+                  </div>
+
+                  {globalAttentionItems.length > 0 ? (
+                    <div className="tb-bell-popover-list">
+                      {globalAttentionItems.map((item) => {
+                        const snoozeOpen = bellSnoozeOpenId === item.id;
+                        return (
+                          <div key={item.id} className="tb-attention-item-wrap">
+                            <div className="tb-attention-row is-compact">
+                              <span className={`tb-attention-dot is-${item.tone || 'violet'}`} aria-hidden="true" />
+                              <div className="tb-attention-body">
+                                <strong>{item.title}</strong>
+                                {item.subtitle && <span>{item.subtitle}</span>}
+                              </div>
+                              <div className="tb-attention-actions">
+                                {item.kind === 'overdue_trip' ? (
+                                  <button
+                                    type="button"
+                                    className="tb-attention-cta is-emerald"
+                                    disabled={bellCompletingId === item.tripId}
+                                    onClick={async () => {
+                                      setBellCompletingId(item.tripId);
+                                      try {
+                                        await markTripCompletedFromInbox(item.tripId);
+                                      } finally {
+                                        setBellCompletingId(null);
+                                      }
+                                    }}
+                                  >
+                                    <Check size={11} aria-hidden="true" />
+                                    <span>{bellCompletingId === item.tripId ? '...' : 'Complete'}</span>
+                                  </button>
+                                ) : item.kind === 'ai_review' ? (
+                                  <button
+                                    type="button"
+                                    className="tb-attention-cta"
+                                    onClick={() => {
+                                      setAttentionBellOpen(false);
+                                      setShowAiReview(true);
+                                    }}
+                                  >
+                                    Review →
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="tb-attention-cta"
+                                    onClick={() => {
+                                      setAttentionBellOpen(false);
+                                      handleOpenTripTabFromHome(item.tripId, item.targetTab || 'itinerary');
+                                    }}
+                                  >
+                                    {item.actionLabel || 'Open'} →
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`tb-attention-icon-btn ${snoozeOpen ? 'is-active' : ''}`}
+                                  title="Remind later"
+                                  aria-label={`Remind later: ${item.title}`}
+                                  aria-expanded={snoozeOpen}
+                                  onClick={() => setBellSnoozeOpenId(snoozeOpen ? null : item.id)}
+                                >
+                                  <Clock size={13} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="tb-attention-icon-btn"
+                                  title="Ignore"
+                                  aria-label={`Ignore: ${item.title}`}
+                                  onClick={() => {
+                                    setBellSnoozeOpenId(null);
+                                    ignoreAttentionItem(item.id, { userId: user?.userId, token: user?.token });
+                                  }}
+                                >
+                                  <EyeOff size={13} aria-hidden="true" />
+                                </button>
+                              </div>
+                            </div>
+                            {snoozeOpen && (
+                              <div className="tb-attention-snooze-bar" role="group" aria-label="Remind later options">
+                                <span className="tb-attention-snooze-label">Remind in:</span>
+                                {SNOOZE_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    className="tb-attention-snooze-chip"
+                                    onClick={() => {
+                                      setBellSnoozeOpenId(null);
+                                      snoozeAttentionItem(item.id, preset.days, { userId: user?.userId, token: user?.token });
+                                    }}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="tb-bell-empty">
+                      No overdue trips or missing itinerary items right now.
+                    </p>
+                  )}
+
+                  {globalHiddenAttentionItems.length > 0 && (
+                    <div className="tb-attention-hidden-section">
+                      <div className="tb-attention-hidden-head">
+                        <button
+                          type="button"
+                          className="tb-attention-hidden-toggle"
+                          aria-expanded={bellShowHidden}
+                          onClick={() => setBellShowHidden((prev) => !prev)}
+                        >
+                          <ChevronDown size={13} className={bellShowHidden ? 'is-rotated' : ''} aria-hidden="true" />
+                          <span>Snoozed &amp; Ignored ({globalHiddenAttentionItems.length})</span>
+                        </button>
+                        {bellShowHidden && globalHiddenAttentionItems.length > 1 && (
+                          <button
+                            type="button"
+                            className="tb-attention-restore-all"
+                            onClick={() => {
+                              restoreAllAttentionItems({ userId: user?.userId, token: user?.token });
+                              setBellShowHidden(false);
+                            }}
+                          >
+                            Restore all
+                          </button>
+                        )}
+                      </div>
+                      {bellShowHidden && (
+                        <div className="tb-attention-hidden-list">
+                          {globalHiddenAttentionItems.map((item) => (
+                            <div key={item.id} className="tb-attention-hidden-row">
+                              <div className="tb-attention-body">
+                                <strong>{item.title}</strong>
+                                <span>
+                                  {item.dismissalStatus === 'snoozed' && item.snoozedUntil
+                                    ? `Snoozed until ${formatAppDate(item.snoozedUntil.slice(0, 10))}`
+                                    : 'Ignored'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="tb-attention-restore-btn"
+                                onClick={() => restoreAttentionItem(item.id, { userId: user?.userId, token: user?.token })}
+                              >
+                                <RotateCcw size={11} aria-hidden="true" />
+                                <span>Restore</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Single Trip Mode CTA Pill */}
+          <button
+            id="tour-nav-trip-mode"
+            type="button"
+            className={`tb-trip-mode-pill ${activeMode === 'trip' ? 'is-active' : ''}`}
+            onClick={() => handleToggleMode(activeMode === 'trip' ? 'planning' : 'trip')}
+            title={activeMode === 'trip' ? 'Return to Planning Workspace' : 'Switch to Offline-First Trip Mode'}
+          >
+            {activeMode === 'trip' ? (
+              <>
+                <ArrowLeft size={15} aria-hidden="true" />
+                <span className="desktop-only-text">Exit Trip Mode</span>
+              </>
+            ) : (
+              <>
+                <Map size={15} aria-hidden="true" />
+                <span className="desktop-only-text">Trip Mode</span>
+              </>
+            )}
+          </button>
 
           {/* AI Import Dropdown Button */}
           <div id="tour-nav-import" className="no-print import-menu-container" style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -1401,6 +1873,42 @@ export default function App() {
               <TripMode token={user.token} />
             ) : (
               <>
+                {activeTab === 'home' && (
+                  <HomePage
+                    token={user.token}
+                    userId={user.userId}
+                    userDisplayName={user.displayName || user.username}
+                    syncStatus={syncStatus}
+                    onNavigateTab={handleTabSelect}
+                    onOpenTrip={handleOpenTripFromHome}
+                    onOpenTripTab={handleOpenTripTabFromHome}
+                    onOpenLocation={handleOpenLocationFromHome}
+                    onOpenCollection={handleOpenCollectionFromHome}
+                    onOpenAtlasCountry={handleOpenAtlasCountryFromHome}
+                    onOpenTripMode={() => handleToggleMode('trip')}
+                    onOpenImport={(mode) => {
+                      setImportMode(mode || 'url');
+                      setShowAiImport(true);
+                    }}
+                    onOpenAiReview={() => setShowAiReview(true)}
+                    onOpenAccount={() => setShowAccountModal(true)}
+                    onOpenFeedback={() => setShowFeedbackModal(true)}
+                    onOpenNotifications={() => requestAnimationFrame(() => setAttentionBellOpen(true))}
+                    onLaunchTripWizardWithPrompt={handleLaunchTripWizardFromHome}
+                    onLaunchNewTrip={handleLaunchNewTripFromHome}
+                  />
+                )}
+                {activeTab === 'atlas' && (
+                  <AtlasView
+                    token={user.token}
+                    syncStatus={syncStatus}
+                    initialCountryIso2={initialAtlasCountry}
+                    onClearInitialCountry={() => setInitialAtlasCountry(null)}
+                    onOpenTripMode={() => handleToggleMode('trip')}
+                    onOpenTrip={handleOpenTripFromHome}
+                    onOpenLocation={handleOpenLocationFromHome}
+                  />
+                )}
                 {activeTab === 'locations' && (
                   <Locations 
                     token={user.token} 
@@ -1427,17 +1935,14 @@ export default function App() {
                     selectedTripId={selectedTripId}
                     onSelectTrip={handleTripSelect}
                     onStartTripMode={() => handleToggleMode('trip')}
+                    initialSubTab={initialTripSubTab}
+                    onClearInitialSubTab={() => setInitialTripSubTab(null)}
+                    initialWizardRequest={initialTripWizardReq}
+                    onClearInitialWizardRequest={() => setInitialTripWizardReq(null)}
+                    launchNewTripSignal={launchNewTripSignal}
                     smtpEnabled={user.smtpEnabled}
                     userEmail={user.email}
-                    accountOwner={{
-                      userId: user.userId,
-                      name: user.displayName || user.username || 'Me',
-                      displayName: user.displayName || '',
-                      username: user.username,
-                      immichPersonId: user.immichPersonId || null,
-                      immichPersonName: user.immichPersonName || null,
-                      profilePicture: user.profilePicture || null
-                    }}
+                    accountOwner={tripAccountOwner}
                   />
                 )}
                 {activeTab === 'archived' && (
@@ -1481,29 +1986,44 @@ export default function App() {
             )}
           </main>
 
-      {/* Mobile Bottom Navigation Bar (visible only in mobile view via CSS) */}
+      {/* Mobile Bottom Navigation Bar (5 crisp tabs: Home, Atlas, Trips, Locations, Profile) */}
       {activeMode === 'planning' && (
-        <nav className="mobile-bottom-nav no-print">
+        <nav className="mobile-bottom-nav no-print" aria-label="Mobile Primary">
           <button
-            className={`mobile-nav-link ${activeTab === 'locations' ? 'active' : ''}`}
-            onClick={() => { handleTabSelect('locations'); setSelectedLocation(null); handleFolderSelect(null); }}
+            type="button"
+            className={`mobile-nav-link ${activeTab === 'home' ? 'active' : ''}`}
+            aria-current={activeTab === 'home' ? 'page' : undefined}
+            onClick={() => handleTabSelect('home')}
           >
-            <MapPin size={20} />
-            <span>Locations</span>
+            <Home size={19} aria-hidden="true" />
+            <span>Home</span>
           </button>
           <button
-            className={`mobile-nav-link ${activeTab === 'collections' ? 'active' : ''}`}
-            onClick={() => { handleTabSelect('collections'); setSelectedCol(null); }}
+            type="button"
+            className={`mobile-nav-link ${activeTab === 'atlas' ? 'active' : ''}`}
+            aria-current={activeTab === 'atlas' ? 'page' : undefined}
+            onClick={() => handleTabSelect('atlas')}
           >
-            <Compass size={20} />
-            <span>Collections</span>
+            <Globe size={19} aria-hidden="true" />
+            <span>Atlas</span>
           </button>
           <button
+            type="button"
             className={`mobile-nav-link ${activeTab === 'trips' ? 'active' : ''}`}
+            aria-current={activeTab === 'trips' ? 'page' : undefined}
             onClick={() => handleTabSelect('trips')}
           >
-            <ClipboardList size={20} />
+            <ClipboardList size={19} aria-hidden="true" />
             <span>Trips</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-nav-link ${activeTab === 'locations' ? 'active' : ''}`}
+            aria-current={activeTab === 'locations' ? 'page' : undefined}
+            onClick={() => { handleTabSelect('locations'); setSelectedLocation(null); handleFolderSelect(null); }}
+          >
+            <MapPin size={19} aria-hidden="true" />
+            <span>Locations</span>
           </button>
           <div
             className="mobile-profile-container"
@@ -1511,27 +2031,30 @@ export default function App() {
           >
             <button
               type="button"
-              className={`mobile-nav-link ${mobileMenuOpen ? 'active' : ''}`}
+              className={`mobile-nav-link ${mobileMenuOpen || activeTab === 'collections' || activeTab === 'settings' ? 'active' : ''}`}
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
               style={{ position: 'relative' }}
             >
               {user.profilePicture ? (
                 <img src={user.profilePicture} alt="Avatar" style={{ width: '20px', height: '20px', borderRadius: '50%', objectFit: 'cover' }} />
               ) : (
-                <User size={20} />
+                <User size={19} aria-hidden="true" />
               )}
               <span>Profile</span>
               {pendingCount > 0 ? (
-                <div style={{ position: 'absolute', top: '4px', right: '16px', width: '8px', height: '8px', background: 'red', borderRadius: '50%' }} />
+                <div style={{ position: 'absolute', top: '4px', right: '14px', width: '8px', height: '8px', background: 'red', borderRadius: '50%' }} />
               ) : isFeedbackHighlighted ? (
-                <div style={{ position: 'absolute', top: '4px', right: '16px', width: '7px', height: '7px', background: 'var(--accent-primary)', borderRadius: '50%' }} />
+                <div style={{ position: 'absolute', top: '4px', right: '14px', width: '7px', height: '7px', background: 'var(--accent-primary)', borderRadius: '50%' }} />
               ) : null}
             </button>
 
             {mobileMenuOpen && (
               <div className="mobile-user-dropdown" style={{
-                position: 'absolute', bottom: '60px', right: '10px', background: 'var(--bg-surface)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)', padding: '8px 0', minWidth: '180px', zIndex: 9999, boxShadow: '0 -10px 30px rgba(0,0,0,0.5)'
+                position: 'absolute', bottom: '60px', right: '10px', background: 'var(--bg-surface)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)', padding: '8px 0', minWidth: '195px', zIndex: 9999, boxShadow: '0 -10px 30px rgba(0,0,0,0.5)'
               }} onClick={(e) => e.stopPropagation()}>
+                <button type="button" onClick={() => { handleTabSelect('collections'); setSelectedCol(null); setMobileMenuOpen(false); }} style={{ width: '100%', padding: '12px 16px', background: 'transparent', border: 'none', color: 'var(--text-primary)', textAlign: 'left', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Compass size={16} /> Collections
+                </button>
                 <button type="button" onClick={() => { handleTabSelect('settings'); setMobileMenuOpen(false); }} style={{ width: '100%', padding: '12px 16px', background: 'transparent', border: 'none', color: 'var(--text-primary)', textAlign: 'left', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <Settings size={16} /> Settings
                 </button>

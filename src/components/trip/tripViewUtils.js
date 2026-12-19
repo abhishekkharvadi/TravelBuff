@@ -552,7 +552,7 @@ export const resolveTripCoverPhoto = ({
 }) => {
   const fallbackGradient = getTripCoverFallbackGradient(trip);
   if (!trip) {
-    return { url: null, position: 'center', source: 'gradient', fallbackGradient };
+    return { url: null, images: [], position: 'center', source: 'gradient', fallbackGradient };
   }
   const notesObj = safeParseNotes(trip.notes);
   const position = ['top', 'center', 'bottom'].includes(notesObj.coverPosition)
@@ -561,15 +561,16 @@ export const resolveTripCoverPhoto = ({
 
   const customUrl = formatPhotoUrl(notesObj.coverImage);
   if (customUrl) {
-    return { url: customUrl, position, source: 'custom', fallbackGradient };
+    return { url: customUrl, images: [customUrl], position, source: 'custom', fallbackGradient };
   }
 
   const candidates = collectTripCandidatePhotos({ trip, itineraries, locations, places, photos });
   if (candidates.length > 0) {
-    return { url: candidates[0].url, position, source: 'auto', fallbackGradient };
+    const images = candidates.map((c) => c.url).filter(Boolean).slice(0, 8);
+    return { url: images[0] || null, images, position, source: 'auto', fallbackGradient };
   }
 
-  return { url: null, position, source: 'gradient', fallbackGradient };
+  return { url: null, images: [], position, source: 'gradient', fallbackGradient };
 };
 
 /**

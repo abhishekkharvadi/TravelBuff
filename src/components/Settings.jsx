@@ -3,10 +3,13 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, queueSyncAction, generateUUID, clearLocalDb, populateLocalDb } from '../clientDb.js';
 import { Plus, Trash2, Tag, Compass, Folder, Settings, Server, Key, DollarSign, X, RefreshCw, Sparkles, Check, MoreVertical, Clock, Users, Home, MapPin, Search, User, Edit2, ChevronDown, Archive, Map as MapIcon, Copy, Sliders, ShieldCheck, LogOut, AlertTriangle, Link, Unlink, Mail, Bell, MessageSquarePlus, Send, Info } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
+import { getWeatherPrefs, setWeatherPrefs } from '../utils/weatherCache.js';
 import MapView from './MapView.jsx';
 import ImmichLocationImportModal from './ImmichLocationImportModal.jsx';
 import GlobalTravelFootprintModal from './GlobalTravelFootprintModal.jsx';
 import { resetGoogleMapsAuthFailure } from '../utils/googleMapsLoader.js';
+import { AUTO_FAST_MODELS, FAST_MODEL_PRESETS } from '../utils/travelGuardrail.js';
+import { TIER_PROFILES, assessManualModelStatus, getStaticTierPreview, resolveEffectiveModelMode, resolveEffectiveTier } from '../utils/aiModelRouter.js';
 import { 
   DATE_FORMAT_OPTIONS, 
   TIME_FORMAT_OPTIONS, 
@@ -1297,6 +1300,10 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [baseCurrency, setBaseCurrency] = useState('USD');
   const [dateFormat, setDateFormat] = useState(() => getSavedDateFormat());
   const [timeFormat, setTimeFormat] = useState(() => getSavedTimeFormat());
+  const [defaultLandingPage, setDefaultLandingPage] = useState(() => localStorage.getItem('tb_default_landing_page') || 'home');
+  const [weatherEnabled, setWeatherEnabled] = useState(() => getWeatherPrefs().enabled);
+  const [tempUnit, setTempUnit] = useState(() => getWeatherPrefs().unit);
+  const [atlasIncludeOwnTracks, setAtlasIncludeOwnTracks] = useState(() => localStorage.getItem('tb_atlas_include_owntracks') === '1');
   const [showFootprintModal, setShowFootprintModal] = useState(false);
   const [footprintData, setFootprintData] = useState(null);
   const [loadingFootprint, setLoadingFootprint] = useState(false);
@@ -1331,7 +1338,13 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [aiProvider, setAiProvider] = useState('Gemini');
   const [aiApiKey, setAiApiKey] = useState('');
   const [aiEndpointUrl, setAiEndpointUrl] = useState('');
-  const [aiModel, setAiModel] = useState('gemini-1.5-pro');
+  const [aiModel, setAiModel] = useState('gemini-2.5-pro');
+  const [aiFastModel, setAiFastModel] = useState('auto');
+  const [aiModelMode, setAiModelMode] = useState('auto'); // 'auto' | 'manual'
+  const [aiTierPreference, setAiTierPreference] = useState('balanced'); // 'balanced' | 'ultra_fast' | 'economy' | 'quality'
+  const [aiMapsGrounding, setAiMapsGrounding] = useState(false); // Opt-in Gemini native googleMaps grounding (Paid Tier)
+  const [aiDiscovery, setAiDiscovery] = useState(null);
+  const [discoveringModels, setDiscoveringModels] = useState(false);
   const [firecrawlKey, setFirecrawlKey] = useState('');
   const [googleMapsApiKey, setGoogleMapsApiKey] = useState('');
   const [immichEnabled, setImmichEnabled] = useState(true);
@@ -1435,7 +1448,7 @@ export default function SettingsComponent({ token, userId, username, displayName
     { id: 'section-telemetry', tab: 'system', title: 'Privacy & Telemetry', icon: '🛡️', desc: 'Anonymous usage statistics and privacy controls' },
     { id: 'section-logs', tab: 'system', title: 'External API Usage Logs', icon: '📊', desc: '6-month call volume history for Google Maps, OSM & AI' },
     { id: 'section-maintenance', tab: 'system', title: 'Database Maintenance & Reset', icon: '⚠️', desc: 'Wipe local storage and database reset actions' },
-    { id: 'section-help', tab: 'system', title: 'Help, Feedback & Guided Onboarding', icon: '💡', desc: 'Send feedback/bug reports, restart guided UI tour, checklist & What\'s New in v7.9.0' }
+    { id: 'section-help', tab: 'system', title: 'Help, Feedback & Guided Onboarding', icon: '💡', desc: `Send feedback/bug reports, restart guided UI tour, checklist & What's New in ${APP_VERSION}` }
   ], []);
 
   const searchResults = useMemo(() => {
@@ -2090,6 +2103,25 @@ export default function SettingsComponent({ token, userId, username, displayName
             setTimeFormat(data.config.time_format);
             setAppTimeFormat(data.config.time_format);
           }
+          if (data.config.default_landing_page) {
+            setDefaultLandingPage(data.config.default_landing_page);
+            localStorage.setItem('tb_default_landing_page', data.config.default_landing_page);
+          }
+          if (data.config.weather_enabled !== undefined && data.config.weather_enabled !== null) {
+            const wxOn = data.config.weather_enabled !== 0;
+            setWeatherEnabled(wxOn);
+            setWeatherPrefs({ enabled: wxOn });
+          }
+          if (data.config.temp_unit) {
+            const u = data.config.temp_unit === 'F' ? 'F' : 'C';
+            setTempUnit(u);
+            setWeatherPrefs({ unit: u });
+          }
+          if (data.config.atlas_include_owntracks !== undefined && data.config.atlas_include_owntracks !== null) {
+            const otOn = Boolean(data.config.atlas_include_owntracks);
+            setAtlasIncludeOwnTracks(otOn);
+            localStorage.setItem('tb_atlas_include_owntracks', otOn ? '1' : '0');
+          }
           setOwnTracksKey(data.config.owntracks_key || '');
           setOwnTracksBaseUrl(data.config.owntracks_base_url || '');
           setOwnTracksMode(data.config.owntracks_mode || 'webhook');
@@ -2105,7 +2137,32 @@ export default function SettingsComponent({ token, userId, username, displayName
               setAiProvider(aiOpts.provider || 'Gemini');
               setAiApiKey(aiOpts.apiKey || '');
               setAiEndpointUrl(aiOpts.endpointUrl || '');
-              setAiModel(aiOpts.model || 'gemini-1.5-pro');
+              setAiModel(aiOpts.model || 'gemini-2.5-pro');
+              setAiFastModel(aiOpts.fastModel || 'auto');
+              setAiModelMode(resolveEffectiveModelMode(aiOpts));
+              setAiTierPreference(aiOpts.tierPreference || 'balanced');
+              setAiMapsGrounding(aiOpts.mapsGrounding === true);
+              if (aiOpts.discoveredCatalog && aiOpts.discoveredCatalog.selectedTiers && aiOpts.discoveredCatalog.provider === (aiOpts.provider || 'Gemini')) {
+                const cat = aiOpts.discoveredCatalog;
+                const pref = aiOpts.tierPreference || 'balanced';
+                const sel = cat.selectedTiers;
+                setAiDiscovery({
+                  ok: true,
+                  provider: cat.provider,
+                  availableModelsCount: Array.isArray(cat.availableModels) ? cat.availableModels.length : 0,
+                  availableModels: Array.isArray(cat.availableModels) ? cat.availableModels : [],
+                  installedModels: cat.ollamaTiers?.installedModels || [],
+                  selectedTiers: sel,
+                  resolvedTiers: {
+                    lite: sel.lite || null,
+                    flash: sel[resolveEffectiveTier('flash', pref)] || sel.lite || sel.flash || null,
+                    reasoning: sel[resolveEffectiveTier('reasoning', pref)] || sel.flash || sel.reasoning || null
+                  },
+                  fetchedAt: cat.fetchedAt || null,
+                  nextRefreshAt: cat.nextRefreshAt || null,
+                  source: 'persisted'
+                });
+              }
               setFirecrawlKey(aiOpts.firecrawlKey || '');
               setAiEnabled(aiOpts.aiEnabled !== undefined ? aiOpts.aiEnabled : true);
               setImmichEnabled(aiOpts.immichEnabled !== undefined ? aiOpts.immichEnabled : true);
@@ -2244,6 +2301,10 @@ export default function SettingsComponent({ token, userId, username, displayName
         owntracks_base_url: fieldsToUpdate.owntracks_base_url !== undefined ? fieldsToUpdate.owntracks_base_url : current.owntracks_base_url || '',
         date_format: fieldsToUpdate.date_format !== undefined ? fieldsToUpdate.date_format : current.date_format || 'YYYY-MM-DD',
         time_format: fieldsToUpdate.time_format !== undefined ? fieldsToUpdate.time_format : current.time_format || '24h',
+        default_landing_page: fieldsToUpdate.default_landing_page !== undefined ? fieldsToUpdate.default_landing_page : current.default_landing_page || 'home',
+        atlas_include_owntracks: fieldsToUpdate.atlas_include_owntracks !== undefined ? (fieldsToUpdate.atlas_include_owntracks ? 1 : 0) : (current.atlas_include_owntracks ?? 0),
+        weather_enabled: fieldsToUpdate.weather_enabled !== undefined ? (fieldsToUpdate.weather_enabled ? 1 : 0) : (current.weather_enabled ?? 1),
+        temp_unit: fieldsToUpdate.temp_unit !== undefined ? fieldsToUpdate.temp_unit : (current.temp_unit || 'C'),
         ai_settings: current.ai_settings || '{}'
       };
 
@@ -2257,6 +2318,10 @@ export default function SettingsComponent({ token, userId, username, displayName
       if (fieldsToUpdate.ai_apiKey !== undefined) aiOpts.apiKey = fieldsToUpdate.ai_apiKey;
       if (fieldsToUpdate.ai_endpointUrl !== undefined) aiOpts.endpointUrl = fieldsToUpdate.ai_endpointUrl;
       if (fieldsToUpdate.ai_model !== undefined) aiOpts.model = fieldsToUpdate.ai_model;
+      if (fieldsToUpdate.ai_fastModel !== undefined) aiOpts.fastModel = fieldsToUpdate.ai_fastModel;
+      if (fieldsToUpdate.ai_modelMode !== undefined) aiOpts.modelMode = fieldsToUpdate.ai_modelMode;
+      if (fieldsToUpdate.ai_tierPreference !== undefined) aiOpts.tierPreference = fieldsToUpdate.ai_tierPreference;
+      if (fieldsToUpdate.ai_mapsGrounding !== undefined) aiOpts.mapsGrounding = fieldsToUpdate.ai_mapsGrounding;
       if (fieldsToUpdate.ai_firecrawlKey !== undefined) aiOpts.firecrawlKey = fieldsToUpdate.ai_firecrawlKey;
       if (fieldsToUpdate.ai_enabled !== undefined) aiOpts.aiEnabled = fieldsToUpdate.ai_enabled;
       if (fieldsToUpdate.immich_enabled !== undefined) aiOpts.immichEnabled = fieldsToUpdate.immich_enabled;
@@ -2275,6 +2340,33 @@ export default function SettingsComponent({ token, userId, username, displayName
     } catch (err) {
       console.error('Failed to save config:', err);
       return false;
+    }
+  };
+
+  const handleDiscoverAiModels = async (overrides = {}) => {
+    setDiscoveringModels(true);
+    try {
+      const res = await fetch('/api/ai/discover-models', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          provider: overrides.provider ?? aiProvider,
+          apiKey: overrides.apiKey ?? aiApiKey,
+          endpointUrl: overrides.endpointUrl ?? aiEndpointUrl,
+          tierPreference: overrides.tierPreference ?? aiTierPreference,
+          model: overrides.model ?? aiModel,
+          forceRefresh: overrides.forceRefresh !== undefined ? overrides.forceRefresh : true
+        })
+      });
+      const data = await res.json();
+      setAiDiscovery(data);
+    } catch (err) {
+      setAiDiscovery({ ok: false, error: err.message || 'Could not reach provider model list.' });
+    } finally {
+      setDiscoveringModels(false);
     }
   };
 
@@ -2903,6 +2995,92 @@ export default function SettingsComponent({ token, userId, username, displayName
               </div>
             </div>
 
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginTop: '16px' }}>
+              <div className="form-group" style={{ margin: 0 }}>
+                <label>Default Landing Page</label>
+                <select
+                  className="form-control"
+                  value={defaultLandingPage}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDefaultLandingPage(val);
+                    localStorage.setItem('tb_default_landing_page', val);
+                    handleSaveField('general', { default_landing_page: val });
+                  }}
+                >
+                  <option value="home">Home (Command Center)</option>
+                  <option value="trips">Trips</option>
+                  <option value="locations">Locations Library</option>
+                  <option value="atlas">World Atlas</option>
+                </select>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Page shown first when opening TravelBuff
+                </span>
+              </div>
+
+              <div className="form-group" style={{ margin: 0 }}>
+                <label>Temperature Unit</label>
+                <select
+                  className="form-control"
+                  value={tempUnit}
+                  onChange={(e) => {
+                    const val = e.target.value === 'F' ? 'F' : 'C';
+                    setTempUnit(val);
+                    setWeatherPrefs({ unit: val });
+                    handleSaveField('general', { temp_unit: val });
+                  }}
+                >
+                  <option value="C">Celsius (°C)</option>
+                  <option value="F">Fahrenheit (°F)</option>
+                </select>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
+                  Used for Open-Meteo weather in Home, Itineraries &amp; Trip Mode
+                </span>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '16px', paddingTop: '14px', borderTop: '1px solid var(--border-glass)' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', margin: 0 }}>
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.86rem' }}>Show Weather Forecasts (Open-Meteo)</strong>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Free zero-API-key forecasts &amp; 5-year seasonal averages on Home, Itineraries, and offline Trip Mode
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={weatherEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setWeatherEnabled(checked);
+                    setWeatherPrefs({ enabled: checked });
+                    handleSaveField('general', { weather_enabled: checked ? 1 : 0 });
+                  }}
+                  style={{ width: '18px', height: '18px', accentColor: 'var(--accent-primary)', flexShrink: 0 }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', margin: 0 }}>
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.86rem' }}>Include OwnTracks GPS in World Atlas</strong>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Automatically detect visited countries from your logged OwnTracks GPS points
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={atlasIncludeOwnTracks}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAtlasIncludeOwnTracks(checked);
+                    localStorage.setItem('tb_atlas_include_owntracks', checked ? '1' : '0');
+                    handleSaveField('general', { atlas_include_owntracks: checked ? 1 : 0 });
+                  }}
+                  style={{ width: '18px', height: '18px', accentColor: 'var(--accent-primary)', flexShrink: 0 }}
+                />
+              </label>
+            </div>
+
             {typeof window !== 'undefined' && 
               (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent) || 
                (navigator.userAgent.includes('Mac') && 'ontouchend' in document)) && (
@@ -3370,7 +3548,13 @@ export default function SettingsComponent({ token, userId, username, displayName
                   onChange={(e) => {
                     const val = e.target.value;
                     setAiProvider(val);
-                    handleSaveField('ai', { ai_provider: val });
+                    setAiDiscovery(null);
+                    const updates = { ai_provider: val };
+                    if (aiFastModel && aiFastModel !== 'auto' && aiFastModel !== 'disabled') {
+                      setAiFastModel('auto');
+                      updates.ai_fastModel = 'auto';
+                    }
+                    handleSaveField('ai', updates);
                   }}
                 >
                   <option value="OpenAI">OpenAI</option>
@@ -3421,19 +3605,363 @@ export default function SettingsComponent({ token, userId, username, displayName
                 </div>
               )}
 
-              {(() => {
-                const standardModels = {
-                  Gemini: ['gemini-3.5-flash', 'gemini-3.1-pro-preview', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-flash-latest', 'gemini-pro-latest'],
-                  OpenAI: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-                  Claude: ['claude-3-5-sonnet-20240620', 'claude-3-opus-20240229', 'claude-3-haiku-20240307'],
+              {/* Model Selection Mode: Auto (Smart Tiered Routing) vs Manual Override */}
+              <div className="form-group" style={{ marginTop: '14px' }}>
+                <label>Model Selection Mode</label>
+                <div
+                  role="radiogroup"
+                  aria-label="AI Model Selection Mode"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: '6px',
+                    padding: '4px',
+                    borderRadius: '10px',
+                    background: 'var(--bg-app)',
+                    border: '1px solid var(--border-glass)'
+                  }}
+                >
+                  <button
+                    type="button"
+                    id="ai-mode-auto-btn"
+                    role="radio"
+                    aria-checked={aiModelMode === 'auto'}
+                    onClick={() => {
+                      setAiModelMode('auto');
+                      handleSaveField('ai', { ai_modelMode: 'auto' });
+                    }}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '7px',
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      background: aiModelMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
+                      color: aiModelMode === 'auto' ? '#ffffff' : 'var(--text-secondary)',
+                      transition: 'all 0.15s ease'
+                    }}
+                  >
+                    Auto (Recommended)
+                  </button>
+                  <button
+                    type="button"
+                    id="ai-mode-manual-btn"
+                    role="radio"
+                    aria-checked={aiModelMode === 'manual'}
+                    onClick={() => {
+                      setAiModelMode('manual');
+                      handleSaveField('ai', { ai_modelMode: 'manual' });
+                    }}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '7px',
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      background: aiModelMode === 'manual' ? 'var(--accent-primary)' : 'transparent',
+                      color: aiModelMode === 'manual' ? '#ffffff' : 'var(--text-secondary)',
+                      transition: 'all 0.15s ease'
+                    }}
+                  >
+                    Manual (Pin Models)
+                  </button>
+                </div>
+              </div>
+
+              {aiModelMode === 'auto' ? (() => {
+                const isLocalProvider = aiProvider === 'Ollama' || aiProvider === 'Local AI';
+                const safeFallbackForPreview =
+                  isLocalProvider && /^(gemini-|gpt-|claude-)/i.test(String(aiModel || '').trim())
+                    ? ''
+                    : aiModel;
+                const staticPreview = getStaticTierPreview(aiProvider, aiTierPreference, safeFallbackForPreview);
+                const liveTiers =
+                  aiDiscovery?.provider === aiProvider && aiDiscovery?.selectedTiers
+                    ? {
+                        lite: aiDiscovery.selectedTiers.lite || staticPreview.lite,
+                        flash:
+                          aiDiscovery.selectedTiers[resolveEffectiveTier('flash', aiTierPreference)] ||
+                          aiDiscovery.resolvedTiers?.flash ||
+                          staticPreview.flash,
+                        reasoning:
+                          aiDiscovery.selectedTiers[resolveEffectiveTier('reasoning', aiTierPreference)] ||
+                          aiDiscovery.resolvedTiers?.reasoning ||
+                          staticPreview.reasoning
+                      }
+                    : aiDiscovery?.provider === aiProvider && aiDiscovery?.resolvedTiers
+                      ? aiDiscovery.resolvedTiers
+                      : staticPreview;
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label style={{ display: 'block', marginBottom: '6px' }}>Routing Profile (Speed vs. Depth)</label>
+                      <div
+                        id="ai-tier-profile-grid"
+                        role="radiogroup"
+                        aria-label="AI Routing Profile"
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                          gap: '8px'
+                        }}
+                      >
+                        {TIER_PROFILES.map((p) => {
+                          const isSelected = aiTierPreference === p.id;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              id={`ai-tier-card-${p.id}`}
+                              role="radio"
+                              aria-checked={isSelected}
+                              onClick={() => {
+                                setAiTierPreference(p.id);
+                                handleSaveField('ai', { ai_tierPreference: p.id });
+                                if (aiDiscovery?.ok && aiDiscovery?.provider === aiProvider) {
+                                  handleDiscoverAiModels({ tierPreference: p.id, forceRefresh: false });
+                                }
+                              }}
+                              style={{
+                                textAlign: 'left',
+                                padding: '10px 12px',
+                                borderRadius: '10px',
+                                cursor: 'pointer',
+                                border: isSelected
+                                  ? '1.5px solid var(--accent-primary)'
+                                  : '1px solid var(--border-glass)',
+                                background: isSelected
+                                  ? 'rgba(139, 92, 246, 0.12)'
+                                  : 'var(--bg-app)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '4px',
+                                transition: 'border-color 0.15s ease, background 0.15s ease'
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap', width: '100%' }}>
+                                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                                  {p.label}
+                                </span>
+                                {p.speedHint && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.68rem',
+                                      fontWeight: 600,
+                                      padding: '2px 7px',
+                                      borderRadius: '999px',
+                                      background: isSelected ? 'var(--accent-primary)' : 'var(--bg-surface)',
+                                      color: isSelected ? '#ffffff' : 'var(--text-secondary)',
+                                      border: isSelected ? 'none' : '1px solid var(--border-glass)',
+                                      whiteSpace: 'nowrap'
+                                    }}
+                                  >
+                                    {p.speedHint}
+                                  </span>
+                                )}
+                              </div>
+                              <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                                {p.desc}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div
+                      id="ai-resolved-tiers-box"
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: '10px',
+                        background: 'var(--bg-app)',
+                        border: '1px solid var(--border-glass)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '0.76rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)' }}>
+                          Active Model Routing
+                        </span>
+                        <button
+                          type="button"
+                          id="ai-discover-models-btn"
+                          className="btn btn-secondary"
+                          disabled={discoveringModels}
+                          onClick={() => handleDiscoverAiModels()}
+                          style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                        >
+                          <RefreshCw size={12} className={discoveringModels ? 'spin' : ''} aria-hidden="true" />
+                          <span>{discoveringModels ? 'Detecting...' : (isLocalProvider ? 'Detect Installed Models' : 'Test & Detect Models')}</span>
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '8px' }}>
+                        {[
+                          { label: 'Guardrail (Ambiguous)', value: liveTiers?.lite || (isLocalProvider ? 'Detect or set Manual' : 'Auto') },
+                          { label: 'Q&A · Discovery · Imports', value: liveTiers?.flash || (isLocalProvider ? 'Detect or set Manual' : 'Auto') },
+                          { label: 'Trip Creation', value: liveTiers?.reasoning || (isLocalProvider ? 'Detect or set Manual' : 'Auto') }
+                        ].map((row) => (
+                          <div
+                            key={row.label}
+                            style={{
+                              padding: '7px 9px',
+                              borderRadius: '8px',
+                              background: 'var(--bg-surface)',
+                              border: '1px solid var(--border-glass)',
+                              minWidth: 0
+                            }}
+                          >
+                            <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', marginBottom: '2px' }}>{row.label}</div>
+                            <div
+                              title={row.value}
+                              style={{
+                                fontSize: '0.76rem',
+                                fontWeight: 600,
+                                color: 'var(--text-primary)',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis'
+                              }}
+                            >
+                              {row.value}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {aiDiscovery && (
+                        <div style={{ fontSize: '0.75rem', color: aiDiscovery.ok ? 'var(--success)' : 'var(--warning, #f59e0b)' }}>
+                          {aiDiscovery.ok
+                            ? (() => {
+                                const syncDate = aiDiscovery.fetchedAt ? formatAppDate(new Date(aiDiscovery.fetchedAt).toISOString().slice(0, 10)) : null;
+                                const nextDate = aiDiscovery.nextRefreshAt ? formatAppDate(new Date(aiDiscovery.nextRefreshAt).toISOString().slice(0, 10)) : null;
+                                const scheduleNote = syncDate && nextDate ? ` · Checked ${syncDate} · Next 15-day check ${nextDate}` : ' · Locked in for 15 days';
+                                return `✓ Pre-decided with ${aiProvider} · ${aiDiscovery.availableModelsCount} model${aiDiscovery.availableModelsCount === 1 ? '' : 's'} detected${scheduleNote}`;
+                              })()
+                            : `Using safe fallback defaults (${aiDiscovery.error || 'could not query model list'})`}
+                        </div>
+                      )}
+
+                      <details
+                        id="ai-auto-rules-details"
+                        style={{
+                          marginTop: '4px',
+                          paddingTop: '8px',
+                          borderTop: '1px solid var(--border-glass)',
+                          fontSize: '0.77rem',
+                          color: 'var(--text-secondary)'
+                        }}
+                      >
+                        <summary
+                          style={{
+                            cursor: 'pointer',
+                            fontWeight: 600,
+                            color: 'var(--text-primary)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            listStyle: 'none'
+                          }}
+                        >
+                          <Info size={13} style={{ color: 'var(--accent-primary-hover)', flexShrink: 0 }} aria-hidden="true" />
+                          <span>How Auto Mode Works (Routing & Failover Rules)</span>
+                        </summary>
+                        <ul style={{ margin: '8px 0 6px', paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '5px', lineHeight: 1.45 }}>
+                          <li>
+                            <strong>Task-to-Tier Routing:</strong>{' '}
+                            {aiTierPreference === 'ultra_fast'
+                              ? 'Latest Lite (minimal thinking) handles every Home query, guide import, and trip creation for maximum speed (~1–2s) and lowest API cost.'
+                              : aiTierPreference === 'economy'
+                                ? 'Latest Lite screens ambiguous Home queries; Latest Flash (minimal thinking) handles Q&A, news, discovery, guide imports, and trip creation.'
+                                : aiTierPreference === 'quality'
+                                  ? 'Latest Lite screens ambiguous Home queries; Latest Flash (minimal thinking) handles Q&A & imports; Latest Flagship / Reasoning (capped thinking) handles multi-day trip creation.'
+                                  : 'Latest Lite (minimal thinking) handles ambiguous guardrails, Q&A, place discovery, news & guide imports (~1–3s); Latest Flash (minimal thinking) handles multi-day trip creation (~3–8s). Obvious tech/off-topic queries block locally at 0ms/$0.'}
+                          </li>
+                          <li>
+                            <strong>15-Day Pre-Decided Model Lock-In:</strong> Discovers your provider&apos;s active chat models once, pre-decides the latest model for each tier, and locks them in SQLite for 15 days (surviving restarts with zero per-query discovery). Every 15 days, TravelBuff checks for newer models automatically—replacing old models if newer ones appear, or keeping your current models unchanged if none are found.
+                          </li>
+                          <li>
+                            <strong>Minimal Thinking &amp; Smart Failover:</strong> Requests minimal thinking automatically across Gemini, OpenAI, Claude, and Ollama (self-learning per model if a model requires LOW). Every query runs only the single pre-decided model when healthy; only on timeout, 429/503 spikes, or 404 retirement does Auto fail over across healthy backup tiers. Retired 404 models are skipped without wasting a retry slot, trigger an immediate catalog refresh, and failed models cool down for 10 minutes.
+                          </li>
+                          <li>
+                            <strong>Fail-Fast & Control:</strong> Invalid API keys (401) fail immediately without retrying, and you can switch to Manual (Pin Models) anytime.
+                          </li>
+                          <li>
+                            <strong>Month-over-Month Usage Visibility:</strong> Every upstream AI call is logged by tier (Lite, Fast, Reasoning) in{' '}
+                            <button
+                              type="button"
+                              id="ai-jump-usage-logs-btn"
+                              onClick={() => jumpToSection('section-logs', 'system')}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                padding: 0,
+                                color: 'var(--accent-primary-hover)',
+                                fontWeight: 600,
+                                textDecoration: 'underline',
+                                cursor: 'pointer',
+                                fontSize: 'inherit'
+                              }}
+                            >
+                              External API Usage Logs (Past 6 Months) →
+                            </button>
+                          </li>
+                        </ul>
+                      </details>
+                    </div>
+                  </div>
+                );
+              })() : (() => {
+                const isLocalProvider = aiProvider === 'Ollama' || aiProvider === 'Local AI';
+                const discoveredCloudModels =
+                  aiDiscovery?.ok && aiDiscovery?.provider === aiProvider && Array.isArray(aiDiscovery?.availableModels)
+                    ? aiDiscovery.availableModels
+                    : [];
+                const discoveredLocalModels =
+                  aiDiscovery?.ok && aiDiscovery?.provider === aiProvider && Array.isArray(aiDiscovery?.installedModels)
+                    ? aiDiscovery.installedModels.map((m) => m.name)
+                    : [];
+                const discoveredNames = isLocalProvider ? discoveredLocalModels : discoveredCloudModels;
+                const baseStandardModels = {
+                  Gemini: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-flash-latest', 'gemini-pro-latest'],
+                  OpenAI: ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4o', 'gpt-4o-mini'],
+                  Claude: ['claude-sonnet-4-5', 'claude-3-7-sonnet-latest', 'claude-3-5-sonnet-20240620', 'claude-3-5-haiku-latest'],
                   Ollama: ['llama3', 'mistral', 'phi3', 'gemma'],
                   'Local AI': ['llama3', 'mistral']
                 }[aiProvider] || [];
+                const standardModels = Array.from(new Set([...discoveredNames, ...baseStandardModels]));
 
                 const isCustom = aiModel && !standardModels.includes(aiModel);
+                const manualModelHealth = assessManualModelStatus(aiProvider, aiModel, discoveredNames);
+                const manualFastHealth = assessManualModelStatus(aiProvider, aiFastModel, discoveredNames);
 
                 return (
                   <>
+                    <div style={{ marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        id="ai-discover-models-btn"
+                        className="btn btn-secondary"
+                        disabled={discoveringModels}
+                        onClick={() => handleDiscoverAiModels()}
+                        style={{ width: 'auto', padding: '5px 10px', fontSize: '0.76rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <RefreshCw size={12} className={discoveringModels ? 'spin' : ''} aria-hidden="true" />
+                        <span>{discoveringModels ? 'Detecting...' : (isLocalProvider ? 'Detect Installed Models' : 'Test & Detect Models')}</span>
+                      </button>
+                      {aiDiscovery && aiDiscovery.provider === aiProvider && (
+                        <span style={{ fontSize: '0.75rem', color: aiDiscovery.ok ? 'var(--success)' : 'var(--warning, #f59e0b)' }}>
+                          {aiDiscovery.ok
+                            ? `✓ ${aiDiscovery.availableModelsCount} model${aiDiscovery.availableModelsCount === 1 ? '' : 's'} detected`
+                            : aiDiscovery.error}
+                        </span>
+                      )}
+                    </div>
+
                     <div className="form-group">
                       <label>Model Selector</label>
                       <select
@@ -3470,9 +3998,187 @@ export default function SettingsComponent({ token, userId, username, displayName
                         />
                       </div>
                     )}
+
+                    {manualModelHealth.status !== 'ok' && (
+                      <div
+                        id="ai-manual-model-warning"
+                        role="alert"
+                        style={{
+                          marginBottom: '12px',
+                          padding: '10px 12px',
+                          borderRadius: '8px',
+                          background: 'rgba(245, 158, 11, 0.12)',
+                          border: '1px solid rgba(245, 158, 11, 0.4)',
+                          color: 'var(--text-primary)',
+                          fontSize: '0.78rem',
+                          lineHeight: 1.45,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '7px' }}>
+                          <AlertTriangle size={15} style={{ color: '#f59e0b', flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
+                          <span>{manualModelHealth.message}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            id="ai-warning-switch-auto-btn"
+                            className="btn btn-primary"
+                            onClick={() => {
+                              setAiModelMode('auto');
+                              handleSaveField('ai', { ai_modelMode: 'auto' });
+                            }}
+                            style={{ width: 'auto', padding: '4px 10px', fontSize: '0.74rem' }}
+                          >
+                            Switch to Auto (Recommended)
+                          </button>
+                          {manualModelHealth.suggestedModel && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => {
+                                setAiModel(manualModelHealth.suggestedModel);
+                                handleSaveField('ai', { ai_model: manualModelHealth.suggestedModel });
+                              }}
+                              style={{ width: 'auto', padding: '4px 10px', fontSize: '0.74rem' }}
+                            >
+                              Use {manualModelHealth.suggestedModel}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {(() => {
+                      const fastPresets = Array.from(new Set([...discoveredNames, ...(FAST_MODEL_PRESETS[aiProvider] || [])]));
+                      const autoFastDefault = AUTO_FAST_MODELS[aiProvider] || '';
+                      const isBuiltInFast =
+                        aiFastModel === 'auto' ||
+                        aiFastModel === 'disabled' ||
+                        fastPresets.includes(aiFastModel);
+                      const fastSelectValue = isBuiltInFast ? aiFastModel : 'custom';
+
+                      return (
+                        <>
+                          <div className="form-group" style={{ marginTop: '14px' }}>
+                            <label htmlFor="ai-fast-model-select">Fast / Guardrail Model (Optional)</label>
+                            <select
+                              id="ai-fast-model-select"
+                              className="form-control"
+                              value={fastSelectValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === 'custom') {
+                                  setAiFastModel('');
+                                } else {
+                                  setAiFastModel(val);
+                                  handleSaveField('ai', { ai_fastModel: val });
+                                }
+                              }}
+                            >
+                              <option value="auto">
+                                {autoFastDefault
+                                  ? `Auto (Recommended — ${autoFastDefault})`
+                                  : 'Auto (Local rules only for Ollama/Local AI)'}
+                              </option>
+                              {fastPresets.map((m) => (
+                                <option key={m} value={m}>{m}</option>
+                              ))}
+                              <option value="custom">Custom Fast Model...</option>
+                              <option value="disabled">Disabled (Local rules only)</option>
+                            </select>
+                            <small style={{ display: 'block', marginTop: '6px', color: 'var(--text-muted)', fontSize: '0.78rem', lineHeight: 1.45 }}>
+                              Screens ambiguous Home Search queries before waking your primary thinking model. Clear travel queries and obvious tech or off-topic questions bypass this step automatically.
+                            </small>
+                          </div>
+
+                          {(!isBuiltInFast || aiFastModel === '') && (
+                            <div className="form-group">
+                              <label htmlFor="ai-fast-model-custom">Custom Fast Model Name</label>
+                              <input
+                                id="ai-fast-model-custom"
+                                type="text"
+                                className="form-control"
+                                placeholder={aiProvider === 'Ollama' ? 'e.g. llama3.2:1b or qwen2.5:1.5b' : 'Enter lightweight model identifier'}
+                                value={aiFastModel}
+                                onChange={(e) => setAiFastModel(e.target.value)}
+                                onBlur={(e) => {
+                                  const trimmed = e.target.value.trim();
+                                  const nextVal = trimmed || 'auto';
+                                  setAiFastModel(nextVal);
+                                  handleSaveField('ai', { ai_fastModel: nextVal });
+                                }}
+                              />
+                            </div>
+                          )}
+
+                          {manualFastHealth.status !== 'ok' && (
+                            <div
+                              role="alert"
+                              style={{
+                                marginTop: '6px',
+                                padding: '8px 10px',
+                                borderRadius: '8px',
+                                background: 'rgba(245, 158, 11, 0.1)',
+                                border: '1px solid rgba(245, 158, 11, 0.35)',
+                                fontSize: '0.75rem',
+                                color: 'var(--text-primary)',
+                                display: 'flex',
+                                alignItems: 'flex-start',
+                                gap: '6px'
+                              }}
+                            >
+                              <AlertTriangle size={14} style={{ color: '#f59e0b', flexShrink: 0, marginTop: '1px' }} aria-hidden="true" />
+                              <span>Fast model warning: {manualFastHealth.message}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </>
                 );
               })()}
+
+              {aiProvider === 'Gemini' && (
+                <div
+                  style={{
+                    marginTop: '14px',
+                    padding: '11px 13px',
+                    borderRadius: '10px',
+                    background: 'var(--bg-app)',
+                    border: '1px solid var(--border-glass)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: '12px'
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <label
+                      htmlFor="ai-maps-grounding-toggle"
+                      style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '3px', cursor: 'pointer' }}
+                    >
+                      Google Maps Grounding (Optional · Paid Tier)
+                    </label>
+                    <small style={{ display: 'block', color: 'var(--text-muted)', fontSize: '0.75rem', lineHeight: 1.45 }}>
+                      Off by default so Free Tier stays fast. Enable if you use a billing-enabled Gemini Paid Tier key (includes 5,000 free Maps queries/month) to ground Home Search place discovery in live Google Maps data. Automatically skipped when your own Google Maps API key is active; usage is logged in External API Usage Logs.
+                    </small>
+                  </div>
+                  <input
+                    id="ai-maps-grounding-toggle"
+                    type="checkbox"
+                    checked={aiMapsGrounding}
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setAiMapsGrounding(val);
+                      handleSaveField('ai', { ai_mapsGrounding: val });
+                    }}
+                    style={{ width: '17px', height: '17px', marginTop: '2px', accentColor: 'var(--accent-primary)', cursor: 'pointer', flexShrink: 0 }}
+                  />
+                </div>
+              )}
             </div>
           </div>
 
@@ -5561,7 +6267,19 @@ export default function SettingsComponent({ token, userId, username, displayName
                 const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
                 months.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
               }
-              const apis = ['Google Maps JavaScript', 'Google Maps Directions', 'Google Maps Distance Matrix', 'Google Maps Geocoding', 'Google Maps Places', 'OSRM Routing', 'Wikipedia', 'AI Assistant'];
+              const apis = [
+                'Google Maps JavaScript',
+                'Google Maps Directions',
+                'Google Maps Distance Matrix',
+                'Google Maps Geocoding',
+                'Google Maps Places',
+                'OSRM Routing',
+                'Wikipedia',
+                'AI Assistant',
+                'AI Assistant (Lite)',
+                'AI Assistant (Fast)',
+                'AI Assistant (Reasoning)'
+              ];
               const logs = JSON.parse(localStorage.getItem('api_call_logs') || '{}');
 
               let csvContent = "data:text/csv;charset=utf-8,";
@@ -5615,7 +6333,19 @@ export default function SettingsComponent({ token, userId, username, displayName
                   const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
                   months.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
                 }
-                const apis = ['Google Maps JavaScript', 'Google Maps Directions', 'Google Maps Distance Matrix', 'Google Maps Geocoding', 'Google Maps Places', 'OSRM Routing', 'Wikipedia', 'AI Assistant'];
+                const apis = [
+                'Google Maps JavaScript',
+                'Google Maps Directions',
+                'Google Maps Distance Matrix',
+                'Google Maps Geocoding',
+                'Google Maps Places',
+                'OSRM Routing',
+                'Wikipedia',
+                'AI Assistant',
+                'AI Assistant (Lite)',
+                'AI Assistant (Fast)',
+                'AI Assistant (Reasoning)'
+              ];
                 const logs = JSON.parse(localStorage.getItem('api_call_logs') || '{}');
 
                 return apis.map(api => (

@@ -357,8 +357,43 @@ function checkResponseAuth(res) {
   }
 }
 
+function canonicalStringify(val) {
+  if (val === null || val === undefined) return String(val);
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(canonicalStringify).join(',') + ']';
+  const keys = Object.keys(val).sort();
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalStringify(val[k])).join(',') + '}';
+}
+
+function getChangedRows(localRows, incomingRows, keyFn) {
+  const localMap = new Map();
+  for (const r of localRows) {
+    const k = keyFn(r);
+    if (k !== null && k !== undefined) {
+      localMap.set(String(k), canonicalStringify(r));
+    }
+  }
+  return incomingRows.filter((r) => {
+    const k = keyFn(r);
+    if (k === null || k === undefined) return true;
+    return localMap.get(String(k)) !== canonicalStringify(r);
+  });
+}
+
+let activePopulatePromise = null;
+
 // Helper to fully seed/update local storage from server API
 export async function populateLocalDb(token) {
+  if (activePopulatePromise) {
+    return activePopulatePromise;
+  }
+  activePopulatePromise = runPopulateLocalDb(token).finally(() => {
+    activePopulatePromise = null;
+  });
+  return activePopulatePromise;
+}
+
+async function runPopulateLocalDb(token) {
   const headers = { Authorization: `Bearer ${token}` };
   
   // Dynamic pending IDs resolver to prevent overwriting pending mutations/deletions during populate
@@ -419,45 +454,53 @@ export async function populateLocalDb(token) {
             }
           }
 
-          await db.transaction('rw', [db.entity_tags], async () => {
-            const localRows = await db.entity_tags.toArray();
-            const serverKeys = new Set(
-              (rows || [])
-                .filter(r => r && r.entity_id != null && r.tag_id != null)
-                .map(r => `${r.entity_id}::${r.tag_id}`)
-            );
-            const rowsToPut = (rows || []).filter(r => {
-              if (!r || r.entity_id == null || r.tag_id == null) return false;
-              return !pendingDeleteEntityTagKeys.has(`${r.entity_id}::${r.tag_id}`);
-            });
-            const keysToDelete = localRows
+          const localRows = await db.entity_tags.toArray();
+          const serverKeys = new Set(
+            (rows || [])
               .filter(r => r && r.entity_id != null && r.tag_id != null)
-              .filter(r => {
-                const pairKey = `${r.entity_id}::${r.tag_id}`;
-                return !serverKeys.has(pairKey) && !pendingEntityTagKeys.has(pairKey);
-              })
-              .map(r => [r.entity_id, r.tag_id]);
-
-            if (rowsToPut.length > 0) {
-              await db.entity_tags.bulkPut(rowsToPut);
-            }
-            if (keysToDelete.length > 0) {
-              await db.entity_tags.bulkDelete(keysToDelete);
-            }
+              .map(r => `${r.entity_id}::${r.tag_id}`)
+          );
+          const rowsToPut = (rows || []).filter(r => {
+            if (!r || r.entity_id == null || r.tag_id == null) return false;
+            return !pendingDeleteEntityTagKeys.has(`${r.entity_id}::${r.tag_id}`);
           });
+          const keysToDelete = localRows
+            .filter(r => r && r.entity_id != null && r.tag_id != null)
+            .filter(r => {
+              const pairKey = `${r.entity_id}::${r.tag_id}`;
+              return !serverKeys.has(pairKey) && !pendingEntityTagKeys.has(pairKey);
+            })
+            .map(r => [r.entity_id, r.tag_id]);
+          const changedRows = getChangedRows(localRows, rowsToPut, r => `${r.entity_id}::${r.tag_id}`);
+
+          if (changedRows.length > 0 || keysToDelete.length > 0) {
+            await db.transaction('rw', [db.entity_tags], async () => {
+              if (changedRows.length > 0) {
+                await db.entity_tags.bulkPut(changedRows);
+              }
+              if (keysToDelete.length > 0) {
+                await db.entity_tags.bulkDelete(keysToDelete);
+              }
+            });
+          }
         } else {
-          // Atomic non-destructive update: put updated rows first, delete missing rows second
-          await db.transaction('rw', [db[item.table]], async () => {
-            const localRows = await db[item.table].toArray();
-            const serverIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-            const idsToDelete = localRows.map(r => r.id).filter(id => id !== undefined && id !== null && !serverIds.has(id.toString()) && !pendingIds.has(id.toString()));
-            const rowsToPut = rows.filter(r => r.id === undefined || r.id === null || (!pendingIds.has(r.id.toString()) && !pendingDeleteIds.has(r.id.toString())));
+          // Atomic non-destructive diff-gated update: skip write transactions when local data already matches server
+          const localRows = await db[item.table].toArray();
+          const serverIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+          const idsToDelete = localRows.map(r => r.id).filter(id => id !== undefined && id !== null && !serverIds.has(id.toString()) && !pendingIds.has(id.toString()));
+          const rowsToPut = rows.filter(r => r.id === undefined || r.id === null || (!pendingIds.has(r.id.toString()) && !pendingDeleteIds.has(r.id.toString())));
+          const changedRows = getChangedRows(localRows, rowsToPut, r => r.id);
 
-            await db[item.table].bulkPut(rowsToPut);
-            if (idsToDelete.length > 0) {
-              await db[item.table].bulkDelete(idsToDelete);
-            }
-          });
+          if (changedRows.length > 0 || idsToDelete.length > 0) {
+            await db.transaction('rw', [db[item.table]], async () => {
+              if (changedRows.length > 0) {
+                await db[item.table].bulkPut(changedRows);
+              }
+              if (idsToDelete.length > 0) {
+                await db[item.table].bulkDelete(idsToDelete);
+              }
+            });
+          }
         }
       }
     } catch (err) {
@@ -481,17 +524,22 @@ export async function populateLocalDb(token) {
       if (itinRes.ok) {
         const rows = await itinRes.json();
         const { pendingIds, pendingDeleteIds } = await getFreshPendingSets();
-        await db.transaction('rw', [db.itinerary_items], async () => {
-          const localItinRows = (await db.itinerary_items.toArray()).filter(i => String(i.trip_id) === String(t.id));
-          const serverItinIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-          const itinIdsToDelete = localItinRows.map(r => r.id).filter(id => id && !serverItinIds.has(id.toString()) && !pendingIds.has(id.toString()));
-          const itinRowsToPut = rows.filter(r => r.id && !pendingIds.has(r.id.toString()) && !pendingDeleteIds.has(r.id.toString()));
+        const localItinRows = (await db.itinerary_items.toArray()).filter(i => String(i.trip_id) === String(t.id));
+        const serverItinIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+        const itinIdsToDelete = localItinRows.map(r => r.id).filter(id => id && !serverItinIds.has(id.toString()) && !pendingIds.has(id.toString()));
+        const itinRowsToPut = rows.filter(r => r.id && !pendingIds.has(r.id.toString()) && !pendingDeleteIds.has(r.id.toString()));
+        const changedItin = getChangedRows(localItinRows, itinRowsToPut, r => r.id);
 
-          await db.itinerary_items.bulkPut(itinRowsToPut);
-          if (itinIdsToDelete.length > 0) {
-            await db.itinerary_items.bulkDelete(itinIdsToDelete);
-          }
-        });
+        if (changedItin.length > 0 || itinIdsToDelete.length > 0) {
+          await db.transaction('rw', [db.itinerary_items], async () => {
+            if (changedItin.length > 0) {
+              await db.itinerary_items.bulkPut(changedItin);
+            }
+            if (itinIdsToDelete.length > 0) {
+              await db.itinerary_items.bulkDelete(itinIdsToDelete);
+            }
+          });
+        }
       }
 
       // 2. Reservations
@@ -531,17 +579,22 @@ export async function populateLocalDb(token) {
         }
 
         const { pendingIds } = await getFreshPendingSets();
-        await db.transaction('rw', [db.reservations], async () => {
-          const localResRows = (await db.reservations.toArray()).filter(r => String(r.trip_id) === String(t.id));
-          const serverResIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-          const resIdsToDelete = localResRows.map(r => r.id).filter(id => id && !serverResIds.has(id.toString()) && !pendingIds.has(id.toString()));
-          const resRowsToPut = parsedRows.filter(r => !pendingIds.has(r.id.toString()));
+        const localResRows = (await db.reservations.toArray()).filter(r => String(r.trip_id) === String(t.id));
+        const serverResIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+        const resIdsToDelete = localResRows.map(r => r.id).filter(id => id && !serverResIds.has(id.toString()) && !pendingIds.has(id.toString()));
+        const resRowsToPut = parsedRows.filter(r => !pendingIds.has(r.id.toString()));
+        const changedRes = getChangedRows(localResRows, resRowsToPut, r => r.id);
 
-          await db.reservations.bulkPut(resRowsToPut);
-          if (resIdsToDelete.length > 0) {
-            await db.reservations.bulkDelete(resIdsToDelete);
-          }
-        });
+        if (changedRes.length > 0 || resIdsToDelete.length > 0) {
+          await db.transaction('rw', [db.reservations], async () => {
+            if (changedRes.length > 0) {
+              await db.reservations.bulkPut(changedRes);
+            }
+            if (resIdsToDelete.length > 0) {
+              await db.reservations.bulkDelete(resIdsToDelete);
+            }
+          });
+        }
       }
       
       // Expenses
@@ -553,17 +606,22 @@ export async function populateLocalDb(token) {
       if (expRes.ok) {
         const rows = await expRes.json();
         const { pendingIds } = await getFreshPendingSets();
-        await db.transaction('rw', [db.expenses], async () => {
-          const localExpRows = (await db.expenses.toArray()).filter(e => String(e.trip_id) === String(t.id));
-          const serverExpIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-          const expIdsToDelete = localExpRows.map(r => r.id).filter(id => id && !serverExpIds.has(id.toString()) && !pendingIds.has(id.toString()));
-          const expRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const localExpRows = (await db.expenses.toArray()).filter(e => String(e.trip_id) === String(t.id));
+        const serverExpIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+        const expIdsToDelete = localExpRows.map(r => r.id).filter(id => id && !serverExpIds.has(id.toString()) && !pendingIds.has(id.toString()));
+        const expRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const changedExp = getChangedRows(localExpRows, expRowsToPut, r => r.id);
 
-          await db.expenses.bulkPut(expRowsToPut);
-          if (expIdsToDelete.length > 0) {
-            await db.expenses.bulkDelete(expIdsToDelete);
-          }
-        });
+        if (changedExp.length > 0 || expIdsToDelete.length > 0) {
+          await db.transaction('rw', [db.expenses], async () => {
+            if (changedExp.length > 0) {
+              await db.expenses.bulkPut(changedExp);
+            }
+            if (expIdsToDelete.length > 0) {
+              await db.expenses.bulkDelete(expIdsToDelete);
+            }
+          });
+        }
       }
 
       // Rates
@@ -575,17 +633,22 @@ export async function populateLocalDb(token) {
       if (rateRes.ok) {
         const rows = await rateRes.json();
         const { pendingIds } = await getFreshPendingSets();
-        await db.transaction('rw', [db.trip_currency_rates], async () => {
-          const localRateRows = (await db.trip_currency_rates.toArray()).filter(r => String(r.trip_id) === String(t.id));
-          const serverRateIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-          const rateIdsToDelete = localRateRows.map(r => r.id).filter(id => id && !serverRateIds.has(id.toString()) && !pendingIds.has(id.toString()));
-          const rateRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const localRateRows = (await db.trip_currency_rates.toArray()).filter(r => String(r.trip_id) === String(t.id));
+        const serverRateIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+        const rateIdsToDelete = localRateRows.map(r => r.id).filter(id => id && !serverRateIds.has(id.toString()) && !pendingIds.has(id.toString()));
+        const rateRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const changedRates = getChangedRows(localRateRows, rateRowsToPut, r => r.id);
 
-          await db.trip_currency_rates.bulkPut(rateRowsToPut);
-          if (rateIdsToDelete.length > 0) {
-            await db.trip_currency_rates.bulkDelete(rateIdsToDelete);
-          }
-        });
+        if (changedRates.length > 0 || rateIdsToDelete.length > 0) {
+          await db.transaction('rw', [db.trip_currency_rates], async () => {
+            if (changedRates.length > 0) {
+              await db.trip_currency_rates.bulkPut(changedRates);
+            }
+            if (rateIdsToDelete.length > 0) {
+              await db.trip_currency_rates.bulkDelete(rateIdsToDelete);
+            }
+          });
+        }
       }
 
       // Trip Notes
@@ -597,17 +660,22 @@ export async function populateLocalDb(token) {
       if (notesRes.ok) {
         const rows = await notesRes.json();
         const { pendingIds } = await getFreshPendingSets();
-        await db.transaction('rw', [db.trip_notes], async () => {
-          const localNoteRows = await db.trip_notes.where({ trip_id: t.id }).toArray();
-          const serverNoteIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
-          const noteIdsToDelete = localNoteRows.map(r => r.id).filter(id => id && !serverNoteIds.has(id.toString()) && !pendingIds.has(id.toString()));
-          const noteRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const localNoteRows = await db.trip_notes.where({ trip_id: t.id }).toArray();
+        const serverNoteIds = new Set(rows.map(r => r.id ? r.id.toString() : null).filter(Boolean));
+        const noteIdsToDelete = localNoteRows.map(r => r.id).filter(id => id && !serverNoteIds.has(id.toString()) && !pendingIds.has(id.toString()));
+        const noteRowsToPut = rows.filter(r => !pendingIds.has(r.id.toString()));
+        const changedNotes = getChangedRows(localNoteRows, noteRowsToPut, r => r.id);
 
-          await db.trip_notes.bulkPut(noteRowsToPut);
-          if (noteIdsToDelete.length > 0) {
-            await db.trip_notes.bulkDelete(noteIdsToDelete);
-          }
-        });
+        if (changedNotes.length > 0 || noteIdsToDelete.length > 0) {
+          await db.transaction('rw', [db.trip_notes], async () => {
+            if (changedNotes.length > 0) {
+              await db.trip_notes.bulkPut(changedNotes);
+            }
+            if (noteIdsToDelete.length > 0) {
+              await db.trip_notes.bulkDelete(noteIdsToDelete);
+            }
+          });
+        }
       }
     }
   } catch (err) {

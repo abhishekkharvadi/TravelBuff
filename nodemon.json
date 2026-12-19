@@ -1,0 +1,12 @@
+{
+  "ignore": [
+    "data/*",
+    "dist/*",
+    "src/*",
+    "public/*",
+    "*.db*",
+    "*.log",
+    "*.md"
+  ],
+  "ext": "js,mjs,cjs,json"
+}

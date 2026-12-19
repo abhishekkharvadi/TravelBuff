@@ -61,12 +61,8 @@ export function connectWebSocket(getToken) {
   ws.onopen = async () => {
     console.log('[WebSocket Sync] Connected. Flushing offline queue before pull...');
     try {
-      syncStatusCallback('syncing');
-      // 1. Flush offline changes to server first so server state is up to date
+      // performSync flushes offline changes first and then pulls fresh server state once
       await performSync(token);
-      // 2. Perform fresh pull from server
-      await populateLocalDb(token);
-      syncStatusCallback('synced');
     } catch (err) {
       if (err?.message === 'AUTH_EXPIRED') {
         notifyAuthExpired();
@@ -83,8 +79,8 @@ export function connectWebSocket(getToken) {
       if (message.type === 'SYNC_REQUIRED') {
         console.log('[WebSocket Sync] Database update notification received. Refreshing...');
         const activeToken = currentGetToken ? currentGetToken() : localStorage.getItem('tb_token');
+        // performSync drains offline queue and executes a single deduplicated populateLocalDb pull
         await performSync(activeToken);
-        await populateLocalDb(activeToken);
       }
     } catch (err) {
       if (err?.message === 'AUTH_EXPIRED') {
@@ -211,9 +207,9 @@ export function initSyncManager(getToken) {
     const activeToken = getToken ? getToken() : localStorage.getItem('tb_token');
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       connectWebSocket(getToken);
+    } else {
+      await performSync(activeToken);
     }
-    await performSync(activeToken);
-    await populateLocalDb(activeToken);
   });
 
   window.addEventListener('offline', () => {
@@ -250,8 +246,10 @@ export function initSyncManager(getToken) {
     performSync(getToken());
   });
 
-  // Initial attempt
+  // Initial fallback sync only if WebSocket has not already connected and triggered sync
   setTimeout(() => {
-    performSync(getToken());
-  }, 1000);
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      performSync(getToken());
+    }
+  }, 1500);
 }

@@ -29,6 +29,7 @@ import {
   buildTripTravelerItems,
   getAuthTokenFallback
 } from './TravelerAvatar.jsx';
+import AnimatedCoverSlideshow from '../common/AnimatedCoverSlideshow.jsx';
 
 const safeParseArray = (val) => {
   if (!val) return [];
@@ -84,7 +85,8 @@ export default function TripsDashboardView({
   onStartTripMode,
   onPlanNewTrip,
   onImportTrip,
-  onOpenFootprint
+  onOpenFootprint,
+  isLoading = false
 }) {
   const [selectedYear, setSelectedYear] = useState('all');
   const [selectedScope, setSelectedScope] = useState('all'); // 'all' | 'domestic' | 'international'
@@ -535,8 +537,17 @@ export default function TripsDashboardView({
           </button>
         </div>
 
-        {/* Empty State: Zero Trips Total */}
-        {trips.length === 0 ? (
+        {/* Calm Loading Skeleton while Dexie hydrates (prevents Empty State flash on tab entry) */}
+        {isLoading && trips.length === 0 ? (
+          <div className="trips-loading-skeleton" aria-busy="true" aria-label="Loading trips">
+            <div className="trips-skeleton-spotlight" />
+            <div className="trip-poster-grid">
+              <div className="trips-skeleton-card" />
+              <div className="trips-skeleton-card" />
+              <div className="trips-skeleton-card" />
+            </div>
+          </div>
+        ) : trips.length === 0 ? (
           <div className="empty-state" style={{ maxWidth: '560px', margin: '12px auto' }}>
             <Calendar size={48} className="empty-state-icon" />
             <h3>No Planned Trips</h3>
@@ -629,7 +640,18 @@ export default function TripsDashboardView({
                     }}
                     aria-label={`Open ${trip.name}`}
                   >
-                    {cover.url ? (
+                    {cover.source === 'auto' && Array.isArray(cover.images) && cover.images.length > 1 ? (
+                      <div className="trip-spotlight-img has-slideshow">
+                        <AnimatedCoverSlideshow
+                          entityId={`trip-spotlight-${trip.id}`}
+                          images={cover.images}
+                          fallbackSrc={null}
+                          fallbackGradient={cover.fallbackGradient}
+                          controlsPosition="bottom-right"
+                          alt={trip.name}
+                        />
+                      </div>
+                    ) : cover.url ? (
                       <img
                         src={cover.url}
                         alt={trip.name}
@@ -1067,9 +1089,20 @@ export default function TripsDashboardView({
                         }}
                         aria-label={`Open trip ${trip.name}`}
                       >
-                        {/* Full-Bleed Cover Photo or Curated Gradient */}
+                        {/* Full-Bleed Cover Photo (Ken Burns + Crossfade when auto-resolved with 2+ photos; static when custom pinned) */}
                         <div className="trip-poster-bg">
-                          {cover.url ? (
+                          {cover.source === 'auto' && Array.isArray(cover.images) && cover.images.length > 1 ? (
+                            <div className="trip-poster-bg-img has-slideshow">
+                              <AnimatedCoverSlideshow
+                                entityId={`trip-poster-${trip.id}`}
+                                images={cover.images}
+                                fallbackSrc={null}
+                                fallbackGradient={cover.fallbackGradient}
+                                controlsPosition="top-right-inset"
+                                alt={trip.name}
+                              />
+                            </div>
+                          ) : cover.url ? (
                             <img
                               src={cover.url}
                               alt=""

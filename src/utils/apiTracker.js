@@ -20,3 +20,15 @@ export function trackApiCall(apiName) {
     console.error('Failed to log API call:', e);
   }
 }
+
+export function trackAiTierCall(tierUsed = 'flash') {
+  trackApiCall('AI Assistant');
+  const norm = String(tierUsed || '').toLowerCase();
+  if (norm === 'lite') {
+    trackApiCall('AI Assistant (Lite)');
+  } else if (norm === 'reasoning' || norm === 'pro') {
+    trackApiCall('AI Assistant (Reasoning)');
+  } else {
+    trackApiCall('AI Assistant (Fast)');
+  }
+}

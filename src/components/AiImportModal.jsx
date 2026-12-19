@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Sparkles, X, Loader, Search, Check, Trash2, Plus, MapPin, RotateCcw, Clock, MoreVertical, Save, Calendar, Code, CheckCircle, Home } from 'lucide-react';
 import { db, queueSyncAction, generateUUID } from '../clientDb.js';
-import { trackApiCall } from '../utils/apiTracker.js';
+import { trackApiCall, trackAiTierCall } from '../utils/apiTracker.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 
 const toSentenceTitleCase = (str) => {
@@ -1194,7 +1194,6 @@ export default function AiImportModal({ token, onClose, initialMode = 'url', res
       setProcessingId(singleRowId);
     }
     setLoading(true);
-    trackApiCall('AI Assistant');
     try {
       // Helper function to call backend AI endpoint
       const callAiEndpoint = async (itemsPayload, customInstructionPrompt) => {
@@ -1214,6 +1213,7 @@ export default function AiImportModal({ token, onClose, initialMode = 'url', res
             homeCoords
           })
         });
+        trackAiTierCall(res.headers.get('X-AI-Tier-Used') || 'flash');
 
         const data = await res.json();
         if (!res.ok) {

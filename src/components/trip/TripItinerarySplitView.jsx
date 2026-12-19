@@ -7,10 +7,11 @@ import {
   Navigation,
   Plus,
   RefreshCw,
+  Undo2,
   X
 } from 'lucide-react';
 import MapView from '../MapView.jsx';
-import TripItineraryDayCard from './TripItineraryDayCard.jsx';
+import TripItineraryHierarchyView from './TripItineraryHierarchyView.jsx';
 import { getDayColor } from '../../utils/dayColors.js';
 import {
   computeTripPlannedDistanceKm,
@@ -52,6 +53,13 @@ export default function TripItinerarySplitView({
   onMoveStopToDay,
   onUpdateStopNote,
   onQuickAddStop,
+  onOptimizeDay,
+  optimizeUndoBanner = null,
+  onUndoOptimize,
+  onDismissOptimizeUndo,
+  tripWeatherDays = {},
+  weatherEnabled = true,
+  tempUnit = 'C',
   onOpenMapWorkspace,
   onExpandFullMap,
   getHaversine,
@@ -380,9 +388,26 @@ export default function TripItinerarySplitView({
         </div>
       )}
 
+      {/* Optimize Route Feedback + Undo Toast */}
+      {optimizeUndoBanner && (
+        <div className="tb-optimize-toast no-print" style={{ marginBottom: '12px' }}>
+          <span>✨ {optimizeUndoBanner.message}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {optimizeUndoBanner.canUndo && onUndoOptimize && (
+              <button type="button" className="tb-optimize-undo-btn" onClick={onUndoOptimize}>
+                <Undo2 size={12} /> Undo
+              </button>
+            )}
+            <button type="button" className="tb-icon-ghost-btn" onClick={onDismissOptimizeUndo} aria-label="Dismiss">
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 60% / 40% Split-Screen Stage */}
       <div className="trip-itinerary-split" data-mobile-view={mobileView}>
-        {/* Left Pane: Chronological Daily Timeline (non-selected days hidden on screen, revealed in @media print) */}
+        {/* Left Pane: Refined Concept 1 Hierarchical Day Outliner (non-selected days hidden on screen, revealed in @media print) */}
         <div className="trip-itinerary-list-pane">
           {itineraryDays.map((day, dIdx) => {
             const isHiddenOnScreen = !isAllDays && day.date !== selectedItineraryDay;
@@ -392,8 +417,9 @@ export default function TripItinerarySplitView({
 
             return (
               <div key={day.date} className={isHiddenOnScreen ? 'collapsed-on-screen' : ''}>
-                <TripItineraryDayCard
+                <TripItineraryHierarchyView
                   dayId={`trip-day-${day.date}`}
+                  dayIndex={dIdx}
                   isCollapsed={isAllDays ? Boolean(collapsedDays[day.date]) : false}
                   onToggleCollapse={isAllDays ? () => onToggleDayCollapse(day.date) : undefined}
                   date={day.date}
@@ -410,6 +436,10 @@ export default function TripItinerarySplitView({
                   onMoveStop={onMoveStop}
                   onMoveStopToDay={onMoveStopToDay}
                   onUpdateStopNote={onUpdateStopNote}
+                  onOptimizeDay={onOptimizeDay}
+                  dayWeather={tripWeatherDays?.[day.date] || null}
+                  weatherEnabled={weatherEnabled}
+                  tempUnit={tempUnit}
                   getHaversine={getHaversine}
                   dayColor={getDayColor(dIdx)}
                   userAddresses={userAddresses}
@@ -533,6 +563,7 @@ export default function TripItinerarySplitView({
                   cameraMode="auto"
                   highlightedPointId={highlightedPointId}
                   onMarkerClick={handleMarkerClickFromMap}
+                  hidePinNumbers={true}
                 />
               )}
             </div>

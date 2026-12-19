@@ -1,8 +1,36 @@
-import React from 'react';
-import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass } from 'lucide-react';
+import React, { useEffect } from 'react';
+import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass, Home, Globe, Sun, Layers } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
+  {
+    icon: <Home size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Home Command Center, Actionable AI Concierge & Needs Attention Inbox',
+    badge: 'v8.0.0',
+    badgeColor: '#7c3aed',
+    desc: 'A calm new Home Page (#/home) greets you with a full-width personal header, a Google/ChatGPT-style centerpiece search bar (⌘K + ↑/↓ keyboard navigation across Trips, Locations, Places, Bookings, Notes, Countries, Tags & Quick Commands for Trips, Collections, Locations, Atlas, Notifications, Account, Settings, Feedback & Online Docs), an actionable Hybrid 3-Stage Travel + Destination News AI concierge powered by 15-Day Pre-Decided Auto AI Routing (Balanced, Ultra-Fast, Fast & Capable, and Max Quality with minimal thinking & smart failover, 4-Layer Place Grounding with opt-in Gemini Maps Grounding, "Near Me" live location awareness, Inline Mini-Trip Builder with 1-click Create Trip & Open, per-place + Save Place / + Add to Trip, hybrid AI summary + live Google News RSS headlines, and Save to Trip Notes), Active Trip Spotlight with contextual reminders, a Needs Attention Action Inbox (Home card + global 🔔 navbar bell with 1-click Mark Completed, Remind Later snooze presets, Ignore, and Snoozed & Ignored restore), instant hover sync tooltips, dual-context Open-Meteo weather, and a streamlined 5-tab top & mobile nav bar.'
+  },
+  {
+    icon: <Globe size={22} style={{ color: '#10b981' }} />,
+    title: 'Interactive World Atlas, Dual Map Styles & Verifiable Passport Stamps',
+    badge: 'v8.0.0',
+    badgeColor: '#059669',
+    desc: 'Explore your global footprint on a self-hosted Natural Earth 110m interactive Vector Atlas (#/atlas) featuring an edge-to-edge tightened world viewBox, instant Obsidian | Editorial map style toggle (with dot-matrix sea & crisp borders), a collapsible permanent 350px Explorer / Continents / Country Inspector right panel, automatic country matching across Locations, Trips, and optional OwnTracks GPS logs, 1-click manual country stamping & Quick-Stamp Checklist, Vector ↔ Live GPS Map toggle, PNG export, Travel DNA, Corners of the Earth, and 20 verifiable Passport Stamps.'
+  },
+  {
+    icon: <Layers size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Refined Hierarchical Itinerary & Planning Workspace + Route Optimizer',
+    badge: 'v8.0.0',
+    badgeColor: '#0891b2',
+    desc: 'Redesigned itineraries across both Specific Trip Plans (clean journal reading with zero stop numbers and category-icon Co-Pilot Map pins) and the 3-Column Planning Workspace (matching bold "DAY # · Stay Location" + Date hero headers, preserved 1-2-3 chronological pin numbers, anchored ⚙ Setup popovers, and collapsible Map/Places Bank rails). Includes automatic 5-tier Day Pace badges and free 1-click "✨ Optimize Order" route reordering with Undo.'
+  },
+  {
+    icon: <Sun size={22} style={{ color: '#f59e0b' }} />,
+    title: 'Zero-Key Open-Meteo Weather (Planning + Offline Trip Mode) & Animated Covers',
+    badge: 'v8.0.0',
+    badgeColor: '#d97706',
+    desc: 'Automatic live 14-day forecasts, 5-year seasonal "Typical" averages for trips further out, and historical weather via Open-Meteo (°C/°F toggle in Settings) — cached locally for offline Trip Mode. Location Folders, auto-cover Collections, and auto-cover Trips cards now glide between photos with GPU-composited 900ms crossfades, subtle Ken Burns drift, pre-decoded zero-flash transitions, and reduced-motion support.'
+  },
   {
     icon: <Compass size={22} style={{ color: '#8b5cf6' }} />,
     title: 'Unified Left Filter Sidebar, Photo-Led Galleries & Cinematic Detail Cover Heroes',
@@ -139,52 +167,29 @@ const FEATURES = [
 ];
 
 function WhatsNewModal({ isOpen, onClose, onNavigateTab }) {
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
     <div
-      className="modal-overlay"
+      className="tb-whatsnew-overlay"
       role="dialog"
       aria-modal="true"
+      aria-label={`What's New in TravelBuff ${APP_VERSION}`}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchMove={(e) => e.stopPropagation()}
       onTouchEnd={(e) => e.stopPropagation()}
-      style={{
-        position: 'fixed',
-        top: 0,
-        left: 0,
-        right: 0,
-        bottom: 0,
-        background: 'rgba(0, 0, 0, 0.75)',
-        backdropFilter: 'blur(5px)',
-        WebkitBackdropFilter: 'blur(5px)',
-        display: 'flex',
-        justifyContent: 'center',
-        alignItems: 'center',
-        zIndex: 10000,
-        padding: '16px',
-        overscrollBehavior: 'contain'
-      }}
     >
-      <div
-        className="login-card"
-        style={{
-          maxWidth: '640px',
-          width: '100%',
-          maxHeight: '90vh',
-          display: 'flex',
-          flexDirection: 'column',
-          padding: '28px',
-          borderRadius: '16px',
-          background: 'var(--bg-surface)',
-          border: '1px solid var(--border-glass)',
-          boxShadow: '0 25px 60px rgba(0, 0, 0, 0.6)',
-          overflow: 'hidden',
-          transform: 'translateZ(0)',
-          backfaceVisibility: 'hidden'
-        }}
-      >
+      <div className="tb-whatsnew-card">
         {/* Header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -241,18 +246,18 @@ function WhatsNewModal({ isOpen, onClose, onNavigateTab }) {
         </div>
 
         {/* Feature List */}
-        <div style={{
-          flexGrow: 1,
-          overflowY: 'auto',
-          paddingRight: '4px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px',
-          overscrollBehavior: 'contain',
-          WebkitOverflowScrolling: 'touch',
-          willChange: 'scroll-position',
-          transform: 'translateZ(0)'
-        }}>
+        <div
+          className="tb-whatsnew-list"
+          style={{
+            flexGrow: 1,
+            overflowY: 'auto',
+            paddingRight: '4px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+            overscrollBehavior: 'contain'
+          }}
+        >
           {FEATURES.map((f, i) => (
             <div
               key={i}

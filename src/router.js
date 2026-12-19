@@ -1,7 +1,17 @@
 /**
- * TravelBuff Hash Router Helper (v7)
+ * TravelBuff Hash Router Helper (v8)
  * Manages URL hash synchronization with pure human-readable name slugs.
  */
+
+export function getDefaultLandingTab() {
+  try {
+    const saved = localStorage.getItem('tb_default_landing_page');
+    if (['home', 'trips', 'locations', 'atlas', 'collections'].includes(saved)) {
+      return saved;
+    }
+  } catch (_) {}
+  return 'home';
+}
 
 export function slugify(text) {
   if (!text) return '';
@@ -14,12 +24,13 @@ export function slugify(text) {
 }
 
 export function parseRoute() {
-  const hash = window.location.hash || '#/locations';
-  const cleanPath = hash.replace(/^#\/?/, '');
+  const defaultTab = getDefaultLandingTab();
+  const rawHash = window.location.hash || '';
+  const cleanPath = rawHash.replace(/^#\/?/, '');
   const parts = cleanPath.split('/').filter(Boolean);
 
   const route = {
-    tab: 'locations',
+    tab: defaultTab,
     folderSlug: null,
     locationSlug: null,
     collectionSlug: null,
@@ -35,7 +46,11 @@ export function parseRoute() {
 
   const primary = parts[0].toLowerCase();
 
-  if (primary === 'locations') {
+  if (primary === 'home') {
+    route.tab = 'home';
+  } else if (primary === 'atlas') {
+    route.tab = 'atlas';
+  } else if (primary === 'locations') {
     route.tab = 'locations';
     if (parts[1] === 'folder' && parts[2]) {
       route.folderSlug = parts[2];
@@ -75,6 +90,14 @@ export function parseRoute() {
 export function buildHash(tab, { type = null, name = null } = {}) {
   const slug = slugify(name);
 
+  if (tab === 'home') {
+    return '#/home';
+  }
+
+  if (tab === 'atlas') {
+    return '#/atlas';
+  }
+
   if (tab === 'locations') {
     if (type === 'folder' && slug) {
       return `#/locations/folder/${slug}`;
@@ -113,7 +136,7 @@ export function buildHash(tab, { type = null, name = null } = {}) {
     return '#/archived';
   }
 
-  return '#/locations';
+  return '#/home';
 }
 
 export function navigateToHash(targetHash, replace = false) {

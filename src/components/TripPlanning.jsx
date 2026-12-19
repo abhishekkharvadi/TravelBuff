@@ -8,7 +8,7 @@ import {
   Camera, Image, ExternalLink
 } from 'lucide-react';
 import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.js';
-import { trackApiCall } from '../utils/apiTracker.js';
+import { trackApiCall, trackAiTierCall } from '../utils/apiTracker.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import { getDayColor } from '../utils/dayColors.js';
 import MapView from './MapView.jsx';
@@ -24,6 +24,9 @@ import TripTabBar from './trip/TripTabBar.jsx';
 import TripTabPanel from './trip/TripTabPanel.jsx';
 import TripOverviewTab from './trip/TripOverviewTab.jsx';
 import TripItinerarySplitView from './trip/TripItinerarySplitView.jsx';
+import WorkspaceItineraryColumn from './trip/WorkspaceItineraryColumn.jsx';
+import { optimizeDayRouteOrder } from './trip/itineraryVisualUtils.js';
+import { getWeatherPrefs, loadTripWeather } from '../utils/weatherCache.js';
 import TripReservationsTab from './trip/TripReservationsTab.jsx';
 import TripMapTab from './trip/TripMapTab.jsx';
 import TripMediaNotesTab from './trip/TripMediaNotesTab.jsx';
@@ -344,10 +347,54 @@ const SearchableSelect = ({ options, value, onChange, placeholder, isMulti = fal
 
 const getItineraryDays = (trip) => buildTripItineraryDays(trip, formatAppDate);
 
-export default function TripPlanning({ token, selectedTripId, onSelectTrip, onStartTripMode, smtpEnabled = false, userEmail = '', accountOwner }) {
+const EMPTY_SYNC_DATA = Object.freeze({
+  trips: [],
+  locations: [],
+  places: [],
+  tags: [],
+  entityTags: [],
+  collections: [],
+  reservations: [],
+  itineraries: [],
+  expenses: [],
+  rates: [],
+  tripNotes: [],
+  people: [],
+  userAddresses: [],
+  customCategories: [],
+  photos: [],
+  syncQueue: []
+});
+
+const getTripNotesDescription = (trip) => {
+  if (!trip || !trip.notes) return '';
+  const parsed = safeParseNotes(trip.notes);
+  return parsed.description || (typeof trip.notes === 'string' && !trip.notes.trim().startsWith('{') ? trip.notes : '');
+};
+
+const getTripIsInternational = (trip) => {
+  if (!trip || !trip.notes) return false;
+  const parsed = safeParseNotes(trip.notes);
+  return !!parsed.isInternational;
+};
+
+export default function TripPlanning({
+  token,
+  selectedTripId,
+  onSelectTrip,
+  onStartTripMode,
+  initialSubTab = null,
+  onClearInitialSubTab = null,
+  initialWizardRequest = null,
+  onClearInitialWizardRequest = null,
+  launchNewTripSignal = 0,
+  smtpEnabled = false,
+  userEmail = '',
+  accountOwner
+}) {
   // Dexie query
   // Consolidate all Dexie queries to avoid back-to-back renders (WebSocket flickering)
-  const syncData = useLiveQuery(async () => {
+  const rawSyncData = useLiveQuery(async () => {
     return {
       trips: await db.trips.toArray(),
       locations: await db.locations.toArray(),
@@ -366,10 +413,9 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
       photos: await (db.entity_photos ? db.entity_photos.toArray() : Promise.resolve([])),
       syncQueue: await db.sync_queue.toArray()
     };
-  }) || {
-    trips: [], locations: [], places: [], tags: [], entityTags: [],
-    collections: [], reservations: [], itineraries: [], expenses: [], rates: [], tripNotes: [], people: [], userAddresses: [], customCategories: [], photos: [], syncQueue: []
-  };
+  }, []);
+  const isSyncDataLoading = rawSyncData === undefined;
+  const syncData = rawSyncData || EMPTY_SYNC_DATA;
 
   const { 
     trips, locations: rawLocations = [], places: rawPlaces = [], tags, entityTags, collections, 
@@ -393,7 +439,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
     };
   }, [accountOwner]);
 
-  const [, setDateFormatTick] = useState(0);
+  const [dateFormatTick, setDateFormatTick] = useState(0);
   useEffect(() => {
     return onDateFormatChange(() => setDateFormatTick(t => t + 1));
   }, []);
@@ -620,6 +666,36 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
   const [showAddForm, setShowAddForm] = useState(false);
   const [showImportTripModal, setShowImportTripModal] = useState(false);
   const [exportingTripId, setExportingTripId] = useState(null);
+
+  // Handle deep-link sub-tab selection from Home Search / Needs Attention Inbox
+  useEffect(() => {
+    if (initialSubTab && selectedTripId) {
+      setActiveTripTab(initialSubTab);
+      if (onClearInitialSubTab) onClearInitialSubTab();
+    }
+  }, [initialSubTab, selectedTripId]);
+
+  // Handle "Plan a New Trip" quick command from Home Search
+  const lastLaunchSignalRef = useRef(0);
+  useEffect(() => {
+    if (launchNewTripSignal && launchNewTripSignal !== lastLaunchSignalRef.current) {
+      lastLaunchSignalRef.current = launchNewTripSignal;
+      setSelectedTrip(null);
+      setShowAddForm(true);
+    }
+  }, [launchNewTripSignal]);
+
+  // Handle "Customize in Full Trip Wizard" handoff from Home Search AI Trip Builder
+  useEffect(() => {
+    if (!initialWizardRequest) return;
+    setSelectedTrip(null);
+    if (initialWizardRequest.name) setTripName(initialWizardRequest.name);
+    if (initialWizardRequest.startDate) setTripStartDate(initialWizardRequest.startDate);
+    if (initialWizardRequest.lengthDays) setTripLength(String(initialWizardRequest.lengthDays));
+    if (initialWizardRequest.prompt) setAiDiscoveryPrompt(initialWizardRequest.prompt);
+    setShowAddForm(true);
+    if (onClearInitialWizardRequest) onClearInitialWizardRequest();
+  }, [initialWizardRequest]);
   const [wizardStep, setWizardStep] = useState(1);
   const [wizardTrip, setWizardTrip] = useState(null);
   const [tripBudget, setTripBudget] = useState('');
@@ -658,6 +734,33 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
   const [activeMobilePane, setActiveMobilePane] = useState('itinerary'); // 'map', 'itinerary', 'bank'
   const [dragOverTarget, setDragOverTarget] = useState(null); // { id: itemId, pos: 'before'|'after' }
+  const [wsMapCollapsed, setWsMapCollapsed] = useState(false);
+  const [wsBankCollapsed, setWsBankCollapsed] = useState(false);
+  const [tripWeatherDays, setTripWeatherDays] = useState({});
+  const [weatherPrefs, setWeatherPrefs] = useState(() => getWeatherPrefs());
+  const [optimizeUndoState, setOptimizeUndoState] = useState(null);
+
+  useEffect(() => {
+    const onWxPrefs = (e) => setWeatherPrefs(e.detail || getWeatherPrefs());
+    window.addEventListener('tb_weather_prefs_changed', onWxPrefs);
+    return () => window.removeEventListener('tb_weather_prefs_changed', onWxPrefs);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedTrip?.id || !weatherPrefs.enabled) {
+      setTripWeatherDays({});
+      return;
+    }
+    loadTripWeather(selectedTrip.id, token).then((res) => {
+      if (!cancelled && res && res.enabled) {
+        setTripWeatherDays(res.days || {});
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTrip?.id, selectedTrip?.start_date, selectedTrip?.length, selectedTrip?.notes, token, weatherPrefs.enabled]);
 
   useEffect(() => {
     const handleResize = () => setIsMobile(window.innerWidth <= 768);
@@ -669,28 +772,32 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
 
 
   useEffect(() => {
-    const checkAi = async () => {
+    let cancelled = false;
+    const loadUserTripConfig = async () => {
       try {
         const res = await fetch('/api/auth/me', {
           headers: { 'Authorization': `Bearer ${token}` }
         });
-        if (res.ok) {
+        if (res.ok && !cancelled) {
           const data = await res.json();
-          if (data.config && data.config.ai_settings) {
+          if (data?.config?.ai_settings) {
             const parsed = JSON.parse(data.config.ai_settings);
             const isEnabled = parsed.aiEnabled !== false;
-            if (isEnabled && (parsed.apiKey || parsed.provider === 'Ollama')) {
-              setAiConfigured(true);
-            } else {
-              setAiConfigured(false);
-            }
+            const nextAi = Boolean(isEnabled && (parsed.apiKey || parsed.provider === 'Ollama'));
+            setAiConfigured(prev => (prev === nextAi ? prev : nextAi));
+          }
+          if (data?.config?.base_currency) {
+            const nextCur = data.config.base_currency;
+            setBaseCurrency(prev => (prev === nextCur ? prev : nextCur));
+            setExpCurrency(prev => (prev === nextCur ? prev : nextCur));
           }
         }
       } catch (e) {
         console.error(e);
       }
     };
-    checkAi();
+    if (token) loadUserTripConfig();
+    return () => { cancelled = true; };
   }, [token]);
 
   // Editing trip metadata states
@@ -2220,31 +2327,7 @@ export default function TripPlanning({ token, selectedTripId, onSelectTrip, onSt
     }
   }, [currentTrip?.id, currentTrip?.notes, currentTrip?.start_date, selectedTrip?.id, selectedTrip?.notes, selectedTrip?.start_date, locations, places, collections, tags, entityTags, itineraries]);
 
-  useEffect(() => {
-    fetch('/api/auth/me', {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (data && data.config && data.config.base_currency) {
-          setBaseCurrency(data.config.base_currency);
-          setExpCurrency(data.config.base_currency);
-        }
-      })
-      .catch(() => {});
-  }, [token]);
-
-  const getTripNotesDescription = (trip) => {
-    if (!trip || !trip.notes) return '';
-    const parsed = safeParseNotes(trip.notes);
-    return parsed.description || (typeof trip.notes === 'string' && !trip.notes.trim().startsWith('{') ? trip.notes : '');
-  };
-
-  const getTripIsInternational = (trip) => {
-    if (!trip || !trip.notes) return false;
-    const parsed = safeParseNotes(trip.notes);
-    return !!parsed.isInternational;
-  };
+  // Pure helpers getTripNotesDescription and getTripIsInternational are hoisted above TripPlanning for reference stability.
 
   const getTripCurrencies = (trip) => {
     if (!trip || !trip.notes) return [];
@@ -2524,15 +2607,30 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       };
     }
 
-    // 3. Check if any day already has a location assigned in trip notes
+    // 3. Check if any day or trip-level location is already assigned in trip notes
     const notesObj = safeParseNotes(activeTripObj?.notes);
     const dayLocs = notesObj.dayLocations || {};
     const hasAssignedDayLoc = Object.keys(dayLocs).some(k => Boolean(getScalarDayLocationId(dayLocs, k)));
-    if (hasAssignedDayLoc) {
+    const hasAssignedTripLoc = Array.isArray(notesObj.locationIds) && notesObj.locationIds.length > 0;
+    if (hasAssignedDayLoc || hasAssignedTripLoc) {
       return { valid: true };
     }
 
-    // 4. Strip out known auto-generated boilerplate lines to see if any user-provided destination/content remains
+    // 4. If a [Location: ...] tag is present, require non-generic destination text inside it
+    const bracketLocMatch = raw.match(/\[Location:\s*([^\]]+)\]/i);
+    if (bracketLocMatch) {
+      const locInner = bracketLocMatch[1].trim();
+      const genericOnlyRe = /^(?:enter|tbd|none|any|n\/a|unknown|somewhere|anywhere|location|destination|city|place|cafes?|restaurants?|tourist\s+spots?|sightseeing|\?|-)+$/i;
+      if (!locInner || genericOnlyRe.test(locInner)) {
+        return {
+          valid: false,
+          error: 'Please specify a real destination city, region, or country inside [Location: ...] before generating AI suggestions.'
+        };
+      }
+      return { valid: true };
+    }
+
+    // 5. Strip out boilerplate AND generic interest-only words so trips with no location set never fire hallucinated AI cafe/spot requests
     const stripped = raw
       .replace(/^Plan a \d+-day trip itinerary based on the following trip details:.*$/gim, '')
       .replace(/^Plan an optimized \d+-day itinerary for .*$/gim, '')
@@ -2543,14 +2641,16 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       .replace(/^Per-Day Constraints & Accommodation Plan:.*$/gim, '')
       .replace(/^Day \d+ \([^)]+\):.*$/gim, '')
       .replace(/^\s*-\s*(?:Location:\s*Any|Origin:.*|Conclusion:.*|Stay\/Accommodation:.*)$/gim, '')
-      .replace(/^Preferences \/ Interests \(Optional\):\s*Sightseeing, iconic landmarks, local food, and scenic neighborhoods\.?$/gim, '')
+      .replace(/^Preferences \/ Interests \(Optional\):.*$/gim, '')
+      .replace(/\b(plan|trip|itinerary|days?|nights?|cafes?|coffee|restaurants?|food|local|tourist|spots?|attractions?|landmarks?|sightseeing|places?|visit|best|top|hidden|gems?|museums?|parks?|beaches?|hotels?|stays?|shopping|neighborhoods?|scenic|iconic|suggest|find|recommend|good|nice|fun|activities|for|and|the|with|some|my|a|an|to|in|of)\b/gi, '')
+      .replace(/[^a-zA-Z\u00C0-\u024F\s]/g, ' ')
       .trim();
 
-    const meaningfulWords = stripped.split(/\s+/).filter(Boolean);
+    const meaningfulWords = stripped.split(/\s+/).filter((w) => w.length >= 2);
     if (meaningfulWords.length === 0) {
       return {
         valid: false,
-        error: 'No destination or custom trip details were found in the prompt. Please specify where you are traveling (e.g., a city, region, or day-wise locations).'
+        error: 'No destination location is set for this trip. Please assign a Location to the trip or specify a city/region inside [Location: ...] before running AI Plan.'
       };
     }
 
@@ -2600,7 +2700,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       // If NO locations/places are selected for this specific trip, use the 2-phase AI prompt planner
       // so AI discovers locations/places from the user's prompt, adds them to Locations first, and populates the itinerary.
       if (bankPlaces.length === 0) {
-        trackApiCall('AI Assistant');
         const promptRes = await fetch('/api/ai/plan-from-prompt', {
           method: 'POST',
           headers: {
@@ -2620,6 +2719,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         });
 
         const promptData = await promptRes.json().catch(() => ({}));
+        if (promptData?.gatekeeper !== 'local_rules') {
+          trackAiTierCall(promptData?.tierUsed || (promptData?.gatekeeper === 'fast_model' ? 'lite' : 'reasoning'));
+        }
         if (!promptRes.ok) {
           throw new Error(promptData.error || `AI planning failed (HTTP ${promptRes.status})`);
         }
@@ -2669,7 +2771,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         longitude: p.longitude || ''
       }));
 
-      trackApiCall('AI Assistant');
       const aiRes = await fetch('/api/ai/generate-trip', {
         method: 'POST',
         headers: {
@@ -2684,6 +2785,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           placesList: formattedPlaces
         })
       });
+      trackAiTierCall(aiRes.headers.get('X-AI-Tier-Used') || 'reasoning');
 
       const resText = await aiRes.text();
       let resData;
@@ -2943,7 +3045,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         longitude: p.longitude || ''
       }));
 
-      trackApiCall('AI Assistant');
       const aiRes = await fetch('/api/ai/generate-trip', {
         method: 'POST',
         headers: {
@@ -2958,6 +3059,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           placesList: selectedPlacesList
         })
       });
+      trackAiTierCall(aiRes.headers.get('X-AI-Tier-Used') || 'reasoning');
 
       const resText = await aiRes.text();
       let resData;
@@ -3084,7 +3186,6 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     }, 15000);
 
     try {
-      trackApiCall('AI Assistant');
       const res = await fetch('/api/ai/plan-from-prompt', {
         method: 'POST',
         headers: {
@@ -3105,6 +3206,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
       });
 
       const data = await res.json().catch(() => ({}));
+      if (data?.gatekeeper !== 'local_rules') {
+        trackAiTierCall(data?.tierUsed || (data?.gatekeeper === 'fast_model' ? 'lite' : 'reasoning'));
+      }
       if (!res.ok) {
         throw new Error(data.error || `AI prompt planning failed (HTTP ${res.status})`);
       }
@@ -3921,7 +4025,13 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
 
   const handleToggleTripVisited = async (trip) => {
     const newStatus = trip.visited === 1 ? 0 : 1;
-    const updated = { ...trip, visited: newStatus };
+    // Automatically clear the "Active Trip" pin when a trip is marked Completed
+    const notesObj = safeParseNotes(trip.notes);
+    const nextNotesStr =
+      newStatus === 1 && notesObj.isActive
+        ? JSON.stringify({ ...notesObj, isActive: false })
+        : trip.notes;
+    const updated = { ...trip, visited: newStatus, notes: nextNotesStr };
     await queueSyncAction('trips', 'update', updated);
     setSelectedTrip(updated);
 
@@ -4452,6 +4562,58 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     }
   };
 
+  // Free 1-click day route order optimizer (nearest-neighbor + 2-opt, with Undo)
+  const handleOptimizeDayRoute = async (dayDate, dayItems, startPoint = null, endPoint = null) => {
+    if (!selectedTrip || !Array.isArray(dayItems) || dayItems.length < 3) return;
+    const result = optimizeDayRouteOrder({
+      items: dayItems,
+      combinedPlaces,
+      startPoint,
+      endPoint,
+      getHaversine
+    });
+
+    if (!result.changed) {
+      setOptimizeUndoState({
+        canUndo: false,
+        message: 'Route order is already optimal for this day!',
+        previousItems: null
+      });
+      return;
+    }
+
+    const previousSnapshot = dayItems.map((it) => ({ ...it }));
+    for (let i = 0; i < result.reorderedItems.length; i++) {
+      const item = result.reorderedItems[i];
+      await queueSyncAction('itinerary_items', 'update', {
+        ...item,
+        sequence_order: i + 1,
+        distance_from_prev: null,
+        duration_from_prev: null
+      });
+    }
+
+    setOptimizeUndoState({
+      canUndo: true,
+      message: `Optimized stop order — saved ~${result.savedKm} km (${result.beforeKm} km → ${result.afterKm} km).`,
+      previousItems: previousSnapshot
+    });
+  };
+
+  const handleUndoOptimizeDayRoute = async () => {
+    if (!optimizeUndoState?.previousItems?.length) return;
+    for (let i = 0; i < optimizeUndoState.previousItems.length; i++) {
+      const item = optimizeUndoState.previousItems[i];
+      await queueSyncAction('itinerary_items', 'update', {
+        ...item,
+        sequence_order: i + 1,
+        distance_from_prev: null,
+        duration_from_prev: null
+      });
+    }
+    setOptimizeUndoState(null);
+  };
+
   const handleMoveItineraryItemToDate = async (itemId, sourceDate, targetDate, targetIndex = null) => {
     if (!selectedTrip) return;
     const item = itineraries.find(i => i.id === itemId);
@@ -4785,10 +4947,10 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     return list;
   };
 
-  const formatStartDate = (date) => {
+  const formatStartDate = useCallback((date) => {
     if (!date || date === 'null' || date === 'undefined') return 'No Date Set';
     return formatAppDate(date);
-  };
+  }, [dateFormatTick]);
 
   // Budget calculations
   const getConvertedAmount = (amount, currency) => {
@@ -5661,6 +5823,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           onPlanNewTrip={() => setShowAddForm(true)}
           onImportTrip={() => setShowImportTripModal(true)}
           onOpenFootprint={handleOpenFootprintModal}
+          isLoading={isSyncDataLoading}
         />
 
       {/* Add Trip Dialog */}
@@ -7365,6 +7528,13 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   onMoveStopToDay={handleMoveItineraryItemToDate}
                   onUpdateStopNote={handleUpdateItineraryItemNote}
                   onQuickAddStop={handleAddItineraryItem}
+                  onOptimizeDay={handleOptimizeDayRoute}
+                  optimizeUndoBanner={optimizeUndoState}
+                  onUndoOptimize={handleUndoOptimizeDayRoute}
+                  onDismissOptimizeUndo={() => setOptimizeUndoState(null)}
+                  tripWeatherDays={tripWeatherDays}
+                  weatherEnabled={weatherPrefs.enabled}
+                  tempUnit={weatherPrefs.unit}
                   onOpenMapWorkspace={() => setShow3ColumnWorkspace(true)}
                   onExpandFullMap={() => {
                     setSelectedMapDay(selectedItineraryDay);
@@ -9198,16 +9368,40 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           <div style={{ display: 'flex', flexGrow: 1, overflow: 'hidden' }}>
             
             <div style={{
-              flex: isMobile ? '1 1 100%' : '0 0 35%',
+              flex: isMobile ? '1 1 100%' : (wsMapCollapsed ? '0 0 40px' : '0 0 34%'),
               borderRight: isMobile ? 'none' : '1px solid var(--border-glass)',
               display: isMobile && activeMobilePane !== 'map' ? 'none' : 'flex',
               flexDirection: 'column',
               height: '100%',
               position: 'relative',
-              isolation: 'isolate'
+              isolation: 'isolate',
+              transition: 'flex-basis 0.2s ease'
             }}>
+              {!isMobile && wsMapCollapsed ? (
+                <button
+                  type="button"
+                  className="tb-ws-collapsed-rail"
+                  onClick={() => setWsMapCollapsed(false)}
+                  title="Expand Trip Map"
+                >
+                  <span>▸</span>
+                  <span className="tb-ws-rail-label">Map</span>
+                </button>
+              ) : (
+                <>
               <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-glass)', background: 'var(--bg-surface)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  {!isMobile && (
+                    <button
+                      type="button"
+                      className="tb-ws-quiet-btn"
+                      onClick={() => setWsMapCollapsed(true)}
+                      title="Collapse Map Pane"
+                      aria-label="Collapse Map Pane"
+                    >
+                      ◂
+                    </button>
+                  )}
                   <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-primary)' }}>Trip Map</h3>
                   {selectedMapDay && (
                     <span style={{ fontSize: '0.75rem', background: 'rgba(59, 130, 246, 0.15)', color: '#60a5fa', padding: '2px 8px', borderRadius: '4px', display: 'inline-flex', alignItems: 'center', gap: '4px', border: '1px solid rgba(59, 130, 246, 0.3)' }}>
@@ -9325,951 +9519,169 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   isVisible={!isMobile || activeMobilePane === 'map'}
                 />
               </div>
+                </>
+              )}
             </div>
 
             <div style={{
-              flex: isMobile ? '1 1 100%' : '0 0 35%',
+              flex: isMobile ? '1 1 100%' : '1 1 36%',
+              minWidth: 0,
               borderRight: isMobile ? 'none' : '1px solid var(--border-glass)',
               display: isMobile && activeMobilePane !== 'itinerary' ? 'none' : 'flex',
               flexDirection: 'column',
               height: '100%',
               background: 'var(--bg-surface)'
             }}>
-              <div style={{ padding: '16px', borderBottom: '1px solid var(--border-glass)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-primary)' }}>Itinerary Days</h3>
-                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                  {resetBackupSnapshot && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={async () => {
-                        if (!selectedTrip || !resetBackupSnapshot) return;
-                        setIsResettingItinerary(true);
-                        try {
-                          // 1. Restore itinerary items
-                          const currentItems = itineraries.filter(i => i.trip_id === selectedTrip.id);
-                          for (const it of currentItems) {
-                            await db.itinerary_items.delete(it.id);
-                            await queueSyncAction('itinerary_items', 'delete', { id: it.id });
-                          }
-                          for (const it of resetBackupSnapshot.itineraries) {
-                            await db.itinerary_items.put(it);
-                            await queueSyncAction('itinerary_items', 'insert', it);
-                          }
-
-                          // 2. Restore trip notes and endpoints
-                          const restoredTrip = {
-                            ...selectedTrip,
-                            notes: resetBackupSnapshot.notes,
-                            start_address_id: resetBackupSnapshot.start_address_id,
-                            stop_address_id: resetBackupSnapshot.stop_address_id
-                          };
-                          await db.trips.update(selectedTrip.id, restoredTrip);
-                          await queueSyncAction('trips', 'update', restoredTrip);
-                          setSelectedTrip(restoredTrip);
-                          setResetBackupSnapshot(null);
-                        } catch (err) {
-                          console.error('Error undoing itinerary reset:', err);
-                        } finally {
-                          setIsResettingItinerary(false);
-                        }
-                      }}
-                      disabled={isResettingItinerary}
-                      style={{
-                        width: 'auto',
-                        padding: '4px 10px',
-                        fontSize: '0.75rem',
-                        height: '28px',
-                        margin: 0,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        background: 'rgba(59, 130, 246, 0.15)',
-                        color: '#60a5fa',
-                        border: '1px solid rgba(59, 130, 246, 0.3)'
-                      }}
-                      title="Undo the last reset and restore itinerary places, locations, and stays"
-                    >
-                      <span>↺ Undo Reset</span>
-                    </button>
-                  )}
-                  {(() => {
-                    const tripItems = itineraries.filter(i => i.trip_id === selectedTrip?.id);
-                    const curNotes = safeParseNotes(selectedTrip?.notes);
-                    const hasDayLocs = curNotes.dayLocations && Object.keys(curNotes.dayLocations).length > 0;
-                    const hasHotels = curNotes.hotels && Object.keys(curNotes.hotels).length > 0;
-                    const hasEndpoints = curNotes.dayEndpoints && Object.keys(curNotes.dayEndpoints).length > 0;
-                    const hasBehaviors = curNotes.dayStayBehaviors && Object.keys(curNotes.dayStayBehaviors).length > 0;
-                    const hasStartStop = Boolean(selectedTrip?.start_address_id || selectedTrip?.stop_address_id);
-                    const hasAnyItineraryData = tripItems.length > 0 || hasDayLocs || hasHotels || hasEndpoints || hasBehaviors || hasStartStop;
-
-                    if (!hasAnyItineraryData) return null;
-
-                    return (
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => setShowResetConfirmModal(true)}
-                        disabled={isResettingItinerary}
-                        style={{
-                          width: 'auto',
-                          padding: '4px 10px',
-                          fontSize: '0.75rem',
-                          height: '28px',
-                          margin: 0,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          color: 'var(--danger)',
-                          borderColor: 'rgba(239, 68, 68, 0.3)'
-                        }}
-                        title="Clear all scheduled places, day locations, stays, and home endpoints"
-                      >
-                        <Trash2 size={12} />
-                        <span>Reset</span>
-                      </button>
-                    );
-                  })()}
-                </div>
-              </div>
-
-              <div style={{ flexGrow: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch', isolation: 'isolate' }}>
-                {itineraryDays.map((day, dIdx) => {
-                  const dayItems = itineraries
-                    .filter(i => i.trip_id === selectedTrip.id && i.date === day.date)
-                    .sort((a,b) => a.sequence_order - b.sequence_order);
-                  const color = getDayColor(dIdx);
-                  
-                  const notesObj = safeParseNotes(selectedTrip?.notes);
-                  const hotelsObj = notesObj.hotels || {};
-                  const dayEndpoints = notesObj.dayEndpoints || {};
-                  const dayStayBehaviors = notesObj.dayStayBehaviors || {};
-                  const segmentTransport = notesObj.segmentTransport || {};
-                  const outboundJourney = notesObj.outboundJourney || { mode: 'drive' };
-                  const returnJourney = notesObj.returnJourney || { mode: 'drive' };
-
-                  const isFirstDay = dIdx === 0;
-                  const isLastDay = dIdx === itineraryDays.length - 1;
-                  const startFromHome = dayEndpoints[day.date]?.startFromHome ?? (isFirstDay && Boolean(selectedTrip.start_address_id));
-                  const lastDayGoHome = dayEndpoints[day.date]?.lastDayGoHome ?? (isLastDay && Boolean(selectedTrip.stop_address_id));
-                  const driveToStayFirst = dayEndpoints[day.date]?.driveToStayFirst ?? false;
-                  const stayBehavior = dayStayBehaviors[day.date] || 'stay_night';
-                  const isMultiModalOutbound = isFirstDay && outboundJourney.mode && outboundJourney.mode !== 'drive';
-                  const isMultiModalReturn = isLastDay && returnJourney.mode && returnJourney.mode !== 'drive';
-
-                  const hotelPlaceId = hotelsObj[day.date];
-                  const hotelPlace = hotelPlaceId ? combinedPlaces.find(p => String(p.id) === String(hotelPlaceId)) : null;
-                  const startAddrObj = (isFirstDay && selectedTrip.start_address_id && startFromHome) ? findUserAddress(selectedTrip.start_address_id) : null;
-                  const stopAddrObj = (isLastDay && selectedTrip.stop_address_id && lastDayGoHome) ? findUserAddress(selectedTrip.stop_address_id) : null;
-
-                  // Inter-day location & stay transition detection
-                  const prevDay = dIdx > 0 ? itineraryDays[dIdx - 1] : null;
-                  const prevHotelId = prevDay ? (hotelsObj[prevDay.date] || null) : null;
-                  const prevHotelPlace = prevHotelId ? combinedPlaces.find(p => String(p.id) === String(prevHotelId)) : null;
-                  const prevLocId = prevDay ? (getScalarDayLocationId(notesObj.dayLocations, prevDay.date) || null) : null;
-                  const curLocId = getScalarDayLocationId(notesObj.dayLocations, day.date) || null;
-
-                  const isLocationOrStayChanged = dIdx > 0 && (
-                    (curLocId && prevLocId && String(curLocId) !== String(prevLocId)) ||
-                    (hotelPlaceId && prevHotelId && String(hotelPlaceId) !== String(prevHotelId)) ||
-                    (!prevHotelId && Boolean(hotelPlaceId) && Boolean(prevLocId || curLocId))
-                  );
-
-                  // Assemble complete day elements in chronological flow
-                  const dayElements = [];
-
-                  // 1. Depart Stay / Check-in
-                  if (isFirstDay) {
-                    if (hotelPlace && Boolean(driveToStayFirst)) {
-                      dayElements.push({
-                        place: hotelPlace,
-                        isFixedEndpoint: true,
-                        endpointType: 'stay_origin',
-                        label: `🏨 Check-in / Bag Drop: ${hotelPlace.name}`
-                      });
+              <WorkspaceItineraryColumn
+                selectedTrip={selectedTrip}
+                itineraryDays={itineraryDays}
+                itineraries={itineraries}
+                combinedPlaces={combinedPlaces}
+                places={places}
+                locations={locations}
+                distances={distances}
+                stopFilterLocationIds={stopFilterLocationIds}
+                selectedMapDay={selectedMapDay}
+                setSelectedMapDay={setSelectedMapDay}
+                resetBackupSnapshot={resetBackupSnapshot}
+                isResettingItinerary={isResettingItinerary}
+                onUndoReset={async () => {
+                  if (!selectedTrip || !resetBackupSnapshot) return;
+                  setIsResettingItinerary(true);
+                  try {
+                    const currentItems = itineraries.filter(i => i.trip_id === selectedTrip.id);
+                    for (const it of currentItems) {
+                      await db.itinerary_items.delete(it.id);
+                      await queueSyncAction('itinerary_items', 'delete', { id: it.id });
                     }
-                  } else if (isLocationOrStayChanged) {
-                    // Transition Day: Depart from previous hotel/stay if available
-                    if (prevHotelPlace) {
-                      dayElements.push({
-                        place: prevHotelPlace,
-                        isFixedEndpoint: true,
-                        endpointType: 'stay_origin',
-                        label: `🏨 Depart: ${prevHotelPlace.name}`
-                      });
+                    for (const it of resetBackupSnapshot.itineraries) {
+                      await db.itinerary_items.put(it);
+                      await queueSyncAction('itinerary_items', 'insert', it);
                     }
-                    // If Transit to Stay First is checked, drop bags / check-in at new hotel first
-                    if (hotelPlace && Boolean(driveToStayFirst)) {
-                      dayElements.push({
-                        place: hotelPlace,
-                        isFixedEndpoint: true,
-                        endpointType: 'stay_checkin',
-                        label: `🏨 Check-in / Bag Drop: ${hotelPlace.name}`
-                      });
-                    }
-                  } else if (hotelPlace && (stayBehavior === 'stay_night' || stayBehavior === 'checkout')) {
-                    // Regular Day (same hotel/location)
-                    const firstItemIsHotel = dayItems.length > 0 && String(dayItems[0].place_id) === String(hotelPlace.id);
-                    if (!firstItemIsHotel) {
-                      dayElements.push({
-                        place: hotelPlace,
-                        isFixedEndpoint: true,
-                        endpointType: 'stay_origin',
-                        label: stayBehavior === 'checkout' ? `🏨 Checkout: ${hotelPlace.name}` : `🏨 Stay: ${hotelPlace.name}`
-                      });
-                    }
+                    const restoredTrip = {
+                      ...selectedTrip,
+                      notes: resetBackupSnapshot.notes,
+                      start_address_id: resetBackupSnapshot.start_address_id,
+                      stop_address_id: resetBackupSnapshot.stop_address_id
+                    };
+                    await db.trips.update(selectedTrip.id, restoredTrip);
+                    await queueSyncAction('trips', 'update', restoredTrip);
+                    setSelectedTrip(restoredTrip);
+                    setResetBackupSnapshot(null);
+                  } catch (err) {
+                    console.error('Error undoing itinerary reset:', err);
+                  } finally {
+                    setIsResettingItinerary(false);
                   }
-
-                  // 2. Sightseeing Stops
-                  dayItems.forEach(item => {
-                    const stopPlace = combinedPlaces.find(p => String(p.id) === String(item.place_id));
-                    if (stopPlace) {
-                      dayElements.push({ place: stopPlace, itemObj: item, isHotel: false });
-                    }
-                  });
-
-                  // 3. Closing Endpoints (Stay overnight / Next stay for intermediate days)
-                  if (!isLastDay && hotelPlace && (stayBehavior === 'stay_night' || stayBehavior === 'late_checkin')) {
-                    const lastItem = dayItems[dayItems.length - 1];
-                    const lastItemIsHotel = lastItem && String(lastItem.place_id) === String(hotelPlace.id);
-                    if (!lastItemIsHotel) {
-                      dayElements.push({
-                        place: hotelPlace,
-                        isFixedEndpoint: true,
-                        endpointType: 'stay_return',
-                        label: stayBehavior === 'late_checkin' ? `🏨 Late Check-in: ${hotelPlace.name}` : `🏨 Stay: ${hotelPlace.name}`
-                      });
-                    }
-                  } else if (stayBehavior === 'checkout' && !isLastDay) {
-                    const nextDay = itineraryDays[dIdx + 1];
-                    if (nextDay) {
-                      const nextHotelId = hotelsObj[nextDay.date];
-                      const nextHotelPlace = nextHotelId ? combinedPlaces.find(p => String(p.id) === String(nextHotelId)) : null;
-                      const nextLocId = getScalarDayLocationId(notesObj.dayLocations, nextDay.date) || null;
-                      const nextLocObj = nextLocId ? (locations || []).find(l => String(l.id) === String(nextLocId)) : null;
-
-                      if (nextHotelPlace) {
-                        dayElements.push({
-                          place: nextHotelPlace,
-                          isFixedEndpoint: true,
-                          endpointType: 'next_stay',
-                          label: `🏨 Next Stay: ${nextHotelPlace.name}`
-                        });
-                      } else if (nextLocObj) {
-                        dayElements.push({
-                          place: {
-                            ...nextLocObj,
-                            id: `next_loc_${nextLocObj.id}`,
-                            name: nextLocObj.name,
-                            category: 'Location',
-                            is_location: true
-                          },
-                          isFixedEndpoint: true,
-                          endpointType: 'next_location',
-                          label: `📍 Next Location: ${nextLocObj.name}`
-                        });
-                      }
-                    }
-                  }
-
-                  // Calculate distances list for this day
-                  const dayDistancesList = [];
-                  let dayTotalDistance = 0;
-                  let dayTotalDuration = 0;
-                  for (let i = 1; i < dayElements.length; i++) {
-                    const p1 = dayElements[i - 1].place;
-                    const p2 = dayElements[i].place;
-                    if (p1 && p2) {
-                      const segKey = `${day.date}_${p1.id}_${p2.id}`;
-                      const segConfig = segmentTransport[segKey] || {};
-                      const mode = segConfig.mode || 'drive';
-
-                      if (p1.latitude === p2.latitude && p1.longitude === p2.longitude) {
-                        dayDistancesList.push({ distance: 0, duration: 0, mode });
-                        continue;
-                      }
-
-                      if (mode === 'flight') {
-                        const hav = Math.round(getHaversine(p1, p2) * 10) / 10;
-                        const customDur = segConfig.durationMinutes ? parseInt(segConfig.durationMinutes, 10) : Math.round(hav / 800 * 60) + 60;
-                        const distObj = { distance: hav, duration: customDur, mode: 'flight', notes: segConfig.notes };
-                        dayDistancesList.push(distObj);
-                        dayTotalDistance += hav;
-                        dayTotalDuration += customDur;
-                      } else if (mode === 'train' || mode === 'ferry') {
-                        const hav = Math.round(getHaversine(p1, p2) * 10) / 10;
-                        const customDur = segConfig.durationMinutes ? parseInt(segConfig.durationMinutes, 10) : Math.round(hav / (mode === 'train' ? 100 : 30) * 60);
-                        const distObj = { distance: hav, duration: customDur, mode, notes: segConfig.notes };
-                        dayDistancesList.push(distObj);
-                        dayTotalDistance += hav;
-                        dayTotalDuration += customDur;
+                }}
+                onOpenResetConfirm={() => setShowResetConfirmModal(true)}
+                onOpenTransitModal={(tab) => {
+                  setTransitModalTab(tab);
+                  setShowTransitModal(true);
+                }}
+                onUpdateTripNotes={async (nextNotesObj) => {
+                  const updated = { ...selectedTrip, notes: JSON.stringify(nextNotesObj) };
+                  await queueSyncAction('trips', 'update', updated);
+                  setSelectedTrip(updated);
+                }}
+                onSelectHotel={handleSelectHotel}
+                onMoveItineraryItem={handleMoveItineraryItem}
+                onMoveItineraryItemToDate={handleMoveItineraryItemToDate}
+                onInsertPlaceToDay={async (dayDate, placeId, targetIdx, currentDayItems) => {
+                  const newItem = {
+                    id: generateUUID(),
+                    trip_id: selectedTrip.id,
+                    date: dayDate,
+                    place_id: placeId,
+                    sequence_order: targetIdx + 1,
+                    distance_from_prev: null,
+                    duration_from_prev: null
+                  };
+                  if (targetIdx >= currentDayItems.length) {
+                    await queueSyncAction('itinerary_items', 'insert', newItem);
+                  } else {
+                    const updatedDayItems = [...currentDayItems];
+                    updatedDayItems.splice(targetIdx, 0, newItem);
+                    for (let i = 0; i < updatedDayItems.length; i++) {
+                      const it = updatedDayItems[i];
+                      if (it.id === newItem.id) {
+                        await queueSyncAction('itinerary_items', 'insert', { ...it, sequence_order: i + 1 });
                       } else {
-                        const key = `${p1.id}-${p2.id}`;
-                        let distObj = distances[key];
-                        if (distObj === undefined) {
-                          const hav = getHaversine(p1, p2);
-                          distObj = { distance: hav, duration: Math.round(hav / 40 * 60), mode };
-                        } else if (typeof distObj === 'object') {
-                          distObj = { ...distObj, mode };
-                        } else {
-                          distObj = { distance: distObj, duration: 0, mode };
-                        }
-                        if (segConfig.durationMinutes) {
-                          distObj = { ...distObj, duration: parseInt(segConfig.durationMinutes, 10), notes: segConfig.notes };
-                        }
-                        dayDistancesList.push(distObj);
-                        dayTotalDistance += (typeof distObj === 'object' ? distObj.distance : distObj);
-                        dayTotalDuration += (typeof distObj === 'object' ? (distObj.duration || 0) : 0);
+                        await queueSyncAction('itinerary_items', 'update', { ...it, sequence_order: i + 1, distance_from_prev: null, duration_from_prev: null });
                       }
-                    } else {
-                      dayDistancesList.push({ distance: 0, duration: 0, mode: 'drive' });
                     }
                   }
-                  dayTotalDistance = Math.round(dayTotalDistance * 10) / 10;
-
-                  return (
-                    <div 
-                      key={day.date}
-                      onDragOver={(e) => e.preventDefault()}
-                      onDrop={async (e) => {
-                        e.preventDefault();
-                        const rawData = e.dataTransfer.getData('text/plain');
-                        if (!rawData) return;
-                        try {
-                          const data = JSON.parse(rawData);
-                          if (data.type === 'place') {
-                            if (data.itemId && data.sourceDay) {
-                              await handleMoveItineraryItemToDate(data.itemId, data.sourceDay, day.date, dayItems.length);
-                            } else {
-                              const newItem = {
-                                id: generateUUID(),
-                                trip_id: selectedTrip.id,
-                                date: day.date,
-                                place_id: data.id,
-                                sequence_order: dayItems.length + 1,
-                                distance_from_prev: null,
-                                duration_from_prev: null
-                              };
-                              await queueSyncAction('itinerary_items', 'insert', newItem);
-                            }
-                          } else if (data.type === 'folder') {
-                            const folderPlaces = places.filter(p => p.location_id === data.id);
-                            let addedCount = 0;
-                            for (const fp of folderPlaces) {
-                              const newItem = {
-                                id: generateUUID(),
-                                trip_id: selectedTrip.id,
-                                date: day.date,
-                                place_id: fp.id,
-                                sequence_order: dayItems.length + addedCount + 1,
-                                distance_from_prev: null,
-                                duration_from_prev: null
-                              };
-                              await queueSyncAction('itinerary_items', 'insert', newItem);
-                              addedCount++;
-                            }
-                          }
-                        } catch (err) {
-                          console.error('Drop error:', err);
-                        }
-                      }}
-                      style={{
-                        background: 'var(--bg-surface-elevated)',
-                        border: selectedMapDay === day.date ? `2px solid ${color}` : `2px dashed ${color}`,
-                        boxShadow: selectedMapDay === day.date ? `0 0 14px ${color}40` : 'none',
-                        borderRadius: '6px',
-                        padding: '12px',
-                        transition: 'border 0.2s ease, box-shadow 0.2s ease'
-                      }}
-                    >
-                      <h4 
-                        onClick={() => setSelectedMapDay(prev => prev === day.date ? null : day.date)}
-                        style={{ 
-                          margin: '0 0 10px 0', 
-                          fontSize: '0.88rem', 
-                          color: color, 
-                          display: 'flex', 
-                          alignItems: 'center', 
-                          justifyContent: 'space-between',
-                          cursor: 'pointer',
-                          padding: '5px 8px',
-                          borderRadius: '6px',
-                          background: selectedMapDay === day.date ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.02)',
-                          transition: 'background 0.2s ease',
-                          border: '1px solid var(--border-glass)'
-                        }}
-                        title={selectedMapDay === day.date ? 'Click to show all days on map' : 'Click to view this day on the map'}
-                      >
-                        <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: color, display: 'inline-block' }} />
-                          <span style={{ fontWeight: 600 }}>{day.label}</span>
-                          {selectedMapDay === day.date && (
-                            <span style={{ fontSize: '0.68rem', color: '#fff', background: color, padding: '1px 6px', borderRadius: '3px', fontWeight: 'bold' }}>
-                              👁️ On Map
-                            </span>
-                          )}
-                        </span>
-                        <span style={{ 
-                          fontSize: '0.72rem', 
-                          fontWeight: 500, 
-                          color: 'var(--text-primary)',
-                          background: 'rgba(59, 130, 246, 0.12)',
-                          border: '1px solid rgba(59, 130, 246, 0.25)',
-                          borderRadius: '4px',
-                          padding: '2px 8px',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px'
-                        }}>
-                          <span>Total: {dayTotalDistance} km</span>
-                          {dayTotalDuration > 0 && (
-                            <span style={{ color: 'var(--text-secondary)' }}>
-                              ({formatDuration(dayTotalDuration)})
-                            </span>
-                          )}
-                        </span>
-                      </h4>
-
-                      {/* Subtle 1-Line Outbound Transit Tag for Day 1 */}
-                      {isFirstDay && (
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '4px 8px',
-                          marginBottom: '8px',
-                          background: 'rgba(59, 130, 246, 0.08)',
-                          border: '1px solid rgba(59, 130, 246, 0.25)',
-                          borderRadius: '4px',
-                          fontSize: '0.73rem'
-                        }}>
-                          <span style={{ color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            <span>{outboundJourney.mode === 'flight' ? '🛫' : outboundJourney.mode === 'train' ? '🚆' : outboundJourney.mode === 'bus' ? '🚌' : '🚗'}</span>
-                            <span style={{ fontWeight: 500 }}>
-                              {formatJourneyTagText(outboundJourney, true, startAddrObj, null)}
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTransitModalTab('outbound');
-                              setShowTransitModal(true);
-                            }}
-                            style={{
-                              background: 'none',
-                              border: 'none',
-                              color: 'var(--accent-primary)',
-                              fontSize: '0.72rem',
-                              cursor: 'pointer',
-                              padding: '2px 4px',
-                              fontWeight: 500,
-                              flexShrink: 0
-                            }}
-                          >
-                            ✏️ Edit
-                          </button>
-                        </div>
-                      )}
-
-                      {/* Compact Day Configuration Toolbar */}
-                      <div style={{
-                        background: 'rgba(255,255,255,0.02)',
-                        border: '1px solid var(--border-glass)',
-                        borderRadius: '6px',
-                        padding: '8px 10px',
-                        marginBottom: '10px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px'
-                      }}>
-                        <div style={{
-                          display: 'grid',
-                          gridTemplateColumns: (isFirstDay || isLastDay) ? 'repeat(auto-fit, minmax(160px, 1fr))' : 'repeat(auto-fit, minmax(180px, 1fr))',
-                          gap: '8px'
-                        }}>
-                          {/* 1. Location Select */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            <label style={{ fontSize: '0.65rem', textTransform: 'uppercase', fontWeight: 600, color: 'var(--text-muted)', margin: 0 }}>📍 Location</label>
-                            <div style={{ background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '2px 6px', height: '30px', display: 'flex', alignItems: 'center' }}>
-                              <select
-                                className="form-control"
-                                value={(() => {
-                                  const notesObj = safeParseNotes(selectedTrip?.notes);
-                                  return getScalarDayLocationId(notesObj.dayLocations, day.date);
-                                })()}
-                                onChange={async (e) => {
-                                  const locVal = e.target.value;
-                                  const notesObj = safeParseNotes(selectedTrip?.notes);
-                                  notesObj.dayLocations = notesObj.dayLocations || {};
-                                  if (locVal) {
-                                    notesObj.dayLocations[day.date] = locVal;
-                                  } else {
-                                    delete notesObj.dayLocations[day.date];
-                                  }
-                                  const updated = {
-                                    ...selectedTrip,
-                                    notes: JSON.stringify(notesObj)
-                                  };
-                                  await queueSyncAction('trips', 'update', updated);
-                                  setSelectedTrip(updated);
-                                }}
-                                style={{ width: '100%', height: '24px', fontSize: '0.75rem', padding: '0', background: 'transparent', border: 'none', color: 'var(--text-primary)', margin: 0, outline: 'none' }}
-                              >
-                                <option value="" style={{ background: 'var(--bg-surface)' }}>-- All / Any Location --</option>
-                                {locations.filter(l => l.is_folder !== 1 && (stopFilterLocationIds.length === 0 || stopFilterLocationIds.includes(l.id))).map(loc => (
-                                  <option key={loc.id} value={loc.id} style={{ background: 'var(--bg-surface)' }}>📁 {loc.name}</option>
-                                ))}
-                              </select>
-                            </div>
-                          </div>
-
-                          {/* 2. Stay Select */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            <label style={{ fontSize: '0.65rem', textTransform: 'uppercase', fontWeight: 600, color: 'var(--text-muted)', margin: 0 }}>🏨 Stay</label>
-                            <div style={{ background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '2px 6px', height: '30px', display: 'flex', alignItems: 'center' }}>
-                              <select
-                                className="form-control"
-                                value={(() => {
-                                  const notesObj = safeParseNotes(selectedTrip?.notes);
-                                  const rawHotelId = notesObj.hotels ? notesObj.hotels[day.date] : '';
-                                  const savedHotelId = Array.isArray(rawHotelId) ? (rawHotelId[0] || '') : rawHotelId;
-                                  if (!savedHotelId) return '';
-                                  const matched = places.find(p => String(p.id) === String(savedHotelId));
-                                  return String(matched ? matched.id : savedHotelId);
-                                })()}
-                                onChange={(e) => handleSelectHotel(day.date, e.target.value)}
-                                style={{ width: '100%', height: '24px', fontSize: '0.75rem', padding: '0', background: 'transparent', border: 'none', color: 'var(--text-primary)', margin: 0, outline: 'none' }}
-                              >
-                                <option value="" style={{ background: 'var(--bg-surface)' }}>-- Unassigned Stay --</option>
-                                {(() => {
-                                  const notesObj = safeParseNotes(selectedTrip?.notes);
-                                  const assignedDayLocId = getScalarDayLocationId(notesObj.dayLocations, day.date) || null;
-                                  const targetLocIds = assignedDayLocId 
-                                    ? [assignedDayLocId] 
-                                    : (stopFilterLocationIds.length > 0 ? stopFilterLocationIds : []);
-                                  const rawHotelId = notesObj.hotels ? notesObj.hotels[day.date] : null;
-                                  const currentHotelId = Array.isArray(rawHotelId) ? (rawHotelId[0] || null) : rawHotelId;
-
-                                  return places.filter(p => {
-                                    const isHotel = isStayPlace(p);
-                                    if (!isHotel) return false;
-                                    if (currentHotelId && String(p.id) === String(currentHotelId)) return true; // ALWAYS preserve selected hotel
-                                    return targetLocIds.length === 0 || targetLocIds.includes(p.location_id);
-                                  }).map(p => (
-                                    <option key={p.id} value={p.id} style={{ background: 'var(--bg-surface)' }}>{p.name} ({p.category})</option>
-                                  ));
-                                })()}
-                              </select>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Stay Behavior Pill Buttons & Drive-to-Stay Toggle Row */}
-                        {(hotelPlace || (isFirstDay && Boolean(startAddrObj) && Boolean(hotelPlace))) && (
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', paddingTop: '4px', borderTop: '1px solid var(--border-glass)' }}>
-                            {hotelPlace && (
-                              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                                {[
-                                  { id: 'stay_night', label: '🔄 Stay here at night' },
-                                  { id: 'checkout', label: '➡️ Checkout from Hotel' },
-                                  { id: 'late_checkin', label: '🏁 Late check-in' }
-                                ].map(opt => {
-                                  const isSel = stayBehavior === opt.id;
-                                  return (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={async () => {
-                                        const curNotes = safeParseNotes(selectedTrip.notes);
-                                        curNotes.dayStayBehaviors = curNotes.dayStayBehaviors || {};
-                                        curNotes.dayStayBehaviors[day.date] = opt.id;
-                                        const updated = { ...selectedTrip, notes: JSON.stringify(curNotes) };
-                                        await queueSyncAction('trips', 'update', updated);
-                                        setSelectedTrip(updated);
-                                      }}
-                                      style={{
-                                        padding: '3px 8px',
-                                        fontSize: '0.68rem',
-                                        borderRadius: '4px',
-                                        border: isSel ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                                        background: isSel ? 'rgba(124, 58, 237, 0.2)' : 'var(--bg-app)',
-                                        color: isSel ? 'var(--accent-primary-hover, #a78bfa)' : 'var(--text-secondary)',
-                                        fontWeight: isSel ? 600 : 'normal',
-                                        cursor: 'pointer',
-                                        transition: 'all 0.15s ease'
-                                      }}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            {(isFirstDay || isLocationOrStayChanged) && Boolean(hotelPlace) && (
-                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', cursor: 'pointer', margin: 0, color: 'var(--text-secondary)', userSelect: 'none' }}>
-                                <input 
-                                  type="checkbox" 
-                                  checked={Boolean(driveToStayFirst)}
-                                  onChange={async (e) => {
-                                    const checked = e.target.checked;
-                                    const curNotes = safeParseNotes(selectedTrip.notes);
-                                    curNotes.dayEndpoints = curNotes.dayEndpoints || {};
-                                    curNotes.dayEndpoints[day.date] = { ...(curNotes.dayEndpoints[day.date] || {}), driveToStayFirst: checked };
-                                    const updated = { ...selectedTrip, notes: JSON.stringify(curNotes) };
-                                    await queueSyncAction('trips', 'update', updated);
-                                    setSelectedTrip(updated);
-                                  }}
-                                  style={{ width: '13px', height: '13px', accentColor: 'var(--accent-primary)', cursor: 'pointer' }}
-                                />
-                                <span>{(isFirstDay ? isMultiModalOutbound : true) ? '🏨 Transit to stay first' : '🏨 Drive to stay first'}</span>
-                              </label>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                        {dayElements.map((el, idx) => {
-                          const place = el.place;
-                          return (
-                            <React.Fragment key={`${place.id}-${idx}`}>
-                              {el.isFixedEndpoint ? (
-                                <div style={{
-                                  background: el.endpointType?.includes('home') 
-                                    ? 'var(--endpoint-bg, rgba(74, 222, 128, 0.08))' 
-                                    : el.endpointType === 'transit_hub'
-                                    ? 'rgba(59, 130, 246, 0.08)'
-                                    : 'rgba(139, 92, 246, 0.08)',
-                                  border: el.endpointType?.includes('home') 
-                                    ? '1px solid var(--endpoint-border, rgba(74, 222, 128, 0.35))' 
-                                    : el.endpointType === 'transit_hub'
-                                    ? '1px solid rgba(59, 130, 246, 0.35)'
-                                    : `1px solid ${color}`,
-                                  padding: '8px 12px',
-                                  borderRadius: '4px',
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  fontSize: '0.8rem',
-                                  fontWeight: 500
-                                }}>
-                                  <span style={{ color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                    <span style={{ 
-                                      color: el.endpointType?.includes('home') 
-                                        ? 'var(--endpoint-color, #4ade80)' 
-                                        : el.endpointType === 'transit_hub'
-                                        ? '#60a5fa'
-                                        : 'inherit', 
-                                      fontWeight: 600 
-                                    }}>
-                                      {el.label || place.name}
-                                    </span>
-                                    {place.category && (
-                                      <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', fontWeight: 'normal' }}>
-                                        ({place.category})
-                                      </span>
-                                    )}
-                                    {el.details && (
-                                      <span style={{ fontSize: '0.7rem', color: '#93c5fd', background: 'rgba(59, 130, 246, 0.15)', padding: '1px 6px', borderRadius: '4px', fontWeight: 500 }}>
-                                        {el.details}
-                                      </span>
-                                    )}
-                                  </span>
-                                </div>
-                              ) : (
-                                <div 
-                                  draggable={true}
-                                  onDragStart={(e) => {
-                                    e.dataTransfer.setData('text/plain', JSON.stringify({ type: 'place', id: el.itemObj.place_id, itemId: el.itemObj.id, sourceDay: day.date }));
-                                  }}
-                                  onDragOver={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    const rect = e.currentTarget.getBoundingClientRect();
-                                    const isTop = (e.clientY - rect.top) < rect.height / 2;
-                                    setDragOverTarget({ id: el.itemObj.id, pos: isTop ? 'before' : 'after' });
-                                  }}
-                                  onDragLeave={() => {
-                                    setDragOverTarget(prev => prev && prev.id === el.itemObj.id ? null : prev);
-                                  }}
-                                  onDrop={async (e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    setDragOverTarget(null);
-                                    const rawData = e.dataTransfer.getData('text/plain');
-                                    if (!rawData) return;
-                                    try {
-                                      const data = JSON.parse(rawData);
-                                      const rect = e.currentTarget.getBoundingClientRect();
-                                      const isTop = (e.clientY - rect.top) < rect.height / 2;
-                                      const currentItemIdx = dayItems.findIndex(i => i.id === el.itemObj.id);
-                                      const targetIdx = isTop ? Math.max(0, currentItemIdx) : currentItemIdx + 1;
-
-                                      if (data.type === 'place') {
-                                        if (data.itemId && data.sourceDay) {
-                                          await handleMoveItineraryItemToDate(data.itemId, data.sourceDay, day.date, targetIdx);
-                                        } else {
-                                          const newItem = {
-                                            id: generateUUID(),
-                                            trip_id: selectedTrip.id,
-                                            date: day.date,
-                                            place_id: data.id,
-                                            sequence_order: targetIdx + 1,
-                                            distance_from_prev: null,
-                                            duration_from_prev: null
-                                          };
-                                          const updatedDayItems = [...dayItems];
-                                          updatedDayItems.splice(targetIdx, 0, newItem);
-                                          for (let i = 0; i < updatedDayItems.length; i++) {
-                                            const it = updatedDayItems[i];
-                                            if (it.id === newItem.id) {
-                                              await queueSyncAction('itinerary_items', 'insert', { ...it, sequence_order: i + 1 });
-                                            } else {
-                                              await queueSyncAction('itinerary_items', 'update', { ...it, sequence_order: i + 1, distance_from_prev: null, duration_from_prev: null });
-                                            }
-                                          }
-                                        }
-                                      } else if (data.type === 'folder') {
-                                        const folderPlaces = places.filter(p => p.location_id === data.id);
-                                        let offset = 0;
-                                        for (const fp of folderPlaces) {
-                                          const newItem = {
-                                            id: generateUUID(),
-                                            trip_id: selectedTrip.id,
-                                            date: day.date,
-                                            place_id: fp.id,
-                                            sequence_order: targetIdx + offset + 1,
-                                            distance_from_prev: null,
-                                            duration_from_prev: null
-                                          };
-                                          await queueSyncAction('itinerary_items', 'insert', newItem);
-                                          offset++;
-                                        }
-                                      }
-                                    } catch (err) {
-                                      console.error('Stop drop error:', err);
-                                    }
-                                  }}
-                                  style={{
-                                    background: 'var(--bg-app)',
-                                    borderTop: dragOverTarget?.id === el.itemObj.id && dragOverTarget?.pos === 'before' ? '2px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                                    borderBottom: dragOverTarget?.id === el.itemObj.id && dragOverTarget?.pos === 'after' ? '2px solid var(--accent-primary)' : '1px solid var(--border-glass)',
-                                    borderLeft: '1px solid var(--border-glass)',
-                                    borderRight: '1px solid var(--border-glass)',
-                                    padding: '8px 12px',
-                                    borderRadius: '4px',
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    cursor: 'grab',
-                                    transition: 'border 0.15s ease'
-                                  }}
-                                >
-                                  {(() => {
-                                    const placeIdx = allPlacesSorted.findIndex(x => x.id === place.id);
-                                    const isHome = place.is_home === true;
-                                    const placeNum = isHome ? '🏠' : (placeIdx !== -1 ? placeIdx + 1 : (dayItems.indexOf(el.itemObj) + 1));
-                                    return (
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden', flexWrap: 'wrap' }}>
-                                        <span style={{
-                                          width: '20px',
-                                          height: '20px',
-                                          borderRadius: '50%',
-                                          background: isHome ? '#4ade80' : color,
-                                          color: isHome ? '#000' : '#fff',
-                                          fontSize: '0.7rem',
-                                          fontWeight: 'bold',
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          justifyContent: 'center',
-                                          flexShrink: 0
-                                        }}>
-                                          {placeNum}
-                                        </span>
-                                        <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                                          {place.name}
-                                        </span>
-                                        {place.category && (
-                                          <span style={{ fontSize: '0.68rem', color: isHome ? '#4ade80' : 'var(--text-secondary)', fontWeight: 'normal' }}>
-                                            ({place.category})
-                                          </span>
-                                        )}
-                                      </div>
-                                    );
-                                  })()}
-                                  <div style={{ display: 'flex', gap: '4px' }}>
-                                    <button
-                                      disabled={dayItems.indexOf(el.itemObj) === 0}
-                                      onClick={async () => {
-                                        const sIdx = dayItems.indexOf(el.itemObj);
-                                        await handleMoveItineraryItem(day.date, sIdx, sIdx - 1);
-                                      }}
-                                      style={{ padding: '2px 4px', fontSize: '0.7rem', background: 'none', border: 'none', cursor: 'pointer', color: dayItems.indexOf(el.itemObj) === 0 ? 'var(--text-muted)' : 'var(--text-primary)' }}
-                                      title="Move stop up"
-                                    >
-                                      ▲
-                                    </button>
-                                    <button
-                                      disabled={dayItems.indexOf(el.itemObj) === dayItems.length - 1}
-                                      onClick={async () => {
-                                        const sIdx = dayItems.indexOf(el.itemObj);
-                                        await handleMoveItineraryItem(day.date, sIdx, sIdx + 1);
-                                      }}
-                                      style={{ padding: '2px 4px', fontSize: '0.7rem', background: 'none', border: 'none', cursor: 'pointer', color: dayItems.indexOf(el.itemObj) === dayItems.length - 1 ? 'var(--text-muted)' : 'var(--text-primary)' }}
-                                      title="Move stop down"
-                                    >
-                                      ▼
-                                    </button>
-                                    <button
-                                      onClick={async () => {
-                                        await handleDeleteItineraryItem(el.itemObj.id);
-                                      }}
-                                      style={{ padding: '2px 4px', fontSize: '0.7rem', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--danger)' }}
-                                      title="Remove stop"
-                                    >
-                                      ✕
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-
-                              {idx < dayElements.length - 1 && (() => {
-                                const p1 = dayElements[idx].place;
-                                const p2 = dayElements[idx + 1].place;
-                                const segKey = `${day.date}_${p1.id}_${p2.id}`;
-                                const segConfig = segmentTransport[segKey] || {};
-                                const currentMode = segConfig.mode || 'drive';
-                                const modeIconMap = { drive: '🚗', flight: '✈️', train: '🚆', walk: '🚶', ferry: '⛴️' };
-                                const modeIcon = modeIconMap[currentMode] || '🚗';
-                                const distInfo = dayDistancesList[idx] || { distance: 0, duration: 0 };
-                                const distKm = typeof distInfo === 'object' ? distInfo.distance : distInfo;
-                                const durMins = typeof distInfo === 'object' ? distInfo.duration : 0;
-
-                                return (
-                                  <div style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    fontSize: '0.7rem',
-                                    color: 'var(--text-secondary)',
-                                    background: 'transparent',
-                                    borderRadius: '4px',
-                                    padding: '2px 6px 2px 14px',
-                                    margin: '1px 6px',
-                                    borderLeft: `2px dashed ${color}80`,
-                                    gap: '8px'
-                                  }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden' }}>
-                                      <span>
-                                        {distKm} km {durMins > 0 ? `(${formatDuration(durMins)})` : ''}
-                                      </span>
-                                      {segConfig.notes && (
-                                        <span style={{ fontSize: '0.68rem', color: 'var(--accent-primary)', fontStyle: 'italic', textOverflow: 'ellipsis', whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                                          • {segConfig.notes}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => setEditingSegment({
-                                        dayDate: day.date,
-                                        fromName: p1.name,
-                                        toName: p2.name,
-                                        segKey,
-                                        mode: currentMode,
-                                        durationMinutes: segConfig.durationMinutes || (durMins > 0 ? durMins : ''),
-                                        notes: segConfig.notes || ''
-                                      })}
-                                      style={{
-                                        background: 'var(--bg-app)',
-                                        border: '1px solid var(--border-glass)',
-                                        borderRadius: '4px',
-                                        padding: '2px 6px',
-                                        fontSize: '0.7rem',
-                                        color: 'var(--text-primary)',
-                                        cursor: 'pointer',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '4px',
-                                        flexShrink: 0
-                                      }}
-                                      title="Change travel mode or custom duration"
-                                    >
-                                      <span>{modeIcon}</span>
-                                      <span style={{ textTransform: 'capitalize' }}>{currentMode}</span>
-                                      <span style={{ fontSize: '0.6rem', color: 'var(--text-muted)' }}>⚙️</span>
-                                    </button>
-                                  </div>
-                                );
-                              })()}
-                            </React.Fragment>
-                          );
-                        })}
-                        {dayItems.length === 0 && (
-                          <div style={{ padding: '8px', fontSize: '0.75rem', color: 'var(--text-muted)', textAlign: 'center' }}>
-                            Drag places here to plan the day
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Subtle 1-Line Return Transit Tag for Last Day */}
-                      {isLastDay && (
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '4px 8px',
-                          marginTop: '8px',
-                          background: 'rgba(168, 85, 247, 0.08)',
-                          border: '1px solid rgba(168, 85, 247, 0.25)',
-                          borderRadius: '4px',
-                          fontSize: '0.73rem'
-                        }}>
-                          <span style={{ color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            <span>{returnJourney.mode === 'flight' ? '🛬' : returnJourney.mode === 'train' ? '🚆' : returnJourney.mode === 'bus' ? '🚌' : '🚗'}</span>
-                            <span style={{ fontWeight: 500 }}>
-                              {formatJourneyTagText(returnJourney, false, null, stopAddrObj)}
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTransitModalTab('return');
-                              setShowTransitModal(true);
-                            }}
-                            style={{
-                              background: 'none',
-                              border: 'none',
-                              color: 'var(--accent-primary)',
-                              fontSize: '0.72rem',
-                              cursor: 'pointer',
-                              padding: '2px 4px',
-                              fontWeight: 500,
-                              flexShrink: 0
-                            }}
-                          >
-                            ✏️ Edit
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                }}
+                onInsertFolderToDay={async (dayDate, folderId, startIdx) => {
+                  const folderPlaces = places.filter(p => p.location_id === folderId);
+                  let offset = 0;
+                  for (const fp of folderPlaces) {
+                    const newItem = {
+                      id: generateUUID(),
+                      trip_id: selectedTrip.id,
+                      date: dayDate,
+                      place_id: fp.id,
+                      sequence_order: startIdx + offset + 1,
+                      distance_from_prev: null,
+                      duration_from_prev: null
+                    };
+                    await queueSyncAction('itinerary_items', 'insert', newItem);
+                    offset++;
+                  }
+                }}
+                onDeleteItineraryItem={handleDeleteItineraryItem}
+                onOpenSegmentEditor={setEditingSegment}
+                onOptimizeDay={handleOptimizeDayRoute}
+                optimizeUndoBanner={optimizeUndoState}
+                onUndoOptimize={handleUndoOptimizeDayRoute}
+                onDismissOptimizeUndo={() => setOptimizeUndoState(null)}
+                tripWeatherDays={tripWeatherDays}
+                weatherEnabled={weatherPrefs.enabled}
+                tempUnit={weatherPrefs.unit}
+                findUserAddress={findUserAddress}
+                formatJourneyTagText={formatJourneyTagText}
+                isStayPlace={isStayPlace}
+                getHaversine={getHaversine}
+              />
             </div>
 
             <div style={{
-              flex: isMobile ? '1 1 100%' : '0 0 30%',
+              flex: isMobile ? '1 1 100%' : (wsBankCollapsed ? '0 0 40px' : '0 0 30%'),
               display: isMobile && activeMobilePane !== 'bank' ? 'none' : 'flex',
               flexDirection: 'column',
               height: '100%',
               background: 'var(--bg-surface)',
-              position: 'relative'
+              position: 'relative',
+              transition: 'flex-basis 0.2s ease'
             }}>
+              {!isMobile && wsBankCollapsed ? (
+                <button
+                  type="button"
+                  className="tb-ws-collapsed-rail"
+                  onClick={() => setWsBankCollapsed(false)}
+                  title="Expand Places Bank"
+                >
+                  <span>◂</span>
+                  <span className="tb-ws-rail-label">Places Bank</span>
+                </button>
+              ) : (
+                <>
               <div style={{ padding: '16px', borderBottom: '1px solid var(--border-glass)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                  <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-primary)' }}>Places Bank</h3>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-primary)' }}>Places Bank</h3>
+                    {!isMobile && (
+                      <button
+                        type="button"
+                        className="tb-ws-quiet-btn"
+                        onClick={() => setWsBankCollapsed(true)}
+                        title="Collapse Places Bank"
+                        aria-label="Collapse Places Bank"
+                      >
+                        ▸
+                      </button>
+                    )}
+                  </div>
                   <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'nowrap' }}>
                     <button 
                       className="btn btn-primary"
@@ -10790,6 +10202,8 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   );
                 })()}
               </div>
+                </>
+              )}
             </div>
 
           </div>

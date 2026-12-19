@@ -10,6 +10,7 @@ import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.
 import { trackApiCall } from '../utils/apiTracker.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import MapView from './MapView.jsx';
+import AnimatedCoverSlideshow from './common/AnimatedCoverSlideshow.jsx';
 import MoveToFolderModal from './MoveToFolderModal.jsx';
 import ImmichLocationImportModal from './ImmichLocationImportModal.jsx';
 import SearchableSelect from './SearchableSelect.jsx';
@@ -128,31 +129,19 @@ function FolderCover({ folderId, locations, getFeaturedPhoto }) {
     )
   );
 
-  const [index, setIndex] = React.useState(0);
-
-  React.useEffect(() => {
-    if (images.length <= 1) return;
-    const interval = setInterval(() => {
-      setIndex(prev => (prev + 1) % images.length);
-    }, 3000);
-    return () => clearInterval(interval);
-  }, [images.length, brokenTick]);
-
-  const safeIndex = images.length > 0 ? index % images.length : 0;
-  const activeImg = images[safeIndex] || FALLBACK_LOCATION_IMG;
-
   return (
-    <img 
-      src={activeImg} 
-      onError={(e) => {
-        e.target.onerror = null;
-        if (activeImg && activeImg !== FALLBACK_LOCATION_IMG) {
-          markBrokenImageUrl(activeImg);
+    <AnimatedCoverSlideshow
+      entityId={`folder-${folderId}`}
+      images={images}
+      fallbackSrc={FALLBACK_LOCATION_IMG}
+      alt="Folder Cover"
+      disabled={images.length <= 1}
+      onBrokenUrl={(badUrl) => {
+        if (badUrl && badUrl !== FALLBACK_LOCATION_IMG) {
+          markBrokenImageUrl(badUrl);
           setBrokenTick(t => t + 1);
         }
-        e.target.src = FALLBACK_LOCATION_IMG;
-      }} 
-      alt="Folder Cover" 
+      }}
     />
   );
 }
@@ -236,6 +225,11 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
   }, [selectedLocation?.id, currentFolderId]);
+
+  // Clear stale list search query when navigating into or out of a folder
+  useEffect(() => {
+    setListSearchQuery('');
+  }, [currentFolderId]);
 
   // Searchable Tag State
   const [tagSearch, setTagSearch] = useState('');
@@ -891,13 +885,16 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     return path;
   };
 
-  // Helper: Get ancestor folder names for a parent_id
-  const getAncestorFolderNames = React.useCallback((parentId) => {
+  // Helper: Get ancestor folder names for a parent_id (optionally stopping at stopAtFolderId)
+  const getAncestorFolderNames = React.useCallback((parentId, stopAtFolderId = null) => {
     if (!parentId || parentId === 'null' || parentId === 'undefined') return [];
     const names = [];
     let currentId = parentId;
     let depth = 0;
     while (currentId && depth < 20) {
+      if (stopAtFolderId !== null && stopAtFolderId !== undefined && stopAtFolderId !== '' && String(currentId) === String(stopAtFolderId)) {
+        break;
+      }
       const parent = locations.find(l => String(l.id) === String(currentId));
       if (parent) {
         names.unshift(parent.name);
@@ -3639,17 +3636,26 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
   }
 
   const currentFolder = currentFolderId ? locations.find(l => String(l.id) === String(currentFolderId)) : null;
+  const isInsideFolder = currentFolderId !== null && currentFolderId !== undefined && currentFolderId !== '';
+  const currentFolderDescendantIds = isInsideFolder
+    ? new Set(getAllChildLocationIds(currentFolderId).map(id => String(id)))
+    : null;
 
   const processedLocations = locations.filter(loc => {
-    // Filter by folder scope
-    if (!listSearchQuery.trim()) {
+    // Filter by folder scope:
+    // - Inside a specific folder/location: ALWAYS stay strictly inside this folder
+    //   (direct children when idle; direct + nested descendants when searching).
+    // - At root: top-level items when idle; global across all locations when searching.
+    if (isInsideFolder) {
+      if (!listSearchQuery.trim()) {
+        if (String(loc.parent_id) !== String(currentFolderId)) return false;
+      } else {
+        if (!currentFolderDescendantIds.has(String(loc.id))) return false;
+      }
+    } else if (!listSearchQuery.trim()) {
       const parentId = loc.parent_id;
       const hasActiveParent = parentId && parentId !== 'null' && parentId !== 'undefined' && locations.some(l => String(l.id) === String(parentId));
-      if (currentFolderId === null || currentFolderId === undefined || currentFolderId === '') {
-        if (hasActiveParent) return false;
-      } else {
-        if (String(parentId) !== String(currentFolderId)) return false;
-      }
+      if (hasActiveParent) return false;
     }
     // Search query
     if (listSearchQuery.trim()) {
@@ -3664,8 +3670,8 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         .filter(p => String(p.location_id) === String(loc.id))
         .some(p => p.name?.toLowerCase().includes(q) || p.notes?.toLowerCase().includes(q) || p.category?.toLowerCase().includes(q));
 
-      // Check ancestor folder names if this location was moved into a parent folder
-      const ancestorNames = getAncestorFolderNames(loc.parent_id);
+      // Check ancestor folder names (stopping at currentFolderId when inside a folder so parent folder name doesn't match every child)
+      const ancestorNames = getAncestorFolderNames(loc.parent_id, isInsideFolder ? currentFolderId : null);
       const ancestorMatch = ancestorNames.some(n => n.toLowerCase().includes(q));
 
       // If this is a folder, also check recursive child locations and their places
@@ -3912,23 +3918,30 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             </div>
           </div>
           <div className="card-content">
-            {loc.parent_id && loc.parent_id !== 'null' && loc.parent_id !== 'undefined' && listSearchQuery.trim() && (
-              <div style={{ 
-                fontSize: '0.72rem', 
-                color: 'var(--accent-secondary)', 
-                display: 'inline-flex', 
-                alignItems: 'center', 
-                gap: '4px', 
-                marginBottom: '2px',
-                background: 'rgba(6, 182, 212, 0.14)',
-                padding: '2px 6px',
-                borderRadius: '4px',
-                width: 'fit-content'
-              }}>
-                <Folder size={11} />
-                <span>{getAncestorFolderNames(loc.parent_id).join(' > ')}</span>
-              </div>
-            )}
+            {(() => {
+              if (!loc.parent_id || loc.parent_id === 'null' || loc.parent_id === 'undefined' || !listSearchQuery.trim()) {
+                return null;
+              }
+              const relAncestors = getAncestorFolderNames(loc.parent_id, isInsideFolder ? currentFolderId : null);
+              if (relAncestors.length === 0) return null;
+              return (
+                <div style={{ 
+                  fontSize: '0.72rem', 
+                  color: 'var(--accent-secondary)', 
+                  display: 'inline-flex', 
+                  alignItems: 'center', 
+                  gap: '4px', 
+                  marginBottom: '2px',
+                  background: 'rgba(6, 182, 212, 0.14)',
+                  padding: '2px 6px',
+                  borderRadius: '4px',
+                  width: 'fit-content'
+                }}>
+                  <Folder size={11} />
+                  <span>{relAncestors.join(' > ')}</span>
+                </div>
+              );
+            })()}
             <h3 title={loc.name} className={loc.is_folder === 1 ? 'card-title-with-folder' : undefined}>
               {loc.is_folder === 1 && (
                 <Folder size={15} className="card-title-folder-icon" aria-hidden="true" />
@@ -4516,7 +4529,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         <input
           type="text"
           className="form-control"
-          placeholder="Search locations by name/notes..."
+          placeholder={currentFolder ? `Search sub-locations & places in ${currentFolder.name}...` : 'Search locations by name/notes...'}
           value={listSearchQuery}
           onChange={(e) => setListSearchQuery(e.target.value)}
           style={{ fontSize: '0.8rem', padding: '6px 34px 6px 12px', height: '34px' }}
@@ -5590,19 +5603,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             type="button"
             className="btn btn-secondary"
             onClick={() => {
-              const visibleLocs = locations.filter(loc => {
-                if (!listSearchQuery.trim()) {
-                  const parentId = loc.parent_id;
-                  const hasActiveParent = parentId && parentId !== 'null' && parentId !== 'undefined' && locations.some(l => String(l.id) === String(parentId));
-                  if (currentFolderId === null) {
-                    if (hasActiveParent) return false;
-                  } else {
-                    if (String(parentId) !== String(currentFolderId)) return false;
-                  }
-                }
-                return true;
-              });
-              const visibleIds = visibleLocs.map(l => l.id);
+              const visibleIds = processedLocations.map(l => l.id);
               const allSelected = visibleIds.length > 0 && visibleIds.every(id => selectedLocIds.includes(id));
               if (allSelected) {
                 setSelectedLocIds(prev => prev.filter(id => !visibleIds.includes(id)));

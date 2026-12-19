@@ -82,7 +82,8 @@ export default function MapView({
   gpsTrackPoints = [],
   cameraMode = 'auto',
   highlightedPointId = null,
-  onMarkerClick = null
+  onMarkerClick = null,
+  hidePinNumbers = false
 }) {
   const mapContainerRef = useRef(null);
   
@@ -377,7 +378,8 @@ export default function MapView({
                ? getDayColor(parseInt(p.dayLabel.replace(/\D/g, ''), 10) - 1)
                : '#6b7280');
              const seqVal = p.sequenceLabel !== undefined && p.sequenceLabel !== null ? p.sequenceLabel : (p.sequenceOrder !== undefined && p.sequenceOrder !== null ? p.sequenceOrder : null);
-             const markerLabel = String(seqVal !== null ? seqVal : getCategoryEmoji(p.category || p.type));
+             const isNumericSeq = seqVal !== null && /^\d+$/.test(String(seqVal));
+             const markerLabel = String(seqVal !== null && !(hidePinNumbers && isNumericSeq) ? seqVal : getCategoryEmoji(p.category || p.type));
              const dayBadge = p.dayLabel ? `<span style="position: absolute; top: -8px; right: -8px; background: ${color}; color: #fff; font-size: 0.65rem; padding: 2px 4px; border-radius: 4px; border: 1px solid var(--border-glass, rgba(255,255,255,0.15)); font-weight: bold; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">${p.dayLabel}</span>` : '';
 
              const pinContent = document.createElement('div');
@@ -738,7 +740,8 @@ export default function MapView({
 
         const dayBadge = p.dayLabel ? `<span style="position: absolute; top: -8px; right: -8px; background: ${pinPrimaryColor}; color: #fff; font-size: 0.65rem; padding: 2px 4px; border-radius: 4px; border: 1px solid ${isDark ? 'rgba(255,255,255,0.2)' : '#ffffff'}; font-weight: bold; box-shadow: 0 2px 4px rgba(0,0,0,0.4);">${p.dayLabel}</span>` : '';
         const leafletSeqVal = p.sequenceLabel !== undefined && p.sequenceLabel !== null ? p.sequenceLabel : (p.sequenceOrder !== undefined && p.sequenceOrder !== null ? p.sequenceOrder : null);
-        const markerLabel = String(leafletSeqVal !== null ? leafletSeqVal : getCategoryEmoji(p.category || p.type));
+        const isLeafletNumericSeq = leafletSeqVal !== null && /^\d+$/.test(String(leafletSeqVal));
+        const markerLabel = String(leafletSeqVal !== null && !(hidePinNumbers && isLeafletNumericSeq) ? leafletSeqVal : getCategoryEmoji(p.category || p.type));
 
         const markerHtml = `
           <div style="position: relative; width: 36px; height: 42px;">

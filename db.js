@@ -96,6 +96,11 @@ export async function initDatabase() {
       date_format TEXT DEFAULT 'YYYY-MM-DD',
       time_format TEXT DEFAULT '24h',
       base_currency TEXT DEFAULT 'USD',
+      default_landing_page TEXT DEFAULT 'home',
+      atlas_include_owntracks INTEGER DEFAULT 0,
+      weather_enabled INTEGER DEFAULT 1,
+      temp_unit TEXT DEFAULT 'C',
+      dismissed_notifications TEXT DEFAULT '{}',
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
@@ -269,6 +274,9 @@ export async function initDatabase() {
       latitude REAL NOT NULL,
       longitude REAL NOT NULL,
       accuracy REAL,
+      altitude REAL,
+      velocity REAL,
+      battery INTEGER,
       timestamp INTEGER NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -366,6 +374,19 @@ export async function initDatabase() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       UNIQUE(trip_id, user_id, trip_start_date)
     );
+
+    CREATE TABLE IF NOT EXISTS user_visited_countries (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      country_code TEXT NOT NULL,
+      country_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'visited',
+      visit_year INTEGER,
+      notes TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      UNIQUE(user_id, country_code)
+    );
   `;
 
   await db.exec(schema);
@@ -427,6 +448,14 @@ export async function initDatabase() {
   await db.run("ALTER TABLE user_configs ADD COLUMN date_format TEXT DEFAULT 'YYYY-MM-DD'").catch(() => {});
   await db.run("ALTER TABLE user_configs ADD COLUMN time_format TEXT DEFAULT '24h'").catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN last_seen_version TEXT').catch(() => {});
+  await db.run('ALTER TABLE gps_logs ADD COLUMN altitude REAL').catch(() => {});
+  await db.run('ALTER TABLE gps_logs ADD COLUMN velocity REAL').catch(() => {});
+  await db.run('ALTER TABLE gps_logs ADD COLUMN battery INTEGER').catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN default_landing_page TEXT DEFAULT 'home'").catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN atlas_include_owntracks INTEGER DEFAULT 0').catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN weather_enabled INTEGER DEFAULT 1').catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN temp_unit TEXT DEFAULT 'C'").catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN dismissed_notifications TEXT DEFAULT '{}'").catch(() => {});
 
   // Auto-promote earliest registered user to Admin if no admin exists yet
   try {

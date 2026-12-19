@@ -13,6 +13,13 @@ import JourneyTransitBanner from './JourneyTransitBanner.jsx';
 import { getFeaturedPhotoUrl } from '../utils/photoResolver.js';
 import MapView from './MapView.jsx';
 import { formatAppDate, onDateFormatChange } from '../utils/dateFormatter.js';
+import {
+  formatCachedAgeShort,
+  formatTempRange,
+  getWeatherPrefs,
+  loadPointWeather,
+  loadTripWeather
+} from '../utils/weatherCache.js';
 
 const formatDuration = (mins) => {
   if (!mins || isNaN(mins) || mins <= 0) return '';
@@ -876,7 +883,78 @@ export default function TripMode({ token }) {
   const stopAddrObj = (isLastDay && currentTrip?.stop_address_id && lastDayGoHome) ? findUserAddress(currentTrip.stop_address_id) : null;
 
   const assignedDayLocId = dayLocations[displayDayStr] || (activeDayObj ? dayLocations[activeDayObj.label] : null) || (activeDayObj ? dayLocations[`Day ${activeDayObj.dayNumber}`] : null) || '';
-  const assignedDayLocName = (locations || []).find(l => String(l.id) === String(assignedDayLocId))?.name || '';
+  const assignedDayLocObj = (locations || []).find(l => String(l.id) === String(assignedDayLocId)) || null;
+  const assignedDayLocName = assignedDayLocObj?.name || '';
+
+  // Offline-first Open-Meteo Weather for Trip Mode active day
+  const [weatherPrefs, setWeatherPrefs] = useState(() => getWeatherPrefs());
+  const [tripWeatherState, setTripWeatherState] = useState({ days: {}, fromCache: false, isStale: false, cachedAt: null });
+  const [pointFallbackWx, setPointFallbackWx] = useState(null);
+  const [showWeatherDetails, setShowWeatherDetails] = useState(false);
+
+  useEffect(() => {
+    const onWxPrefs = (e) => setWeatherPrefs(e.detail || getWeatherPrefs());
+    window.addEventListener('tb_weather_prefs_changed', onWxPrefs);
+    return () => window.removeEventListener('tb_weather_prefs_changed', onWxPrefs);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentTrip?.id || !weatherPrefs.enabled) {
+      setTripWeatherState({ days: {}, fromCache: false, isStale: false, cachedAt: null });
+      return;
+    }
+    loadTripWeather(currentTrip.id, token).then((res) => {
+      if (!cancelled && res) {
+        setTripWeatherState({
+          days: res.enabled ? (res.days || {}) : {},
+          fromCache: Boolean(res.fromCache),
+          isStale: Boolean(res.isStale),
+          cachedAt: res.cachedAt || null
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrip?.id, currentTrip?.start_date, currentTrip?.notes, token, weatherPrefs.enabled]);
+
+  const activeDayWeatherFromTrip = tripWeatherState.days?.[displayDayStr] || null;
+
+  useEffect(() => {
+    let cancelled = false;
+    setShowWeatherDetails(false);
+    if (!weatherPrefs.enabled || activeDayWeatherFromTrip) {
+      setPointFallbackWx(null);
+      return;
+    }
+    const coordSource =
+      (assignedDayLocObj?.latitude != null && assignedDayLocObj?.longitude != null && assignedDayLocObj) ||
+      (hotelPlace?.latitude != null && hotelPlace?.longitude != null && hotelPlace) ||
+      null;
+    if (!coordSource) {
+      setPointFallbackWx(null);
+      return;
+    }
+    loadPointWeather(coordSource.latitude, coordSource.longitude, token).then((res) => {
+      if (!cancelled && res?.enabled && res.weather) {
+        setPointFallbackWx({
+          weather: res.weather,
+          isStale: Boolean(res.isStale),
+          cachedAt: res.cachedAt || null
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [displayDayStr, activeDayWeatherFromTrip, assignedDayLocObj?.latitude, assignedDayLocObj?.longitude, hotelPlace?.latitude, hotelPlace?.longitude, token, weatherPrefs.enabled]);
+
+  const activeTripModeWeather = weatherPrefs.enabled
+    ? (activeDayWeatherFromTrip || pointFallbackWx?.weather || null)
+    : null;
+  const activeWeatherIsStale = activeDayWeatherFromTrip ? tripWeatherState.isStale : Boolean(pointFallbackWx?.isStale);
+  const activeWeatherCachedAt = activeDayWeatherFromTrip ? tripWeatherState.cachedAt : (pointFallbackWx?.cachedAt || null);
 
   // Inter-day location & stay transition detection for Trip Mode
   const prevDay = activeDayIndex > 0 ? itineraryDays[activeDayIndex - 1] : null;
@@ -1901,9 +1979,9 @@ export default function TripMode({ token }) {
               )}
             </div>
 
-            {/* Row 2: Location and Stay Badges */}
-            {(assignedDayLocName || hotelPlace) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+            {/* Row 2: Location, Stay, and Offline-Resilient Open-Meteo Weather Chip */}
+            {(assignedDayLocName || hotelPlace || activeTripModeWeather) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px', position: 'relative' }}>
                 {assignedDayLocName && (
                   <span 
                     title={assignedDayLocName}
@@ -1942,6 +2020,66 @@ export default function TripMode({ token }) {
                     🏨 Stay: {hotelPlace.name}
                   </span>
                 )}
+                {activeTripModeWeather && (
+                  <button
+                    type="button"
+                    className="tb-tripmode-wx-chip"
+                    onClick={() => setShowWeatherDetails((prev) => !prev)}
+                    aria-expanded={showWeatherDetails}
+                    title={`${activeTripModeWeather.label}${activeWeatherIsStale ? ' (Offline cached)' : ''}`}
+                  >
+                    <span>{activeTripModeWeather.icon}</span>
+                    <strong>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</strong>
+                    {activeTripModeWeather.precipProbPct != null && activeTripModeWeather.precipProbPct >= 20 && (
+                      <span className="tb-hier-rain">💧{activeTripModeWeather.precipProbPct}%</span>
+                    )}
+                    {activeTripModeWeather.kind === 'typical' && <small>Typical</small>}
+                    {activeWeatherIsStale && activeWeatherCachedAt && (
+                      <small className="tb-wx-cached-tag">Cached {formatCachedAgeShort(activeWeatherCachedAt)}</small>
+                    )}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Expandable Weather Breakdown Card in Trip Mode */}
+            {activeTripModeWeather && showWeatherDetails && (
+              <div className="tb-tripmode-wx-card" role="region" aria-label="Today's weather breakdown">
+                <div className="tb-wx-pop-head">
+                  <strong>
+                    {activeTripModeWeather.icon} {activeTripModeWeather.label}
+                    {assignedDayLocName ? ` · ${assignedDayLocName}` : ''}
+                  </strong>
+                  <button
+                    type="button"
+                    className="tb-icon-ghost-btn"
+                    onClick={() => setShowWeatherDetails(false)}
+                    aria-label="Close weather details"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <div className="tb-wx-pop-grid">
+                  <span>Range: <b>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</b></span>
+                  {activeTripModeWeather.precipProbPct != null && (
+                    <span>Rain: <b>{activeTripModeWeather.precipProbPct}%</b></span>
+                  )}
+                  {activeTripModeWeather.windKmh != null && (
+                    <span>Wind: <b>{activeTripModeWeather.windKmh} km/h</b></span>
+                  )}
+                  {activeTripModeWeather.uvIndex != null && (
+                    <span>UV: <b>{activeTripModeWeather.uvIndex}</b></span>
+                  )}
+                  {activeTripModeWeather.sunrise && <span>Sunrise: <b>{activeTripModeWeather.sunrise}</b></span>}
+                  {activeTripModeWeather.sunset && <span>Sunset: <b>{activeTripModeWeather.sunset}</b></span>}
+                </div>
+                <small className="tb-wx-pop-source">
+                  {activeWeatherIsStale && activeWeatherCachedAt
+                    ? `Offline cached snapshot (${formatCachedAgeShort(activeWeatherCachedAt)}) · Open-Meteo`
+                    : activeTripModeWeather.kind === 'typical'
+                    ? '5-year historical seasonal typical · Open-Meteo'
+                    : 'Live forecast · Open-Meteo'}
+                </small>
               </div>
             )}
 

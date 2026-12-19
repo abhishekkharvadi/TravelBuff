@@ -123,13 +123,18 @@ export const resolveCollectionCover = ({
 
   const customUrl = formatPhotoUrl(collection.cover_image);
   if (customUrl && isUsablePhotoUrl(customUrl)) {
-    return { url: customUrl, source: 'custom', fallbackGradient };
+    return { url: customUrl, urls: [customUrl], source: 'custom', fallbackGradient };
   }
 
   const candidates = collectCollectionCandidatePhotos({ colItems, locations, places, photos });
   if (candidates.length > 0) {
-    return { url: candidates[0].url, source: 'auto', fallbackGradient };
+    return {
+      url: candidates[0].url,
+      urls: candidates.map(c => c.url),
+      source: 'auto',
+      fallbackGradient
+    };
   }
 
-  return { url: null, source: 'gradient', fallbackGradient };
+  return { url: null, urls: [], source: 'gradient', fallbackGradient };
 };

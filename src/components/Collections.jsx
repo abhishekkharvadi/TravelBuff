@@ -4,6 +4,7 @@ import { db, queueSyncAction, generateUUID } from '../clientDb.js';
 import { ArrowLeft, Plus, X, Folder, Eye, Compass, Trash2, Edit, Search, ChevronRight, ChevronDown, Sparkles, Layers, Sliders, Check, CheckSquare, Filter, Image as ImageIcon, RotateCcw, Star } from 'lucide-react';
 import MapView from './MapView.jsx';
 import CollectionCoverPickerModal from './collection/CollectionCoverPickerModal.jsx';
+import AnimatedCoverSlideshow from './common/AnimatedCoverSlideshow.jsx';
 import { collectCollectionCandidatePhotos, resolveCollectionCover } from './collection/collectionCoverUtils.js';
 import {
   getDescendantLocationIds,
@@ -2433,14 +2434,25 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
                       )}
 
                       {showImg ? (
-                        <img
-                          src={cover.url}
-                          alt={col.name}
-                          loading="lazy"
-                          onError={() => {
-                            setBrokenCoverIds(prev => ({ ...prev, [col.id]: true }));
-                          }}
-                        />
+                        cover.source === 'auto' && Array.isArray(cover.urls) && cover.urls.length > 1 ? (
+                          <AnimatedCoverSlideshow
+                            entityId={`collection-${col.id}`}
+                            images={cover.urls}
+                            alt={col.name}
+                            onAllBroken={() => {
+                              setBrokenCoverIds(prev => ({ ...prev, [col.id]: true }));
+                            }}
+                          />
+                        ) : (
+                          <img
+                            src={cover.url}
+                            alt={col.name}
+                            loading="lazy"
+                            onError={() => {
+                              setBrokenCoverIds(prev => ({ ...prev, [col.id]: true }));
+                            }}
+                          />
+                        )
                       ) : (
                         <div
                           className="collection-card-media-fallback"
