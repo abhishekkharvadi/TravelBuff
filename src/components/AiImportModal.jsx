@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Sparkles, X, Loader, Search, Check, Trash2, Plus, MapPin, RotateCcw, Clock, MoreVertical, Save, Calendar, Code, CheckCircle, Home } from 'lucide-react';
 import { db, queueSyncAction, generateUUID } from '../clientDb.js';
@@ -17,92 +17,162 @@ const toSentenceTitleCase = (str) => {
 const FilterableSelect = ({ value, onChange, options, placeholder, isMulti = false, activeValues = [], hasError = false }) => {
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
-  
-  const filteredOptions = options.filter(opt => 
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const containerRef = useRef(null);
+  const triggerRef = useRef(null);
+  const optionRefs = useRef([]);
+
+  const filteredOptions = options.filter(opt =>
     opt.name.toLowerCase().includes(query.toLowerCase())
   );
-  
+
+  // Scoped pointerdown outside-click + Escape dismissal (replaces twitchy onMouseLeave)
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handlePointerDown = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setIsOpen(false);
+        setQuery('');
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsOpen(false);
+        setQuery('');
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [query, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const el = optionRefs.current[highlightedIndex];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [highlightedIndex, isOpen]);
+
+  const handleSelectOption = (opt) => {
+    if (!opt) return;
+    if (isMulti) {
+      onChange(opt.id);
+    } else {
+      onChange(opt.id || opt.name);
+      setIsOpen(false);
+      setQuery('');
+      triggerRef.current?.focus();
+    }
+  };
+
+  const handleSearchKeyDown = (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filteredOptions.length > 0) {
+        setHighlightedIndex((prev) => (prev + 1) % filteredOptions.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filteredOptions.length > 0) {
+        setHighlightedIndex((prev) => (prev - 1 + filteredOptions.length) % filteredOptions.length);
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (filteredOptions[highlightedIndex]) {
+        handleSelectOption(filteredOptions[highlightedIndex]);
+      }
+    }
+  };
+
+  const displayLabel = isMulti
+    ? (activeValues.length > 0 ? `${activeValues.length} selected` : placeholder)
+    : (options.find(o => o.id === value || o.name === value || (typeof o.id === 'string' && typeof value === 'string' && o.id.toLowerCase() === value.toLowerCase()))?.name || value || placeholder);
+
   return (
-    <div style={{ position: 'relative', width: '100%' }} onMouseLeave={() => setIsOpen(false)}>
-      <div 
-        style={{ 
-          padding: '6px 10px', 
-          fontSize: '0.78rem', 
-          backgroundColor: 'var(--bg-app)', 
-          border: hasError ? '1px solid rgba(239, 68, 68, 0.6)' : '1px solid var(--border-glass)', 
-          borderRadius: '4px',
-          cursor: 'pointer',
-          minHeight: '28px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          color: hasError && !value ? '#ef4444' : 'var(--text-primary)'
+    <div ref={containerRef} style={{ position: 'relative', width: '100%' }}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`tb-fselect-trigger${hasError && !value ? ' has-error' : ''}`}
+        aria-expanded={isOpen}
+        aria-haspopup="listbox"
+        onClick={() => setIsOpen((prev) => !prev)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown' && !isOpen) {
+            e.preventDefault();
+            setIsOpen(true);
+          }
         }}
-        onClick={() => setIsOpen(!isOpen)}
       >
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%', flex: 1, marginRight: '4px' }}>
-          {isMulti ? (activeValues.length > 0 ? `${activeValues.length} selected` : placeholder) : (options.find(o => o.id === value || o.name === value || (typeof o.id === 'string' && typeof value === 'string' && o.id.toLowerCase() === value.toLowerCase()))?.name || value || placeholder)}
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%', flex: 1 }}>
+          {displayLabel}
         </span>
-        <span>▾</span>
-      </div>
-      
+        <span aria-hidden="true">▾</span>
+      </button>
+
       {isOpen && (
-        <div style={{ 
-          position: 'absolute', 
-          top: '30px', 
-          left: 0, 
-          right: 0, 
-          backgroundColor: 'var(--bg-surface)', 
-          border: '1px solid var(--border-glass)', 
-          borderRadius: '4px',
-          zIndex: 999,
-          boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
-          padding: '6px'
-        }}>
-          <input 
+        <div className="tb-fselect-panel" onClick={(e) => e.stopPropagation()}>
+          <input
             autoFocus
-            type="text" 
+            type="text"
             className="form-control"
-            style={{ padding: '4px 8px', fontSize: '0.75rem', marginBottom: '6px', width: '100%', backgroundColor: 'var(--bg-app)', color: 'var(--text-primary)', border: '1px solid var(--border-glass)' }}
+            aria-label={`Filter ${placeholder || 'options'}`}
+            style={{ padding: '5px 8px', fontSize: '0.76rem', marginBottom: '6px', width: '100%', backgroundColor: 'var(--bg-app)', color: 'var(--text-primary)', border: '1px solid var(--border-glass)' }}
             placeholder="Type to filter..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onClick={(e) => e.stopPropagation()}
+            onKeyDown={handleSearchKeyDown}
           />
-          <div style={{ maxHeight: '120px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <div role="listbox" aria-multiselectable={isMulti || undefined} style={{ maxHeight: '150px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
             {filteredOptions.length === 0 ? (
-              <span style={{ padding: '4px', fontSize: '0.72rem', color: 'var(--text-muted)' }}>No matches</span>
+              <span style={{ padding: '6px 4px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>No matches</span>
             ) : (
-              filteredOptions.map((opt) => {
+              filteredOptions.map((opt, idx) => {
+                const isHighlighted = idx === highlightedIndex;
                 if (isMulti) {
                   const isSel = activeValues.includes(opt.id);
                   return (
-                    <label key={opt.id} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '4px', fontSize: '0.75rem', cursor: 'pointer', margin: 0, color: 'var(--text-primary)' }} onClick={(e) => e.stopPropagation()}>
-                      <input 
-                        type="checkbox" 
+                    <label
+                      key={opt.id}
+                      ref={(el) => { optionRefs.current[idx] = el; }}
+                      className={`tb-fselect-option${isHighlighted ? ' is-highlighted' : ''}${isSel ? ' is-selected' : ''}`}
+                      style={{ margin: 0 }}
+                      onMouseEnter={() => setHighlightedIndex(idx)}
+                    >
+                      <input
+                        type="checkbox"
                         checked={isSel}
                         onChange={() => onChange(opt.id)}
                       />
-                      {opt.name}
+                      <span>{opt.name}</span>
                     </label>
                   );
-                } else {
-                  const isOptSelected = value === opt.id || value === opt.name || (typeof opt.id === 'string' && typeof value === 'string' && opt.id.toLowerCase() === value.toLowerCase());
-                  return (
-                    <div 
-                      key={opt.id}
-                      style={{ padding: '4px 6px', fontSize: '0.75rem', cursor: 'pointer', borderRadius: '3px', color: 'var(--text-primary)', backgroundColor: isOptSelected ? 'var(--bg-surface-elevated)' : 'transparent' }}
-                      onClick={() => {
-                        onChange(opt.id || opt.name);
-                        setIsOpen(false);
-                      }}
-                      onMouseEnter={(e) => e.target.style.backgroundColor = 'var(--bg-surface-elevated)'}
-                      onMouseLeave={(e) => e.target.style.backgroundColor = isOptSelected ? 'var(--bg-surface-elevated)' : 'transparent'}
-                    >
-                      {opt.name}
-                    </div>
-                  );
                 }
+                const isOptSelected = value === opt.id || value === opt.name || (typeof opt.id === 'string' && typeof value === 'string' && opt.id.toLowerCase() === value.toLowerCase());
+                return (
+                  <div
+                    key={opt.id}
+                    ref={(el) => { optionRefs.current[idx] = el; }}
+                    role="option"
+                    aria-selected={isOptSelected}
+                    className={`tb-fselect-option${isHighlighted ? ' is-highlighted' : ''}${isOptSelected ? ' is-selected' : ''}`}
+                    onClick={() => handleSelectOption(opt)}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                  >
+                    <span>{opt.name}</span>
+                  </div>
+                );
               })
             )}
           </div>

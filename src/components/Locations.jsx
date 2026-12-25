@@ -4,13 +4,16 @@ import {
   ArrowLeft, MapPin, Plus, Check, Square, Star, Image as ImageIcon, Trash2, Archive, 
   Search, X, Edit, Edit2, Eye, Navigation, PlusCircle, Compass, RefreshCw,
   Folder, FolderPlus, FolderInput, Layers, CheckSquare, Filter, Sparkles,
-  CheckCircle2, Circle, RotateCcw
+  CheckCircle2, Circle, RotateCcw, Map as MapIcon
 } from 'lucide-react';
 import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.js';
 import { trackApiCall } from '../utils/apiTracker.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import MapView from './MapView.jsx';
 import AnimatedCoverSlideshow from './common/AnimatedCoverSlideshow.jsx';
+import ExpandableNotes from './common/ExpandableNotes.jsx';
+import PlaceAddToTripPopover from './location/PlaceAddToTripPopover.jsx';
+import { buildHash } from '../router.js';
 import MoveToFolderModal from './MoveToFolderModal.jsx';
 import ImmichLocationImportModal from './ImmichLocationImportModal.jsx';
 import SearchableSelect from './SearchableSelect.jsx';
@@ -164,6 +167,8 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
   const tags = useLiveQuery(() => db.tags.toArray()) || [];
   const entityTags = useLiveQuery(() => db.entity_tags.toArray()) || [];
   const photos = useLiveQuery(() => db.entity_photos.toArray()) || [];
+  const trips = useLiveQuery(() => db.trips.toArray()) || [];
+  const itineraries = useLiveQuery(() => db.itinerary_items.toArray()) || [];
   const customCategories = useLiveQuery(() => db.custom_categories.where('type').equals('place').toArray()) || [];
   const defaultCategories = [
     { id: 'default-hotel', name: 'hotel', icon: '🏨', type: 'place' },
@@ -283,7 +288,44 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     setPlaceLat('');
     setPlaceLon('');
     setPlaceNotes('');
+    setLocationDetailTab('places');
+    setMobileShowDetailMap(false);
   }, [selectedLocation?.id]);
+
+  // Detail & Folder Sub-Tab + Mobile Map Toggle States (v8.1.0)
+  const [locationDetailTab, setLocationDetailTab] = useState('places');
+  const [folderDetailTab, setFolderDetailTab] = useState('sublocations');
+  const [mobileShowDetailMap, setMobileShowDetailMap] = useState(false);
+
+  useEffect(() => {
+    setFolderDetailTab('sublocations');
+    setMobileShowDetailMap(false);
+  }, [currentFolderId]);
+
+  const handleOpenTripFromHistory = (tripName) => {
+    if (!tripName) return;
+    window.location.hash = buildHash('trips', { name: tripName });
+  };
+
+  const handleDetailSubTabKeyDown = (e, tabIds, currentId, setter) => {
+    const idx = tabIds.indexOf(currentId);
+    if (idx === -1) return;
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabIds.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabIds.length) % tabIds.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabIds.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextId = tabIds[nextIdx];
+      setter(nextId);
+      const targetBtn = document.getElementById(`tb-loc-subtab-${nextId}`);
+      if (targetBtn) {
+        targetBtn.focus();
+        targetBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+  };
 
   // Visit History details for active location
   const [visitsHistory, setVisitsHistory] = useState([]);
@@ -2424,7 +2466,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     const aggregatedVisits = getAggregatedVisits(targetLoc);
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', zIndex: 10 }}>
+      <div className="tb-loc-right-col">
         {/* Map View */}
         <div style={{ height: '350px', minHeight: '300px', borderRadius: 'var(--radius-lg)', overflow: 'hidden', flexShrink: 0 }}>
           {validPoints.length > 0 ? (
@@ -2969,660 +3011,774 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
           )}
         </header>
 
-        {/* Split Page Layout: Left for Options/Lists, Right for Map */}
-        <div className="location-detail-grid">
-          {/* Left Column: All Options & Sub-places */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
-            {/* Visit History */}
-            {visitsHistory.length > 0 && (
-              <div style={{ background: '#1c1b22', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)' }}>
-                <h4 style={{ marginBottom: '8px', fontSize: '0.9rem', color: 'var(--accent-secondary)' }}>Visit History</h4>
-                <ul style={{ paddingLeft: '20px', fontSize: '0.85rem' }}>
-                  {visitsHistory.map(v => (
-                    <li key={v.id} style={{ marginBottom: '6px' }}>
-                      Visited on trip <b>{v.name}</b> ({v.start_date} to {v.end_date})
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Tags Section */}
-            <div>
-              <h4 style={{ marginBottom: '8px' }}>{selectedLocation.is_folder === 1 ? 'Folder Tags' : 'Location Tags'}</h4>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                {getEntityTagsList(selectedLocation.id).map(t => (
-                  <span 
-                    key={t.id} 
-                    className="tag-badge" 
-                    style={{ 
-                      background: t.color ? `${t.color}22` : 'rgba(255, 255, 255, 0.08)',
-                      borderColor: t.color ? `${t.color}55` : 'var(--border-glass)'
-                    }}
-                  >
-                    <span>{t.name}</span>
-                    <span 
-                      className="tag-remove-btn"
-                      onClick={() => handleRemoveTagFromEntity(selectedLocation.id, t.id)}
-                      title={`Remove tag "${t.name}"`}
-                    >
-                      <X size={12} />
-                    </span>
-                  </span>
-                ))}
-                {/* Searchable Tag Dropdown */}
-                <div style={{ position: 'relative', display: 'inline-block', zIndex: 95 }}>
-                  <input
-                    type="text"
-                    placeholder="+ Add Tag..."
-                    className="form-control"
-                    value={tagSearch}
-                    onChange={(e) => {
-                      setTagSearch(e.target.value);
-                      setShowTagDropdown(true);
-                    }}
-                    onFocus={() => setShowTagDropdown(true)}
-                    style={{
-                      background: '#1a1a24',
-                      border: '1px solid var(--border-glass)',
-                      borderRadius: '4px',
-                      padding: '4px 8px',
-                      fontSize: '0.8rem',
-                      color: 'var(--text-primary)',
-                      width: '120px'
-                    }}
-                  />
-                  {showTagDropdown && (
-                    <div style={{
-                      position: 'absolute',
-                      top: '100%',
-                      left: 0,
-                      background: 'var(--bg-surface-elevated)',
-                      border: '1px solid var(--border-glass)',
-                      borderRadius: 'var(--radius-sm)',
-                      zIndex: 100,
-                      maxHeight: '180px',
-                      overflowY: 'auto',
-                      width: '200px',
-                      marginTop: '4px',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.5)'
-                    }}>
-                      {tags
-                        .filter(t => !getEntityTagsList(selectedLocation.id).map(et => et.id).includes(t.id))
-                        .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
-                        .map(t => (
-                          <div
-                            key={t.id}
-                            onClick={async () => {
-                              await queueSyncAction('entity_tags', 'insert', { entity_id: selectedLocation.id, tag_id: t.id });
-                              setTagSearch('');
-                              setShowTagDropdown(false);
-                            }}
-                            style={{
-                              padding: '6px 12px',
-                              cursor: 'pointer',
-                              fontSize: '0.85rem',
-                              borderBottom: '1px solid var(--border-glass)',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '6px',
-                              background: 'transparent'
-                            }}
-                          >
-                            <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: t.color, display: 'inline-block' }}></span>
-                            {t.name}
-                          </div>
-                        ))}
-                      {tagSearch.trim() && !tags.some(t => t.name.toLowerCase() === tagSearch.trim().toLowerCase()) && (
-                        <div
-                          onClick={async () => {
-                            await handleCreateAndAssignTag(selectedLocation.id, tagSearch);
-                            setTagSearch('');
-                            setShowTagDropdown(false);
-                          }}
-                          style={{
-                            padding: '8px 12px',
-                            cursor: 'pointer',
-                            fontSize: '0.85rem',
-                            borderBottom: '1px solid var(--border-glass)',
-                            color: 'var(--accent-primary-hover)',
-                            fontWeight: '600',
-                            background: 'transparent'
-                          }}
-                        >
-                          + Create Tag "{tagSearch.trim()}"
-                        </div>
-                      )}
-                      {tags
-                        .filter(t => !getEntityTagsList(selectedLocation.id).map(et => et.id).includes(t.id))
-                        .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase())).length === 0 && !tagSearch.trim() && (
-                        <div style={{ padding: '8px 12px', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                          No matching tags
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {showTagDropdown && (
-                    <div 
-                      onClick={() => setShowTagDropdown(false)} 
-                      style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
-                    />
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Notes */}
-            <div>
-              <h4 style={{ marginBottom: '8px' }}>Notes</h4>
-              <textarea
-                className="form-control"
-                rows="4"
-                value={selectedLocation.notes}
-                onChange={(e) => {
-                  const updated = { ...selectedLocation, notes: e.target.value, created_at: new Date().toISOString() };
-                  setSelectedLocation(updated);
-                  queueSyncAction('locations', 'update', updated);
-                }}
-                placeholder="Record description, best season to visit, packing requirements..."
-              />
-            </div>
-
-            {/* Photo Gallery */}
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '8px' }}>
-                <h4 style={{ margin: 0 }}>Photo Gallery</h4>
-                <button 
-                  className="btn btn-secondary" 
-                  onClick={() => document.getElementById(`photo-upload-loc`).click()}
-                  style={{ width: 'auto', padding: '4px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                >
-                  <Plus size={12} /> Upload
-                </button>
-                <button 
-                  className="btn btn-secondary" 
-                  disabled={!!fetchingPhotoEntityIds[selectedLocation.id]}
-                  onClick={() => handleFetchPhotoForEntity(selectedLocation, false)}
-                  style={{ width: 'auto', padding: '4px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  title="Fetch cover image from Wikipedia / Google Maps"
-                >
-                  <RefreshCw size={12} className={fetchingPhotoEntityIds[selectedLocation.id] ? "sync-spinner" : ""} /> Fetch Cover Image
-                </button>
-                <input
-                  type="file"
-                  id="photo-upload-loc"
-                  accept="image/*"
-                  onChange={(e) => handlePhotoUpload(e, selectedLocation.id)}
-                  style={{ display: 'none' }}
-                />
-              </div>
-              <div className="photos-grid">
-                {photos.filter(p => p.entity_id === selectedLocation.id).map(photo => (
-                  <div key={photo.id} className="photo-thumb">
-                    <img 
-                      src={photo.file_path && !photo.file_path.startsWith('http') && !photo.file_path.startsWith('data:') && !photo.file_path.startsWith('/') ? '/' + photo.file_path : photo.file_path} 
-                      onError={(e) => { e.target.onerror = null; e.target.src = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600'; }}
-                      alt="Location visual" 
-                    />
-                    {photo.is_featured === 1 && <span className="featured-badge">Featured</span>}
-                    <div className="photo-actions">
-                      <button 
-                        className={`photo-action-btn ${photo.is_featured === 1 ? 'featured-btn' : ''}`} 
-                        onClick={() => handleSetFeaturedPhoto(photo)}
-                        title={photo.is_featured === 1 ? 'Current cover image' : 'Set as cover image'}
+        {/* Split Page Layout: Left Sub-Tab Workspace, Right Sticky Map */}
+        <div className={`location-detail-grid${mobileShowDetailMap ? '' : ' tb-mobile-map-collapsed'}`}>
+          {/* Left Column: Re-Prioritized Sub-Tabs (Places default | Notes & Photos | History) */}
+          <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+            {(() => {
+              const locPhotos = photos.filter(p => p.entity_id === selectedLocation.id);
+              const locTabIds = ['places', 'notes_photos', 'history'];
+              return (
+                <>
+                  <div className="tb-loc-subtabs-bar">
+                    <div className="tb-loc-subtabs" role="tablist" aria-label={`${selectedLocation.name} details`}>
+                      <button
+                        id="tb-loc-subtab-places"
+                        type="button"
+                        role="tab"
+                        aria-selected={locationDetailTab === 'places'}
+                        tabIndex={locationDetailTab === 'places' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setLocationDetailTab('places')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, locTabIds, 'places', setLocationDetailTab)}
                       >
-                        <Star size={12} fill={photo.is_featured === 1 ? '#f59e0b' : 'none'} />
+                        Places ({activeLocationPlaces.length})
                       </button>
-                      <button className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
-                        <Trash2 size={12} />
+                      <button
+                        id="tb-loc-subtab-notes_photos"
+                        type="button"
+                        role="tab"
+                        aria-selected={locationDetailTab === 'notes_photos'}
+                        tabIndex={locationDetailTab === 'notes_photos' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setLocationDetailTab('notes_photos')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, locTabIds, 'notes_photos', setLocationDetailTab)}
+                      >
+                        Notes & Photos ({locPhotos.length})
+                      </button>
+                      <button
+                        id="tb-loc-subtab-history"
+                        type="button"
+                        role="tab"
+                        aria-selected={locationDetailTab === 'history'}
+                        tabIndex={locationDetailTab === 'history' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setLocationDetailTab('history')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, locTabIds, 'history', setLocationDetailTab)}
+                      >
+                        History ({visitsHistory.length})
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      className="tb-loc-mobile-map-toggle"
+                      aria-pressed={mobileShowDetailMap}
+                      onClick={() => setMobileShowDetailMap(prev => !prev)}
+                    >
+                      <MapIcon size={14} aria-hidden="true" />
+                      <span>{mobileShowDetailMap ? 'Hide Map' : 'Map'}</span>
+                    </button>
                   </div>
-                ))}
-              </div>
-            </div>
 
-            {/* Places to Visit */}
-            <div style={{ borderTop: '1px solid var(--border-glass)', paddingTop: '24px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
-                <h3 style={{ margin: 0 }}>Places to Visit</h3>
-                <button 
-                  className="btn btn-primary" 
-                  onClick={() => {
-                    if (!showAddPlaceForm) {
-                      setPlaceName('');
-                      setPlaceLat(selectedLocation?.latitude ? selectedLocation.latitude.toString() : '');
-                      setPlaceLon(selectedLocation?.longitude ? selectedLocation.longitude.toString() : '');
-                      setPlaceCategory('Attraction');
-                      setPlaceNotes('');
-                      setPlaceSearchQuery('');
-                      setPlaceSearchResults([]);
-                      setShowAddPlaceForm(true);
-                    } else {
-                      setShowAddPlaceForm(false);
-                      setPlaceSearchQuery('');
-                      setPlaceSearchResults([]);
-                    }
-                  }}
-                  style={{ width: 'auto', padding: '4px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                >
-                  <Plus size={12} /> Add New Place
-                </button>
-              </div>
-
-              {/* Form to Add New Place (Toggleable) */}
-              {showAddPlaceForm && (
-                <form onSubmit={handleAddPlace} style={{ background: 'var(--bg-surface-elevated)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)', marginBottom: '20px' }}>
-                  
-                  {/* OSM Place Search */}
-                  <div className="form-group">
-                    <label>Search {localStorage.getItem('google_maps_api_key') && localStorage.getItem('google_maps_enabled') !== 'false' ? 'Google Maps' : 'OSM'} for Place / Landmark</label>
-                    <div className="search-input-wrapper" style={{ position: 'relative' }}>
-                      <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
-                      <input
-                        type="text"
-                        className="form-control"
-                        style={{ paddingLeft: '38px', paddingRight: placeSearchQuery ? '32px' : '12px' }}
-                        placeholder="Search landmarks, cafes, sights near this region..."
-                        value={placeSearchQuery}
-                        onChange={(e) => setPlaceSearchQuery(e.target.value)}
-                      />
-                      {placeSearchQuery && (
-                        <button
+                  {/* TAB 1 (DEFAULT): PLACES TO VISIT */}
+                  {locationDetailTab === 'places' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-places">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                        <h3 style={{ margin: 0 }}>Places to Visit</h3>
+                        <button 
                           type="button"
-                          className="search-clear-btn"
+                          className="btn btn-primary" 
                           onClick={() => {
-                            setPlaceSearchQuery('');
-                            setPlaceSearchResults([]);
+                            if (!showAddPlaceForm) {
+                              setPlaceName('');
+                              setPlaceLat(selectedLocation?.latitude ? selectedLocation.latitude.toString() : '');
+                              setPlaceLon(selectedLocation?.longitude ? selectedLocation.longitude.toString() : '');
+                              setPlaceCategory('Attraction');
+                              setPlaceNotes('');
+                              setPlaceSearchQuery('');
+                              setPlaceSearchResults([]);
+                              setShowAddPlaceForm(true);
+                            } else {
+                              setShowAddPlaceForm(false);
+                              setPlaceSearchQuery('');
+                              setPlaceSearchResults([]);
+                            }
                           }}
-                          title="Clear search"
+                          style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                         >
-                          <X size={14} />
+                          <Plus size={14} aria-hidden="true" /> Add New Place
                         </button>
-                      )}
-                    </div>
-                    {isSearchingPlace && <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '6px' }}>Searching {localStorage.getItem('google_maps_api_key') && localStorage.getItem('google_maps_enabled') !== 'false' ? 'Google Maps' : 'OSM'}...</p>}
-                    {placeSearchResults.length > 0 && (
-                      <div style={{
-                        background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)',
-                        borderRadius: 'var(--radius-sm)', marginTop: '8px', maxHeight: '150px', overflowY: 'auto',
-                        position: 'relative', zIndex: 10
-                      }}>
-                        {placeSearchResults.map((r, i) => (
-                          <div 
-                            key={i} 
-                            onClick={() => handleSelectPlaceSearchResult(r)}
-                            style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-glass)', cursor: 'pointer', fontSize: '0.85rem' }}
-                          >
-                            {r.display_name}
-                          </div>
-                        ))}
                       </div>
-                    )}
-                  </div>
 
-                  <div className="form-group">
-                    <label>Place Name</label>
-                    <input
-                      type="text"
-                      className="form-control"
-                      placeholder="e.g. Kyoto Imperial Palace, Starbucks..."
-                      required
-                      value={placeName}
-                      onChange={(e) => setPlaceName(e.target.value)}
-                    />
-                  </div>
+                      {/* Form to Add New Place (Toggleable) */}
+                      {showAddPlaceForm && (
+                        <form onSubmit={handleAddPlace} style={{ background: 'var(--bg-surface-elevated)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)', marginBottom: '20px' }}>
+                          
+                          {/* OSM Place Search */}
+                          <div className="form-group">
+                            <label>Search {localStorage.getItem('google_maps_api_key') && localStorage.getItem('google_maps_enabled') !== 'false' ? 'Google Maps' : 'OSM'} for Place / Landmark</label>
+                            <div className="search-input-wrapper" style={{ position: 'relative' }}>
+                              <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                              <input
+                                type="text"
+                                className="form-control"
+                                style={{ paddingLeft: '38px', paddingRight: placeSearchQuery ? '32px' : '12px' }}
+                                placeholder="Search landmarks, cafes, sights near this region..."
+                                value={placeSearchQuery}
+                                onChange={(e) => setPlaceSearchQuery(e.target.value)}
+                              />
+                              {placeSearchQuery && (
+                                <button
+                                  type="button"
+                                  className="search-clear-btn"
+                                  onClick={() => {
+                                    setPlaceSearchQuery('');
+                                    setPlaceSearchResults([]);
+                                  }}
+                                  title="Clear search"
+                                >
+                                  <X size={14} />
+                                </button>
+                              )}
+                            </div>
+                            {isSearchingPlace && <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '6px' }}>Searching {localStorage.getItem('google_maps_api_key') && localStorage.getItem('google_maps_enabled') !== 'false' ? 'Google Maps' : 'OSM'}...</p>}
+                            {placeSearchResults.length > 0 && (
+                              <div style={{
+                                background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)',
+                                borderRadius: 'var(--radius-sm)', marginTop: '8px', maxHeight: '150px', overflowY: 'auto',
+                                position: 'relative', zIndex: 10
+                              }}>
+                                {placeSearchResults.map((r, i) => (
+                                  <div 
+                                    key={i} 
+                                    onClick={() => handleSelectPlaceSearchResult(r)}
+                                    style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-glass)', cursor: 'pointer', fontSize: '0.85rem' }}
+                                  >
+                                    {r.display_name}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
 
-                  <div style={{ display: 'flex', gap: '12px' }}>
-                    <div className="form-group" style={{ flex: 1 }}>
-                      <label>Category</label>
-                      <select
-                        className="form-control"
-                        value={placeCategory}
-                        onChange={(e) => setPlaceCategory(e.target.value)}
-                      >
-                        {allCategories.map(c => (
-                          <option key={c.id} value={c.name}>{c.icon || '📌'} {c.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                     <div className="form-group" style={{ flex: 1 }}>
-                      <label>Latitude (Optional)</label>
-                      <input
-                        type="number"
-                        step="any"
-                        className="form-control"
-                        value={placeLat}
-                        onChange={(e) => setPlaceLat(e.target.value)}
-                        onPaste={(e) => handleCoordsPaste(e, setPlaceLat, setPlaceLon)}
-                      />
-                    </div>
-                    <div className="form-group" style={{ flex: 1 }}>
-                      <label>Longitude (Optional)</label>
-                      <input
-                        type="number"
-                        step="any"
-                        className="form-control"
-                        value={placeLon}
-                        onChange={(e) => setPlaceLon(e.target.value)}
-                        onPaste={(e) => handleCoordsPaste(e, setPlaceLat, setPlaceLon)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="form-group">
-                    <label>Place Notes</label>
-                    <textarea
-                      className="form-control"
-                      rows="2"
-                      placeholder="Add recommendations, reservations, operating hours..."
-                      value={placeNotes}
-                      onChange={(e) => setPlaceNotes(e.target.value)}
-                    />
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '12px', marginTop: '12px' }}>
-                    <button 
-                      type="button" 
-                      className="btn btn-secondary" 
-                      onClick={() => {
-                        setShowAddPlaceForm(false);
-                        setPlaceName('');
-                        setPlaceLat('');
-                        setPlaceLon('');
-                        setPlaceNotes('');
-                        setPlaceSearchQuery('');
-                        setPlaceSearchResults([]);
-                      }}
-                    >
-                      Cancel
-                    </button>
-                    <button type="submit" className="btn btn-primary" disabled={isSavingPlace}>
-                      {isSavingPlace ? 'Saving...' : 'Save Place to Visit'}
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {/* Sub-places List */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '20px' }}>
-                {activeLocationPlaces.map(place => {
-                  const featuredPlaceImg = getFeaturedPhoto(place.id);
-
-                  if (selectedPlaceId === place.id) {
-                    return (
-                      <div 
-                        key={place.id} 
-                        style={{
-                          background: 'var(--bg-surface-elevated)', 
-                          border: '1px solid var(--border-glass)', 
-                          borderRadius: 'var(--radius-md)',
-                          padding: '16px',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '12px'
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <h4 style={{ margin: 0, fontSize: '1rem', color: 'var(--accent-primary-hover)' }}>Edit Details: {place.name}</h4>
-                          <button 
-                            type="button"
-                            onClick={async () => {
-                              if (window.confirm(`Are you sure you want to archive "${place.name}"? It will be moved to Orphaned Places in Archived Items.`)) {
-                                try {
-                                  const activeToken = token || localStorage.getItem('tb_token');
-                                  const res = await fetch(`/api/places/${place.id}/archive`, {
-                                    method: 'PUT',
-                                    headers: {
-                                      'Content-Type': 'application/json',
-                                      ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {})
-                                    }
-                                  });
-                                  if (res.ok) {
-                                    if (activeToken) await populateLocalDb(activeToken);
-                                    setSelectedPlaceId(null);
-                                    showToast(`Archived "${place.name}". View in Archived Items.`);
-                                  } else {
-                                    const errData = await res.json().catch(() => ({}));
-                                    showToast(`Failed to archive place: ${errData.error || res.statusText}`, 'error');
-                                  }
-                                } catch (err) {
-                                  showToast(`Failed to archive place: ${err.message}`, 'error');
-                                }
-                              }
-                            }}
-                            style={{ background: 'none', border: 'none', color: '#eab308', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
-                            title="Archive place"
-                          >
-                            <Archive size={16} />
-                          </button>
-                        </div>
-
-                        <div className="form-group" style={{ margin: 0 }}>
-                          <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Place Name</label>
-                          <input 
-                            type="text" 
-                            className="form-control" 
-                            value={editPlaceName}
-                            onChange={(e) => setEditPlaceName(e.target.value)}
-                          />
-                        </div>
-
-                        <div style={{ display: 'flex', gap: '12px' }}>
-                          <div className="form-group" style={{ flex: 1, margin: 0 }}>
-                            <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Latitude</label>
-                            <input 
-                              type="number" 
-                              step="any"
-                              className="form-control" 
-                              value={editPlaceLat}
-                              onChange={(e) => setEditPlaceLat(e.target.value)}
-                              onPaste={handleCoordsPasteDirect}
+                          <div className="form-group">
+                            <label>Place Name</label>
+                            <input
+                              type="text"
+                              className="form-control"
+                              placeholder="e.g. Kyoto Imperial Palace, Starbucks..."
+                              required
+                              value={placeName}
+                              onChange={(e) => setPlaceName(e.target.value)}
                             />
                           </div>
-                          <div className="form-group" style={{ flex: 1, margin: 0 }}>
-                            <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Longitude</label>
-                            <input 
-                              type="number" 
-                              step="any"
-                              className="form-control" 
-                              value={editPlaceLon}
-                              onChange={(e) => setEditPlaceLon(e.target.value)}
-                              onPaste={handleCoordsPasteDirect}
+
+                          <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                            <div className="form-group" style={{ flex: 1, minWidth: '140px' }}>
+                              <label>Category</label>
+                              <select
+                                className="form-control"
+                                value={placeCategory}
+                                onChange={(e) => setPlaceCategory(e.target.value)}
+                              >
+                                {allCategories.map(c => (
+                                  <option key={c.id} value={c.name}>{c.icon || '📌'} {c.name}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="form-group" style={{ flex: 1, minWidth: '120px' }}>
+                              <label>Latitude (Optional)</label>
+                              <input
+                                type="number"
+                                step="any"
+                                className="form-control"
+                                value={placeLat}
+                                onChange={(e) => setPlaceLat(e.target.value)}
+                                onPaste={(e) => handleCoordsPaste(e, setPlaceLat, setPlaceLon)}
+                              />
+                            </div>
+                            <div className="form-group" style={{ flex: 1, minWidth: '120px' }}>
+                              <label>Longitude (Optional)</label>
+                              <input
+                                type="number"
+                                step="any"
+                                className="form-control"
+                                value={placeLon}
+                                onChange={(e) => setPlaceLon(e.target.value)}
+                                onPaste={(e) => handleCoordsPaste(e, setPlaceLat, setPlaceLon)}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="form-group">
+                            <label>Place Notes</label>
+                            <textarea
+                              className="form-control"
+                              rows="2"
+                              placeholder="Add recommendations, reservations, operating hours..."
+                              value={placeNotes}
+                              onChange={(e) => setPlaceNotes(e.target.value)}
                             />
                           </div>
-                        </div>
 
-                        <div className="form-group" style={{ margin: 0 }}>
-                          <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Category</label>
-                          <select
-                            className="form-control"
-                            value={editPlaceCategory}
-                            onChange={(e) => setEditPlaceCategory(e.target.value)}
-                          >
-                            <option value="">Select Category</option>
-                            {allCategories.map(c => (
-                              <option key={c.id} value={c.name}>{c.icon || '📌'} {c.name}</option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="form-group" style={{ margin: 0 }}>
-                          <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Notes</label>
-                          <textarea 
-                            className="form-control" 
-                            rows="2"
-                            value={editPlaceNotes}
-                            onChange={(e) => setEditPlaceNotes(e.target.value)}
-                          />
-                        </div>
-
-                        {/* Place Photos inside Inline Editor */}
-                        <div style={{ marginTop: '8px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                            <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>Place Photos</label>
+                          <div style={{ display: 'flex', gap: '12px', marginTop: '12px' }}>
                             <button 
-                              type="button"
+                              type="button" 
                               className="btn btn-secondary" 
-                              disabled={!!fetchingPhotoEntityIds[place.id]}
                               onClick={() => {
-                                const activePlace = {
-                                  ...place,
-                                  name: editPlaceName.trim() || place.name,
-                                  latitude: editPlaceLat.trim() ? parseFloat(editPlaceLat) : place.latitude,
-                                  longitude: editPlaceLon.trim() ? parseFloat(editPlaceLon) : place.longitude
-                                };
-                                handleFetchPhotoForEntity(activePlace, true);
+                                setShowAddPlaceForm(false);
+                                setPlaceName('');
+                                setPlaceLat('');
+                                setPlaceLon('');
+                                setPlaceNotes('');
+                                setPlaceSearchQuery('');
+                                setPlaceSearchResults([]);
                               }}
-                              style={{ width: 'auto', padding: '2px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                              title="Fetch cover image from Wikipedia / Google Maps"
                             >
-                              <RefreshCw size={12} className={fetchingPhotoEntityIds[place.id] ? "sync-spinner" : ""} /> Fetch Cover Image
+                              Cancel
+                            </button>
+                            <button type="submit" className="btn btn-primary" disabled={isSavingPlace}>
+                              {isSavingPlace ? 'Saving...' : 'Save Place to Visit'}
                             </button>
                           </div>
-                          <div 
-                            className="photo-uploader" 
-                            onClick={() => document.getElementById(`photo-upload-${place.id}`).click()}
-                            style={{ border: '1px dashed var(--border-glass)', borderRadius: 'var(--radius-sm)', padding: '12px', textAlign: 'center', cursor: 'pointer' }}
-                          >
-                            <ImageIcon size={18} style={{ color: 'var(--text-muted)', marginBottom: '4px' }} />
-                            <p style={{ fontSize: '0.75rem', margin: 0 }}>Upload Photo</p>
+                        </form>
+                      )}
+
+                      {/* Sub-places List */}
+                      {activeLocationPlaces.length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: '32px 16px', border: '1px dashed var(--border-glass)', borderRadius: 'var(--radius-md)', color: 'var(--text-secondary)' }}>
+                          <MapPin size={22} style={{ color: 'var(--text-muted)', marginBottom: '6px' }} aria-hidden="true" />
+                          <p style={{ margin: 0, fontSize: '0.84rem' }}>No places added yet. Click "+ Add New Place" to build your list.</p>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '20px' }}>
+                          {activeLocationPlaces.map(place => {
+                            const featuredPlaceImg = getFeaturedPhoto(place.id);
+
+                            if (selectedPlaceId === place.id) {
+                              return (
+                                <div 
+                                  key={place.id} 
+                                  style={{
+                                    background: 'var(--bg-surface-elevated)', 
+                                    border: '1px solid var(--border-glass)', 
+                                    borderRadius: 'var(--radius-md)',
+                                    padding: '16px',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: '12px'
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <h4 style={{ margin: 0, fontSize: '1rem', color: 'var(--accent-primary-hover)' }}>Edit Details: {place.name}</h4>
+                                    <button 
+                                      type="button"
+                                      onClick={async () => {
+                                        if (window.confirm(`Are you sure you want to archive "${place.name}"? It will be moved to Orphaned Places in Archived Items.`)) {
+                                          try {
+                                            const activeToken = token || localStorage.getItem('tb_token');
+                                            const res = await fetch(`/api/places/${place.id}/archive`, {
+                                              method: 'PUT',
+                                              headers: {
+                                                'Content-Type': 'application/json',
+                                                ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {})
+                                              }
+                                            });
+                                            if (res.ok) {
+                                              if (activeToken) await populateLocalDb(activeToken);
+                                              setSelectedPlaceId(null);
+                                              showToast(`Archived "${place.name}". View in Archived Items.`);
+                                            } else {
+                                              const errData = await res.json().catch(() => ({}));
+                                              showToast(`Failed to archive place: ${errData.error || res.statusText}`, 'error');
+                                            }
+                                          } catch (err) {
+                                            showToast(`Failed to archive place: ${err.message}`, 'error');
+                                          }
+                                        }
+                                      }}
+                                      style={{ background: 'none', border: 'none', color: '#eab308', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                                      title="Archive place"
+                                    >
+                                      <Archive size={16} />
+                                    </button>
+                                  </div>
+
+                                  <div className="form-group" style={{ margin: 0 }}>
+                                    <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Place Name</label>
+                                    <input 
+                                      type="text" 
+                                      className="form-control" 
+                                      value={editPlaceName}
+                                      onChange={(e) => setEditPlaceName(e.target.value)}
+                                    />
+                                  </div>
+
+                                  <div style={{ display: 'flex', gap: '12px' }}>
+                                    <div className="form-group" style={{ flex: 1, margin: 0 }}>
+                                      <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Latitude</label>
+                                      <input 
+                                        type="number" 
+                                        step="any"
+                                        className="form-control" 
+                                        value={editPlaceLat}
+                                        onChange={(e) => setEditPlaceLat(e.target.value)}
+                                        onPaste={handleCoordsPasteDirect}
+                                      />
+                                    </div>
+                                    <div className="form-group" style={{ flex: 1, margin: 0 }}>
+                                      <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Longitude</label>
+                                      <input 
+                                        type="number" 
+                                        step="any"
+                                        className="form-control" 
+                                        value={editPlaceLon}
+                                        onChange={(e) => setEditPlaceLon(e.target.value)}
+                                        onPaste={handleCoordsPasteDirect}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="form-group" style={{ margin: 0 }}>
+                                    <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Category</label>
+                                    <select
+                                      className="form-control"
+                                      value={editPlaceCategory}
+                                      onChange={(e) => setEditPlaceCategory(e.target.value)}
+                                    >
+                                      <option value="">Select Category</option>
+                                      {allCategories.map(c => (
+                                        <option key={c.id} value={c.name}>{c.icon || '📌'} {c.name}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+
+                                  <div className="form-group" style={{ margin: 0 }}>
+                                    <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Notes</label>
+                                    <textarea 
+                                      className="form-control" 
+                                      rows="3"
+                                      value={editPlaceNotes}
+                                      onChange={(e) => setEditPlaceNotes(e.target.value)}
+                                    />
+                                  </div>
+
+                                  {/* Place Photos inside Inline Editor */}
+                                  <div style={{ marginTop: '8px' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                                      <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>Place Photos</label>
+                                      <button 
+                                        type="button"
+                                        className="btn btn-secondary" 
+                                        disabled={!!fetchingPhotoEntityIds[place.id]}
+                                        onClick={() => {
+                                          const activePlace = {
+                                            ...place,
+                                            name: editPlaceName.trim() || place.name,
+                                            latitude: editPlaceLat.trim() ? parseFloat(editPlaceLat) : place.latitude,
+                                            longitude: editPlaceLon.trim() ? parseFloat(editPlaceLon) : place.longitude
+                                          };
+                                          handleFetchPhotoForEntity(activePlace, true);
+                                        }}
+                                        style={{ width: 'auto', padding: '2px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                        title="Fetch cover image from Wikipedia / Google Maps"
+                                      >
+                                        <RefreshCw size={12} className={fetchingPhotoEntityIds[place.id] ? 'sync-spinner' : ''} /> Fetch Cover Image
+                                      </button>
+                                    </div>
+                                    <div 
+                                      className="photo-uploader" 
+                                      onClick={() => document.getElementById(`photo-upload-${place.id}`).click()}
+                                      style={{ border: '1px dashed var(--border-glass)', borderRadius: 'var(--radius-sm)', padding: '12px', textAlign: 'center', cursor: 'pointer' }}
+                                    >
+                                      <ImageIcon size={18} style={{ color: 'var(--text-muted)', marginBottom: '4px' }} />
+                                      <p style={{ fontSize: '0.75rem', margin: 0 }}>Upload Photo</p>
+                                      <input
+                                        type="file"
+                                        id={`photo-upload-${place.id}`}
+                                        accept="image/*"
+                                        onChange={(e) => handlePhotoUpload(e, place.id)}
+                                        style={{ display: 'none' }}
+                                      />
+                                    </div>
+                                    <div className="photos-grid" style={{ marginTop: '8px' }}>
+                                      {photos.filter(p => p.entity_id === place.id).map(photo => (
+                                        <div key={photo.id} className="photo-thumb">
+                                          <img 
+                                            src={photo.file_path && !photo.file_path.startsWith('http') && !photo.file_path.startsWith('data:') && !photo.file_path.startsWith('/') ? '/' + photo.file_path : photo.file_path} 
+                                            onError={(e) => { e.target.onerror = null; e.target.src = FALLBACK_PLACE_IMG; }}
+                                            alt="Place visual" 
+                                          />
+                                          {photo.is_featured === 1 && <span className="featured-badge">Featured</span>}
+                                          <div className="photo-actions">
+                                            <button 
+                                              type="button"
+                                              className={`photo-action-btn ${photo.is_featured === 1 ? 'featured-btn' : ''}`} 
+                                              onClick={() => handleSetFeaturedPhoto(photo)}
+                                              title={photo.is_featured === 1 ? 'Current cover image' : 'Set as cover image'}
+                                            >
+                                              <Star size={12} fill={photo.is_featured === 1 ? '#f59e0b' : 'none'} />
+                                            </button>
+                                            <button type="button" className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
+                                              <Trash2 size={12} />
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  <div style={{ display: 'flex', gap: '12px', marginTop: '8px' }}>
+                                    <button 
+                                      type="button" 
+                                      className="btn btn-secondary" 
+                                      onClick={() => setSelectedPlaceId(null)}
+                                      style={{ flex: 1 }}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button 
+                                      type="button" 
+                                      className="btn btn-primary" 
+                                      onClick={async () => {
+                                        if (!editPlaceName.trim()) return;
+                                        const updatedPlace = {
+                                          ...place,
+                                          name: editPlaceName,
+                                          latitude: editPlaceLat ? parseFloat(editPlaceLat) : null,
+                                          longitude: editPlaceLon ? parseFloat(editPlaceLon) : null,
+                                          category: editPlaceCategory,
+                                          notes: editPlaceNotes,
+                                          created_at: new Date().toISOString()
+                                        };
+                                        await queueSyncAction('places', 'update', updatedPlace);
+                                        setSelectedPlaceId(null);
+                                      }}
+                                      style={{ flex: 1 }}
+                                    >
+                                      Save Changes
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div 
+                                key={place.id} 
+                                style={{
+                                  background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)',
+                                  display: 'flex', overflow: 'visible', padding: '10px', gap: '14px', alignItems: 'flex-start'
+                                }}
+                              >
+                                <img 
+                                  src={featuredPlaceImg} 
+                                  onError={(e) => {
+                                    e.target.onerror = null;
+                                    markBrokenImageUrl(featuredPlaceImg);
+                                    e.target.src = FALLBACK_PLACE_IMG;
+                                  }}
+                                  style={{ width: '76px', height: '76px', borderRadius: 'var(--radius-sm)', objectFit: 'cover', flexShrink: 0 }}
+                                  alt={place.name}
+                                />
+                                <div style={{ flexGrow: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+                                    <h4 style={{ fontSize: '0.98rem', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                      {place.name}
+                                      {(!place.latitude || isNaN(parseFloat(place.latitude))) && (
+                                        <span title="Missing location coordinates" style={{ fontSize: '0.85rem', cursor: 'help' }}>⚠️</span>
+                                      )}
+                                    </h4>
+                                    <button 
+                                      type="button"
+                                      onClick={() => handleTogglePlaceVisited(place)}
+                                      style={{
+                                        background: place.visited === 1 ? 'var(--success-glow)' : 'var(--bg-surface)',
+                                        border: '1px solid var(--border-glass)', borderRadius: '999px', padding: '2px 9px', fontSize: '0.72rem',
+                                        fontWeight: 600,
+                                        color: place.visited === 1 ? 'var(--success)' : 'var(--text-secondary)', cursor: 'pointer', flexShrink: 0
+                                      }}
+                                    >
+                                      {place.visited === 1 ? '✓ Visited' : '○ To Visit'}
+                                    </button>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                    <span style={{ fontSize: '0.73rem', color: 'var(--accent-secondary)', textTransform: 'uppercase', fontWeight: 600 }}>
+                                      {place.category}
+                                    </span>
+                                    {place.created_at && (
+                                      <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                                        • Added: {formatAppDate(place.created_at)}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Read-first 5-line ExpandableNotes for Place notes */}
+                                  <ExpandableNotes
+                                    value={place.notes}
+                                    maxLines={5}
+                                    hideWhenEmpty
+                                    surface="inline"
+                                    ariaContext={`${place.name} notes`}
+                                  />
+
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
+                                    <span style={{ fontSize: '0.76rem', color: (!place.latitude || isNaN(parseFloat(place.latitude))) ? 'var(--error)' : 'var(--text-secondary)' }}>
+                                      {(!place.latitude || isNaN(parseFloat(place.latitude))) ? '⚠️ Missing coordinates' : '📍 Geocoded'}
+                                    </span>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                      <PlaceAddToTripPopover
+                                        place={place}
+                                        trips={trips}
+                                        itineraries={itineraries}
+                                        onAdded={(tripName, dayNum) => showToast(`Added "${place.name}" to ${tripName} (Day ${dayNum})`)}
+                                      />
+                                      <button 
+                                        type="button"
+                                        style={{ background: 'none', border: 'none', color: 'var(--accent-primary-hover)', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 2px' }}
+                                        onClick={() => setSelectedPlaceId(selectedPlaceId === place.id ? null : place.id)}
+                                      >
+                                        <Edit size={12} aria-hidden="true" /> Edit Details
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TAB 2: NOTES, TAGS & PHOTO GALLERY */}
+                  {locationDetailTab === 'notes_photos' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-notes_photos" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                      {/* Tags Section */}
+                      <div>
+                        <h4 style={{ marginBottom: '8px' }}>{selectedLocation.is_folder === 1 ? 'Folder Tags' : 'Location Tags'}</h4>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                          {getEntityTagsList(selectedLocation.id).map(t => (
+                            <span 
+                              key={t.id} 
+                              className="tag-badge" 
+                              style={{ 
+                                background: t.color ? `${t.color}22` : 'var(--bg-surface-elevated)',
+                                borderColor: t.color ? `${t.color}55` : 'var(--border-glass)'
+                              }}
+                            >
+                              <span>{t.name}</span>
+                              <span 
+                                className="tag-remove-btn"
+                                onClick={() => handleRemoveTagFromEntity(selectedLocation.id, t.id)}
+                                title={`Remove tag "${t.name}"`}
+                              >
+                                <X size={12} />
+                              </span>
+                            </span>
+                          ))}
+                          {/* Searchable Tag Dropdown (Light-Alabaster theme safe) */}
+                          <div style={{ position: 'relative', display: 'inline-block', zIndex: 95 }}>
                             <input
-                              type="file"
-                              id={`photo-upload-${place.id}`}
-                              accept="image/*"
-                              onChange={(e) => handlePhotoUpload(e, place.id)}
-                              style={{ display: 'none' }}
+                              type="text"
+                              placeholder="+ Add Tag..."
+                              className="form-control tb-loc-tag-input"
+                              aria-label="Add location tag"
+                              value={tagSearch}
+                              onChange={(e) => {
+                                setTagSearch(e.target.value);
+                                setShowTagDropdown(true);
+                              }}
+                              onFocus={() => setShowTagDropdown(true)}
                             />
+                            {showTagDropdown && (
+                              <div style={{
+                                position: 'absolute',
+                                top: '100%',
+                                left: 0,
+                                background: 'var(--bg-surface-elevated)',
+                                border: '1px solid var(--border-glass)',
+                                borderRadius: 'var(--radius-sm)',
+                                zIndex: 100,
+                                maxHeight: '180px',
+                                overflowY: 'auto',
+                                width: '200px',
+                                marginTop: '4px',
+                                boxShadow: '0 6px 18px rgba(0,0,0,0.28)'
+                              }}>
+                                {tags
+                                  .filter(t => !getEntityTagsList(selectedLocation.id).map(et => et.id).includes(t.id))
+                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
+                                  .map(t => (
+                                    <div
+                                      key={t.id}
+                                      onClick={async () => {
+                                        await queueSyncAction('entity_tags', 'insert', { entity_id: selectedLocation.id, tag_id: t.id });
+                                        setTagSearch('');
+                                        setShowTagDropdown(false);
+                                      }}
+                                      style={{
+                                        padding: '6px 12px',
+                                        cursor: 'pointer',
+                                        fontSize: '0.85rem',
+                                        borderBottom: '1px solid var(--border-glass)',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        background: 'transparent'
+                                      }}
+                                    >
+                                      <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: t.color, display: 'inline-block' }}></span>
+                                      {t.name}
+                                    </div>
+                                  ))}
+                                {tagSearch.trim() && !tags.some(t => t.name.toLowerCase() === tagSearch.trim().toLowerCase()) && (
+                                  <div
+                                    onClick={async () => {
+                                      await handleCreateAndAssignTag(selectedLocation.id, tagSearch);
+                                      setTagSearch('');
+                                      setShowTagDropdown(false);
+                                    }}
+                                    style={{
+                                      padding: '8px 12px',
+                                      cursor: 'pointer',
+                                      fontSize: '0.85rem',
+                                      borderBottom: '1px solid var(--border-glass)',
+                                      color: 'var(--accent-primary-hover)',
+                                      fontWeight: '600',
+                                      background: 'transparent'
+                                    }}
+                                  >
+                                    + Create Tag "{tagSearch.trim()}"
+                                  </div>
+                                )}
+                                {tags
+                                  .filter(t => !getEntityTagsList(selectedLocation.id).map(et => et.id).includes(t.id))
+                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase())).length === 0 && !tagSearch.trim() && (
+                                  <div style={{ padding: '8px 12px', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                                    No matching tags
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {showTagDropdown && (
+                              <div 
+                                onClick={() => setShowTagDropdown(false)} 
+                                style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
+                              />
+                            )}
                           </div>
-                          <div className="photos-grid" style={{ marginTop: '8px' }}>
-                            {photos.filter(p => p.entity_id === place.id).map(photo => (
+                        </div>
+                      </div>
+
+                      {/* Read-First Expandable Notes (5 lines max + More + Edit button) */}
+                      <ExpandableNotes
+                        title="Notes"
+                        value={selectedLocation.notes}
+                        maxLines={5}
+                        editable
+                        ariaContext={`${selectedLocation.name} notes`}
+                        placeholder="Record description, best season to visit, packing requirements..."
+                        onSave={async (newNotes) => {
+                          const updated = { ...selectedLocation, notes: newNotes, created_at: new Date().toISOString() };
+                          setSelectedLocation(updated);
+                          await db.locations.update(selectedLocation.id, { notes: newNotes });
+                          await queueSyncAction('locations', 'update', updated);
+                          showToast('Notes saved');
+                        }}
+                      />
+
+                      {/* Photo Gallery */}
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                          <h4 style={{ margin: 0 }}>Photo Gallery</h4>
+                          <button 
+                            type="button"
+                            className="btn btn-secondary" 
+                            onClick={() => document.getElementById('photo-upload-loc').click()}
+                            style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                          >
+                            <Plus size={12} aria-hidden="true" /> Upload
+                          </button>
+                          <button 
+                            type="button"
+                            className="btn btn-secondary" 
+                            disabled={!!fetchingPhotoEntityIds[selectedLocation.id]}
+                            onClick={() => handleFetchPhotoForEntity(selectedLocation, false)}
+                            style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            title="Fetch cover image from Wikipedia / Google Maps"
+                          >
+                            <RefreshCw size={12} className={fetchingPhotoEntityIds[selectedLocation.id] ? 'sync-spinner' : ''} aria-hidden="true" /> Fetch Cover Image
+                          </button>
+                          <input
+                            type="file"
+                            id="photo-upload-loc"
+                            accept="image/*"
+                            onChange={(e) => handlePhotoUpload(e, selectedLocation.id)}
+                            style={{ display: 'none' }}
+                          />
+                        </div>
+                        {locPhotos.length === 0 ? (
+                          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                            No photos saved yet. Upload a photo or fetch a cover image.
+                          </p>
+                        ) : (
+                          <div className="photos-grid">
+                            {locPhotos.map(photo => (
                               <div key={photo.id} className="photo-thumb">
                                 <img 
                                   src={photo.file_path && !photo.file_path.startsWith('http') && !photo.file_path.startsWith('data:') && !photo.file_path.startsWith('/') ? '/' + photo.file_path : photo.file_path} 
-                                  onError={(e) => { e.target.onerror = null; e.target.src = 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?q=80&w=150'; }}
-                                  alt="Place visual" 
+                                  onError={(e) => { e.target.onerror = null; e.target.src = FALLBACK_LOCATION_IMG; }}
+                                  alt="Location visual" 
                                 />
                                 {photo.is_featured === 1 && <span className="featured-badge">Featured</span>}
                                 <div className="photo-actions">
                                   <button 
+                                    type="button"
                                     className={`photo-action-btn ${photo.is_featured === 1 ? 'featured-btn' : ''}`} 
                                     onClick={() => handleSetFeaturedPhoto(photo)}
                                     title={photo.is_featured === 1 ? 'Current cover image' : 'Set as cover image'}
                                   >
                                     <Star size={12} fill={photo.is_featured === 1 ? '#f59e0b' : 'none'} />
                                   </button>
-                                  <button className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
+                                  <button type="button" className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
                                     <Trash2 size={12} />
                                   </button>
                                 </div>
                               </div>
                             ))}
                           </div>
-                        </div>
-
-                        <div style={{ display: 'flex', gap: '12px', marginTop: '8px' }}>
-                          <button 
-                            type="button" 
-                            className="btn btn-secondary" 
-                            onClick={() => setSelectedPlaceId(null)}
-                            style={{ flex: 1 }}
-                          >
-                            Cancel
-                          </button>
-                          <button 
-                            type="button" 
-                            className="btn btn-primary" 
-                            onClick={async () => {
-                              if (!editPlaceName.trim()) return;
-                              const updatedPlace = {
-                                ...place,
-                                name: editPlaceName,
-                                latitude: editPlaceLat ? parseFloat(editPlaceLat) : null,
-                                longitude: editPlaceLon ? parseFloat(editPlaceLon) : null,
-                                category: editPlaceCategory,
-                                notes: editPlaceNotes,
-                                created_at: new Date().toISOString()
-                              };
-                              await queueSyncAction('places', 'update', updatedPlace);
-                              setSelectedPlaceId(null);
-                            }}
-                            style={{ flex: 1 }}
-                          >
-                            Save Changes
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div 
-                      key={place.id} 
-                      style={{
-                        background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)',
-                        display: 'flex', overflow: 'hidden', padding: '8px'
-                      }}
-                    >
-                      <img 
-                        src={featuredPlaceImg} 
-                        onError={(e) => {
-                          e.target.onerror = null;
-                          markBrokenImageUrl(featuredPlaceImg);
-                          e.target.src = FALLBACK_PLACE_IMG;
-                        }}
-                        style={{ width: '80px', height: '80px', borderRadius: 'var(--radius-sm)', objectFit: 'cover' }}
-                        alt={place.name}
-                      />
-                      <div style={{ flexGrow: 1, paddingLeft: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-                        <div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <h4 style={{ fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              {place.name}
-                              {(!place.latitude || isNaN(parseFloat(place.latitude))) && (
-                                <span title="Missing location coordinates" style={{ fontSize: '0.85rem', cursor: 'help' }}>⚠️</span>
-                              )}
-                            </h4>
-                            <button 
-                              onClick={() => handleTogglePlaceVisited(place)}
-                              style={{
-                                background: place.visited === 1 ? 'var(--success-glow)' : 'rgba(255,255,255,0.05)',
-                                border: 'none', borderRadius: '4px', padding: '2px 8px', fontSize: '0.7rem',
-                                color: place.visited === 1 ? 'var(--success)' : 'var(--text-secondary)', cursor: 'pointer'
-                              }}
-                            >
-                              {place.visited === 1 ? '✓ Visited' : '○ To Visit'}
-                            </button>
-                          </div>
-                          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                            <span style={{ fontSize: '0.75rem', color: 'var(--accent-secondary)', textTransform: 'uppercase', fontWeight: 600 }}>
-                              {place.category}
-                            </span>
-                            {place.created_at && (
-                              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                                • Added: {formatAppDate(place.created_at)}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px' }}>
-                          <span style={{ fontSize: '0.8rem', color: (!place.latitude || isNaN(parseFloat(place.latitude))) ? 'var(--error)' : 'var(--text-secondary)' }}>
-                            {(!place.latitude || isNaN(parseFloat(place.latitude))) ? '⚠️ Missing location coordinates' : '📍 Geocoded'}
-                          </span>
-                          <button 
-                            style={{ background: 'none', border: 'none', color: 'var(--accent-primary-hover)', cursor: 'pointer', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                            onClick={() => setSelectedPlaceId(selectedPlaceId === place.id ? null : place.id)}
-                          >
-                            <Edit size={12} /> {selectedPlaceId === place.id ? 'Close Details' : 'Edit Details'}
-                          </button>
-                        </div>
+                        )}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  )}
+
+                  {/* TAB 3: VISIT HISTORY (Light-Alabaster theme safe + Clickable trip links) */}
+                  {locationDetailTab === 'history' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-history">
+                      <div className="tb-loc-visit-card">
+                        <h4 style={{ marginBottom: '10px', fontSize: '0.94rem', color: 'var(--accent-secondary)' }}>Visit History</h4>
+                        {visitsHistory.length === 0 ? (
+                          <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                            No recorded trips for {selectedLocation.name} yet. Add places to a trip or log a manual visit from the sidebar.
+                          </p>
+                        ) : (
+                          <ul style={{ paddingLeft: '18px', fontSize: '0.86rem', margin: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            {visitsHistory.map(v => (
+                              <li key={v.id}>
+                                Visited on trip{' '}
+                                <button
+                                  type="button"
+                                  className="tb-loc-visit-link"
+                                  onClick={() => handleOpenTripFromHistory(v.name)}
+                                >
+                                  {v.name}
+                                </button>
+                                {(v.start_date || v.end_date) && (
+                                  <span style={{ color: 'var(--text-secondary)' }}>
+                                    {' '}({formatAppDate(v.start_date)}{v.end_date ? ` – ${formatAppDate(v.end_date)}` : ''})
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* Right Column: Sticky Sidebar */}
@@ -4425,7 +4581,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                 key={place.id} 
                 style={{
                   background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)',
-                  display: 'flex', overflow: 'hidden', padding: '8px'
+                  display: 'flex', overflow: 'visible', padding: '10px', gap: '14px', alignItems: 'flex-start'
                 }}
               >
                 <img 
@@ -4435,62 +4591,77 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                     markBrokenImageUrl(featuredPlaceImg);
                     e.target.src = FALLBACK_PLACE_IMG;
                   }} 
-                  style={{ width: '80px', height: '80px', borderRadius: 'var(--radius-sm)', objectFit: 'cover' }} 
+                  style={{ width: '76px', height: '76px', borderRadius: 'var(--radius-sm)', objectFit: 'cover', flexShrink: 0 }} 
                   alt={place.name} 
                 />
-                <div style={{ flexGrow: 1, paddingLeft: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <h4 style={{ fontSize: '1rem', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        {place.name}
-                        {(!place.latitude || isNaN(parseFloat(place.latitude))) && (
-                          <span title="Missing location coordinates" style={{ fontSize: '0.85rem', cursor: 'help' }}>⚠️</span>
-                        )}
-                      </h4>
-                      <button 
-                        type="button"
-                        onClick={() => handleTogglePlaceVisited(place)}
-                        style={{
-                          background: place.visited === 1 ? 'var(--success-glow)' : 'rgba(255,255,255,0.05)',
-                          border: 'none', borderRadius: '4px', padding: '2px 8px', fontSize: '0.7rem',
-                          color: place.visited === 1 ? 'var(--success)' : 'var(--text-secondary)', cursor: 'pointer'
-                        }}
-                      >
-                        {place.visited === 1 ? '✓ Visited' : '○ To Visit'}
-                      </button>
-                    </div>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '4px' }}>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--accent-secondary)', textTransform: 'uppercase', fontWeight: 600 }}>
-                        {place.category}
-                      </span>
-                      {place.created_at && (
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                          • Added: {formatAppDate(place.created_at)}
-                        </span>
+                <div style={{ flexGrow: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+                    <h4 style={{ fontSize: '0.98rem', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      {place.name}
+                      {(!place.latitude || isNaN(parseFloat(place.latitude))) && (
+                        <span title="Missing location coordinates" style={{ fontSize: '0.85rem', cursor: 'help' }}>⚠️</span>
                       )}
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px' }}>
-                    <span style={{ fontSize: '0.8rem', color: (!place.latitude || isNaN(parseFloat(place.latitude))) ? 'var(--error)' : 'var(--text-secondary)' }}>
-                      {(!place.latitude || isNaN(parseFloat(place.latitude))) ? '⚠️ Missing location coordinates' : '📍 Geocoded'}
-                    </span>
+                    </h4>
                     <button 
                       type="button"
-                      style={{ background: 'none', border: 'none', color: 'var(--accent-primary-hover)', cursor: 'pointer', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                      onClick={() => {
-                        setSelectedPlaceId(selectedPlaceId === place.id ? null : place.id);
-                        if (selectedPlaceId !== place.id) {
-                          setEditPlaceName(place.name || '');
-                          setEditPlaceLat(place.latitude !== undefined && place.latitude !== null ? String(place.latitude) : '');
-                          setEditPlaceLon(place.longitude !== undefined && place.longitude !== null ? String(place.longitude) : '');
-                          setEditPlaceCategory(place.category || '');
-                          setEditPlaceNotes(place.notes || '');
-                        }
+                      onClick={() => handleTogglePlaceVisited(place)}
+                      style={{
+                        background: place.visited === 1 ? 'var(--success-glow)' : 'var(--bg-surface)',
+                        border: '1px solid var(--border-glass)', borderRadius: '999px', padding: '2px 9px', fontSize: '0.72rem',
+                        fontWeight: 600,
+                        color: place.visited === 1 ? 'var(--success)' : 'var(--text-secondary)', cursor: 'pointer', flexShrink: 0
                       }}
                     >
-                      <Edit size={12} /> {selectedPlaceId === place.id ? 'Close Details' : 'Edit Details'}
+                      {place.visited === 1 ? '✓ Visited' : '○ To Visit'}
                     </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.73rem', color: 'var(--accent-secondary)', textTransform: 'uppercase', fontWeight: 600 }}>
+                      {place.category}
+                    </span>
+                    {place.created_at && (
+                      <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                        • Added: {formatAppDate(place.created_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <ExpandableNotes
+                    value={place.notes}
+                    maxLines={5}
+                    hideWhenEmpty
+                    surface="inline"
+                    ariaContext={`${place.name} notes`}
+                  />
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
+                    <span style={{ fontSize: '0.76rem', color: (!place.latitude || isNaN(parseFloat(place.latitude))) ? 'var(--error)' : 'var(--text-secondary)' }}>
+                      {(!place.latitude || isNaN(parseFloat(place.latitude))) ? '⚠️ Missing coordinates' : '📍 Geocoded'}
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                      <PlaceAddToTripPopover
+                        place={place}
+                        trips={trips}
+                        itineraries={itineraries}
+                        onAdded={(tripName, dayNum) => showToast(`Added "${place.name}" to ${tripName} (Day ${dayNum})`)}
+                      />
+                      <button 
+                        type="button"
+                        style={{ background: 'none', border: 'none', color: 'var(--accent-primary-hover)', cursor: 'pointer', fontSize: '0.78rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 2px' }}
+                        onClick={() => {
+                          setSelectedPlaceId(selectedPlaceId === place.id ? null : place.id);
+                          if (selectedPlaceId !== place.id) {
+                            setEditPlaceName(place.name || '');
+                            setEditPlaceLat(place.latitude !== undefined && place.latitude !== null ? String(place.latitude) : '');
+                            setEditPlaceLon(place.longitude !== undefined && place.longitude !== null ? String(place.longitude) : '');
+                            setEditPlaceCategory(place.category || '');
+                            setEditPlaceNotes(place.notes || '');
+                          }
+                        }}
+                      >
+                        <Edit size={12} aria-hidden="true" /> {selectedPlaceId === place.id ? 'Close Details' : 'Edit Details'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -4966,246 +5137,325 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             </div>
           </header>
 
-          {/* Folder View: Two-Column Layout (Matching Specific Location Page) */}
-          <div className="location-detail-grid">
-          {/* Left Column: Details, Sub-Locations, Places */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
-            {/* Visit History */}
-            {visitsHistory.length > 0 && (
-              <div style={{ background: '#1c1b22', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)' }}>
-                <h4 style={{ marginBottom: '8px', fontSize: '0.9rem', color: 'var(--accent-secondary)' }}>Visit History</h4>
-                <ul style={{ paddingLeft: '20px', fontSize: '0.85rem' }}>
-                  {visitsHistory.map(v => (
-                    <li key={v.id} style={{ marginBottom: '6px' }}>
-                      Visited on trip <b>{v.name}</b> ({v.start_date} to {v.end_date})
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Folder Tags Section */}
-            <div>
-              <h4 style={{ marginBottom: '8px' }}>Folder Tags</h4>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                {getEntityTagsList(currentFolderId).map(t => (
-                  <span 
-                    key={t.id} 
-                    className="tag-badge" 
-                    style={{ 
-                      background: t.color ? `${t.color}22` : 'rgba(255, 255, 255, 0.08)',
-                      borderColor: t.color ? `${t.color}55` : 'var(--border-glass)'
-                    }}
-                  >
-                    <span>{t.name}</span>
-                    <span 
-                      className="tag-remove-btn"
-                      onClick={() => handleRemoveTagFromEntity(currentFolderId, t.id)}
-                      title={`Remove tag "${t.name}"`}
+          {/* Folder View: Two-Column Layout with Matching Sub-Tabs (v8.1.0) */}
+          <div className={`location-detail-grid${mobileShowDetailMap ? '' : ' tb-mobile-map-collapsed'}`}>
+          {/* Left Column: Sub-Locations default | Notes & Photos | History */}
+          <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+            {(() => {
+              const folderPhotos = currentFolder ? photos.filter(p => p.entity_id === currentFolder.id) : [];
+              const folderTabIds = ['sublocations', 'notes_photos', 'history'];
+              return (
+                <>
+                  <div className="tb-loc-subtabs-bar">
+                    <div className="tb-loc-subtabs" role="tablist" aria-label={`${currentFolder?.name || 'Folder'} views`}>
+                      <button
+                        id="tb-loc-subtab-sublocations"
+                        type="button"
+                        role="tab"
+                        aria-selected={folderDetailTab === 'sublocations'}
+                        tabIndex={folderDetailTab === 'sublocations' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setFolderDetailTab('sublocations')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, folderTabIds, 'sublocations', setFolderDetailTab)}
+                      >
+                        Sub-Locations ({processedLocations.length})
+                      </button>
+                      <button
+                        id="tb-loc-subtab-notes_photos"
+                        type="button"
+                        role="tab"
+                        aria-selected={folderDetailTab === 'notes_photos'}
+                        tabIndex={folderDetailTab === 'notes_photos' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setFolderDetailTab('notes_photos')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, folderTabIds, 'notes_photos', setFolderDetailTab)}
+                      >
+                        Notes & Photos ({folderPhotos.length})
+                      </button>
+                      <button
+                        id="tb-loc-subtab-history"
+                        type="button"
+                        role="tab"
+                        aria-selected={folderDetailTab === 'history'}
+                        tabIndex={folderDetailTab === 'history' ? 0 : -1}
+                        className="tb-loc-subtab"
+                        onClick={() => setFolderDetailTab('history')}
+                        onKeyDown={(e) => handleDetailSubTabKeyDown(e, folderTabIds, 'history', setFolderDetailTab)}
+                      >
+                        History ({visitsHistory.length})
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="tb-loc-mobile-map-toggle"
+                      aria-pressed={mobileShowDetailMap}
+                      onClick={() => setMobileShowDetailMap(prev => !prev)}
                     >
-                      <X size={12} />
-                    </span>
-                  </span>
-                ))}
-                {/* Searchable Tag Dropdown */}
-                <div style={{ position: 'relative', display: 'inline-block', zIndex: 95 }}>
-                  <input
-                    type="text"
-                    placeholder="+ Add Tag..."
-                    className="form-control"
-                    value={tagSearch}
-                    onChange={(e) => {
-                      setTagSearch(e.target.value);
-                      setShowTagDropdown(true);
-                    }}
-                    onFocus={() => setShowTagDropdown(true)}
-                    style={{
-                      background: '#1a1a24',
-                      border: '1px solid var(--border-glass)',
-                      borderRadius: '4px',
-                      padding: '4px 8px',
-                      fontSize: '0.8rem',
-                      color: 'var(--text-primary)',
-                      width: '120px'
-                    }}
-                  />
-                  {showTagDropdown && (
-                    <div style={{
-                      position: 'absolute',
-                      top: '100%',
-                      left: 0,
-                      background: 'var(--bg-surface-elevated)',
-                      border: '1px solid var(--border-glass)',
-                      borderRadius: 'var(--radius-sm)',
-                      zIndex: 100,
-                      maxHeight: '180px',
-                      overflowY: 'auto',
-                      width: '200px',
-                      marginTop: '4px',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.5)'
-                    }}>
-                      {tags
-                        .filter(t => !getEntityTagsList(currentFolderId).map(et => et.id).includes(t.id))
-                        .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
-                        .map(t => (
-                          <div
-                            key={t.id}
-                            onClick={async () => {
-                              await queueSyncAction('entity_tags', 'insert', { entity_id: currentFolderId, tag_id: t.id });
-                              setTagSearch('');
-                              setShowTagDropdown(false);
-                            }}
-                            style={{
-                              padding: '6px 12px',
-                              cursor: 'pointer',
-                              fontSize: '0.85rem',
-                              borderBottom: '1px solid var(--border-glass)',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '6px',
-                              background: 'transparent'
-                            }}
-                          >
-                            <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: t.color, display: 'inline-block' }}></span>
-                            {t.name}
-                          </div>
-                        ))}
-                      {tagSearch.trim() && !tags.some(t => t.name.toLowerCase() === tagSearch.trim().toLowerCase()) && (
-                        <div
-                          onClick={async () => {
-                            await handleCreateAndAssignTag(currentFolderId, tagSearch);
-                            setTagSearch('');
-                            setShowTagDropdown(false);
-                          }}
-                          style={{
-                            padding: '8px 12px',
-                            cursor: 'pointer',
-                            fontSize: '0.85rem',
-                            borderBottom: '1px solid var(--border-glass)',
-                            color: 'var(--accent-primary-hover)',
-                            fontWeight: '600',
-                            background: 'transparent'
-                          }}
-                        >
-                          + Create Tag "{tagSearch.trim()}"
+                      <MapIcon size={14} aria-hidden="true" />
+                      <span>{mobileShowDetailMap ? 'Hide Map' : 'Map'}</span>
+                    </button>
+                  </div>
+
+                  {/* TAB 1 (DEFAULT): SUB-LOCATIONS & DIRECT FOLDER PLACES */}
+                  {folderDetailTab === 'sublocations' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-sublocations">
+                      {renderFiltersToolbar()}
+
+                      {processedLocations.length > 0 ? (
+                        <div className="grid editorial-card-grid" style={{ marginBottom: '24px' }}>
+                          {renderLocationCards(processedLocations)}
                         </div>
+                      ) : (
+                        <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', fontStyle: 'italic', marginBottom: '24px' }}>
+                          No sub-locations found in this folder.
+                        </p>
                       )}
-                      {tags
-                        .filter(t => !getEntityTagsList(currentFolderId).map(et => et.id).includes(t.id))
-                        .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase())).length === 0 && !tagSearch.trim() && (
-                        <div style={{ padding: '8px 12px', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                          No matching tags
+
+                      {/* Direct Places of Visit Section */}
+                      {renderFolderPlacesSection()}
+                    </div>
+                  )}
+
+                  {/* TAB 2: FOLDER TAGS, READ-FIRST EXPANDABLE NOTES & PHOTO GALLERY */}
+                  {folderDetailTab === 'notes_photos' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-notes_photos" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                      {/* Folder Tags Section */}
+                      <div>
+                        <h4 style={{ marginBottom: '8px' }}>Folder Tags</h4>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                          {getEntityTagsList(currentFolderId).map(t => (
+                            <span 
+                              key={t.id} 
+                              className="tag-badge" 
+                              style={{ 
+                                background: t.color ? `${t.color}22` : 'var(--bg-surface-elevated)',
+                                borderColor: t.color ? `${t.color}55` : 'var(--border-glass)'
+                              }}
+                            >
+                              <span>{t.name}</span>
+                              <span 
+                                className="tag-remove-btn"
+                                onClick={() => handleRemoveTagFromEntity(currentFolderId, t.id)}
+                                title={`Remove tag "${t.name}"`}
+                              >
+                                <X size={12} />
+                              </span>
+                            </span>
+                          ))}
+                          {/* Searchable Tag Dropdown (Light-Alabaster theme safe) */}
+                          <div style={{ position: 'relative', display: 'inline-block', zIndex: 95 }}>
+                            <input
+                              type="text"
+                              placeholder="+ Add Tag..."
+                              className="form-control tb-loc-tag-input"
+                              aria-label="Add folder tag"
+                              value={tagSearch}
+                              onChange={(e) => {
+                                setTagSearch(e.target.value);
+                                setShowTagDropdown(true);
+                              }}
+                              onFocus={() => setShowTagDropdown(true)}
+                            />
+                            {showTagDropdown && (
+                              <div style={{
+                                position: 'absolute',
+                                top: '100%',
+                                left: 0,
+                                background: 'var(--bg-surface-elevated)',
+                                border: '1px solid var(--border-glass)',
+                                borderRadius: 'var(--radius-sm)',
+                                zIndex: 100,
+                                maxHeight: '180px',
+                                overflowY: 'auto',
+                                width: '200px',
+                                marginTop: '4px',
+                                boxShadow: '0 6px 18px rgba(0,0,0,0.28)'
+                              }}>
+                                {tags
+                                  .filter(t => !getEntityTagsList(currentFolderId).map(et => et.id).includes(t.id))
+                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
+                                  .map(t => (
+                                    <div
+                                      key={t.id}
+                                      onClick={async () => {
+                                        await queueSyncAction('entity_tags', 'insert', { entity_id: currentFolderId, tag_id: t.id });
+                                        setTagSearch('');
+                                        setShowTagDropdown(false);
+                                      }}
+                                      style={{
+                                        padding: '6px 12px',
+                                        cursor: 'pointer',
+                                        fontSize: '0.85rem',
+                                        borderBottom: '1px solid var(--border-glass)',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        background: 'transparent'
+                                      }}
+                                    >
+                                      <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: t.color, display: 'inline-block' }}></span>
+                                      {t.name}
+                                    </div>
+                                  ))}
+                                {tagSearch.trim() && !tags.some(t => t.name.toLowerCase() === tagSearch.trim().toLowerCase()) && (
+                                  <div
+                                    onClick={async () => {
+                                      await handleCreateAndAssignTag(currentFolderId, tagSearch);
+                                      setTagSearch('');
+                                      setShowTagDropdown(false);
+                                    }}
+                                    style={{
+                                      padding: '8px 12px',
+                                      cursor: 'pointer',
+                                      fontSize: '0.85rem',
+                                      borderBottom: '1px solid var(--border-glass)',
+                                      color: 'var(--accent-primary-hover)',
+                                      fontWeight: '600',
+                                      background: 'transparent'
+                                    }}
+                                  >
+                                    + Create Tag "{tagSearch.trim()}"
+                                  </div>
+                                )}
+                                {tags
+                                  .filter(t => !getEntityTagsList(currentFolderId).map(et => et.id).includes(t.id))
+                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase())).length === 0 && !tagSearch.trim() && (
+                                  <div style={{ padding: '8px 12px', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                                    No matching tags
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {showTagDropdown && (
+                              <div 
+                                onClick={() => setShowTagDropdown(false)} 
+                                style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Read-First Expandable Folder Notes (5 lines max + More + Edit button) */}
+                      {currentFolder && (
+                        <ExpandableNotes
+                          title="Notes"
+                          value={currentFolder.notes}
+                          maxLines={5}
+                          editable
+                          ariaContext={`${currentFolder.name} folder notes`}
+                          placeholder="Record description, best season to visit, packing requirements..."
+                          onSave={async (newNotes) => {
+                            const updated = { ...currentFolder, notes: newNotes, created_at: new Date().toISOString() };
+                            await db.locations.update(currentFolder.id, { notes: newNotes });
+                            await queueSyncAction('locations', 'update', updated);
+                            showToast('Folder notes saved');
+                          }}
+                        />
+                      )}
+
+                      {/* Folder Photo Gallery */}
+                      {currentFolder && (
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                            <h4 style={{ margin: 0 }}>Photo Gallery</h4>
+                            <button 
+                              type="button"
+                              className="btn btn-secondary" 
+                              onClick={() => document.getElementById(`photo-upload-folder-${currentFolder.id}`).click()}
+                              style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            >
+                              <Plus size={12} aria-hidden="true" /> Upload
+                            </button>
+                            <button 
+                              type="button"
+                              className="btn btn-secondary" 
+                              disabled={!!fetchingPhotoEntityIds[currentFolder.id]}
+                              onClick={() => handleFetchPhotoForEntity(currentFolder, false)}
+                              style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                              title="Fetch cover image from Wikipedia / Google Maps"
+                            >
+                              <RefreshCw size={12} className={fetchingPhotoEntityIds[currentFolder.id] ? 'sync-spinner' : ''} aria-hidden="true" /> Fetch Cover Image
+                            </button>
+                            <input
+                              type="file"
+                              id={`photo-upload-folder-${currentFolder.id}`}
+                              accept="image/*"
+                              onChange={(e) => handlePhotoUpload(e, currentFolder.id)}
+                              style={{ display: 'none' }}
+                            />
+                          </div>
+                          {folderPhotos.length === 0 ? (
+                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                              No folder photos saved yet. Upload a photo or fetch a cover image.
+                            </p>
+                          ) : (
+                            <div className="photos-grid">
+                              {folderPhotos.map(photo => (
+                                <div key={photo.id} className="photo-thumb">
+                                  <img 
+                                    src={photo.file_path && !photo.file_path.startsWith('http') && !photo.file_path.startsWith('data:') && !photo.file_path.startsWith('/') ? '/' + photo.file_path : photo.file_path} 
+                                    onError={(e) => { e.target.onerror = null; e.target.src = FALLBACK_LOCATION_IMG; }} 
+                                    alt="Folder snapshot" 
+                                  />
+                                  <div className="photo-overlay-actions">
+                                    <button 
+                                      type="button"
+                                      className={`photo-action-btn ${photo.is_featured ? 'active' : ''}`}
+                                      onClick={() => handleSetFeaturedPhoto(photo)}
+                                      title={photo.is_featured ? 'Featured cover photo' : 'Set as cover photo'}
+                                    >
+                                      <Star size={12} fill={photo.is_featured ? 'currentColor' : 'none'} />
+                                    </button>
+                                    <button type="button" className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
                   )}
-                  {showTagDropdown && (
-                    <div 
-                      onClick={() => setShowTagDropdown(false)} 
-                      style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
-                    />
-                  )}
-                </div>
-              </div>
-            </div>
 
-            {/* Folder Notes */}
-            {currentFolder && (
-              <div>
-                <h4 style={{ marginBottom: '8px' }}>Notes</h4>
-                <textarea
-                  className="form-control"
-                  rows="3"
-                  value={currentFolder.notes || ''}
-                  onChange={async (e) => {
-                    const updated = { ...currentFolder, notes: e.target.value, created_at: new Date().toISOString() };
-                    await db.locations.update(currentFolder.id, { notes: e.target.value });
-                    queueSyncAction('locations', 'update', updated);
-                  }}
-                  placeholder="Record description, best season to visit, packing requirements..."
-                />
-              </div>
-            )}
-
-            {/* Folder Photo Gallery */}
-            {currentFolder && (
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '8px' }}>
-                  <h4 style={{ margin: 0 }}>Photo Gallery</h4>
-                  <button 
-                    className="btn btn-secondary" 
-                    onClick={() => document.getElementById(`photo-upload-folder-${currentFolder.id}`).click()}
-                    style={{ width: 'auto', padding: '4px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <Plus size={12} /> Upload
-                  </button>
-                  <button 
-                    className="btn btn-secondary" 
-                    disabled={!!fetchingPhotoEntityIds[currentFolder.id]}
-                    onClick={() => handleFetchPhotoForEntity(currentFolder, false)}
-                    style={{ width: 'auto', padding: '4px 8px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                    title="Fetch cover image from Wikipedia / Google Maps"
-                  >
-                    <RefreshCw size={12} className={fetchingPhotoEntityIds[currentFolder.id] ? "sync-spinner" : ""} /> Fetch Cover Image
-                  </button>
-                  <input
-                    type="file"
-                    id={`photo-upload-folder-${currentFolder.id}`}
-                    accept="image/*"
-                    onChange={(e) => handlePhotoUpload(e, currentFolder.id)}
-                    style={{ display: 'none' }}
-                  />
-                </div>
-                <div className="photos-grid">
-                  {photos.filter(p => p.entity_id === currentFolder.id).map(photo => (
-                    <div key={photo.id} className="photo-thumb">
-                      <img 
-                        src={photo.file_path && !photo.file_path.startsWith('http') && !photo.file_path.startsWith('data:') && !photo.file_path.startsWith('/') ? '/' + photo.file_path : photo.file_path} 
-                        onError={(e) => { e.target.onerror = null; e.target.src = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600'; }} 
-                        alt="Folder snapshot" 
-                      />
-                      <div className="photo-overlay-actions">
-                        <button 
-                          className={`photo-action-btn ${photo.is_featured ? 'active' : ''}`}
-                          onClick={() => handleSetFeaturedPhoto(photo)}
-                          title={photo.is_featured ? "Featured cover photo" : "Set as cover photo"}
-                        >
-                          <Star size={12} fill={photo.is_featured ? "currentColor" : "none"} />
-                        </button>
-                        <button className="photo-action-btn" onClick={() => handleDeletePhoto(photo.id)} title="Delete photo">
-                          <Trash2 size={12} />
-                        </button>
+                  {/* TAB 3: FOLDER VISIT HISTORY (Light-Alabaster theme safe + Clickable trip links) */}
+                  {folderDetailTab === 'history' && (
+                    <div role="tabpanel" aria-labelledby="tb-loc-subtab-history">
+                      <div className="tb-loc-visit-card">
+                        <h4 style={{ marginBottom: '10px', fontSize: '0.94rem', color: 'var(--accent-secondary)' }}>Visit History</h4>
+                        {visitsHistory.length === 0 ? (
+                          <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                            No trips recorded for {currentFolder?.name || 'this folder'} yet.
+                          </p>
+                        ) : (
+                          <ul style={{ paddingLeft: '18px', fontSize: '0.86rem', margin: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            {visitsHistory.map(v => (
+                              <li key={v.id}>
+                                Visited on trip{' '}
+                                <button
+                                  type="button"
+                                  className="tb-loc-visit-link"
+                                  onClick={() => handleOpenTripFromHistory(v.name)}
+                                >
+                                  {v.name}
+                                </button>
+                                {(v.start_date || v.end_date) && (
+                                  <span style={{ color: 'var(--text-secondary)' }}>
+                                    {' '}({formatAppDate(v.start_date)}{v.end_date ? ` – ${formatAppDate(v.end_date)}` : ''})
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Sub-Locations Section */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid var(--border-glass)', paddingBottom: '10px' }}>
-                <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Folder size={18} style={{ color: 'var(--accent-secondary)' }} />
-                  Sub-Locations & Folders ({processedLocations.length})
-                </h3>
-              </div>
-
-              {renderFiltersToolbar()}
-
-              {processedLocations.length > 0 ? (
-                <div className="grid editorial-card-grid" style={{ marginBottom: '24px' }}>
-                  {renderLocationCards(processedLocations)}
-                </div>
-              ) : (
-                <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', fontStyle: 'italic', marginBottom: '24px' }}>
-                  No sub-locations found in this folder.
-                </p>
-              )}
-            </div>
-
-            {/* Places of Visit Section */}
-            {renderFolderPlacesSection()}
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* Right Column: Sticky Sidebar with Map & Visits & Gallery */}

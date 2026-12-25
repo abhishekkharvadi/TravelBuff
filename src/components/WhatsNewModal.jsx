@@ -4,6 +4,27 @@ import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
   {
+    icon: <Smartphone size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Redesigned 3-Tab Mobile Trip Mode & Thumb-Friendly Actions',
+    badge: 'v8.1.0',
+    badgeColor: '#7c3aed',
+    desc: 'Rebuilt offline-first Trip Mode with a compact Trip Masthead and a 3-pill segmented bar (Today, Tickets & Budget, Notes) so Today opens directly to your v8.0 Hero Day Header, cached weather, clean unnumbered stops, and 44×44px thumb-friendly Navigate & Visited actions. Tickets & Budget pins today\'s offline vouchers above collapsible All Reservations and Group Split drawers, and Notes now supports category filters and inline editing.'
+  },
+  {
+    icon: <MapPin size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Streamlined Location & Folder Sub-Tabs, + Add to Trip & Read-First Notes',
+    badge: 'v8.1.0',
+    badgeColor: '#0891b2',
+    desc: 'Opened Locations and Folders now prioritize Places / Sub-Locations above the fold via clean sub-tabs (Places or Sub-Locations | Notes & Photos | History) with a mobile Map toggle, an anchored + Add to Trip popover on every place card (with duplicate-stop protection showing which day a place is already scheduled on), clickable Visit History trip links, Light Alabaster contrast fixes, and read-first Notes that show full text up to 5 lines and reveal a "More" toggle + inline Edit button only when longer.'
+  },
+  {
+    icon: <Layers size={22} style={{ color: '#10b981' }} />,
+    title: 'Collapsible Settings, Scheduled OwnTracks Recorder Pulls & Smoother UX',
+    badge: 'v8.1.0',
+    badgeColor: '#059669',
+    desc: 'Tucked secondary integration and system settings inside native collapsible drawers with live status pills that auto-expand on Settings Search, added a configurable OwnTracks Recorder Auto-Pull Cadence (defaulting to Every 1 day with Off, 1h, 6h, 12h, 3d, and 7d options plus live last-sync status), eliminated Trips page bottom-scroll flicker, added a dynamic "What\'s New" header shortcut, and replaced hover dismissal in AI Import dropdowns with reliable click-outside, Escape, and keyboard navigation.'
+  },
+  {
     icon: <ShieldCheck size={22} style={{ color: '#10b981' }} />,
     title: 'Seamless WebSocket Sync Stability, Modern Google Routes & Keyless Live GPS Map',
     badge: 'v8.0.1',

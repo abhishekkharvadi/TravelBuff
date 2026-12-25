@@ -1123,6 +1123,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
     owntracks_recorder_auth_type,
     owntracks_recorder_username,
     owntracks_recorder_password,
+    owntracks_recorder_pull_cadence,
     owntracks_base_url,
     date_format,
     time_format,
@@ -1185,6 +1186,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         owntracks_recorder_auth_type = COALESCE(?, owntracks_recorder_auth_type, 'none'),
         owntracks_recorder_username = COALESCE(?, owntracks_recorder_username),
         owntracks_recorder_password = COALESCE(?, owntracks_recorder_password),
+        owntracks_recorder_pull_cadence = COALESCE(?, owntracks_recorder_pull_cadence, '1d'),
         owntracks_base_url = COALESCE(?, owntracks_base_url),
         date_format = COALESCE(?, date_format, 'YYYY-MM-DD'),
         time_format = COALESCE(?, time_format, '24h'),
@@ -1208,6 +1210,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         owntracks_recorder_auth_type !== undefined ? owntracks_recorder_auth_type : null,
         owntracks_recorder_username !== undefined ? owntracks_recorder_username : null,
         owntracks_recorder_password !== undefined ? owntracks_recorder_password : null,
+        owntracks_recorder_pull_cadence !== undefined ? normalizeOwnTracksCadence(owntracks_recorder_pull_cadence) : null,
         owntracks_base_url !== undefined ? owntracks_base_url : null,
         date_format !== undefined ? date_format : null,
         time_format !== undefined ? time_format : null,
@@ -1424,18 +1427,35 @@ app.post('/api/owntracks/webhook/:token', async (req, res) => {
   }
 });
 
-// OwnTracks Status API (Latest ping & total point count)
+// OwnTracks Status API (Latest ping, total point count & Recorder auto-pull status)
 app.get('/api/owntracks/status', authenticateToken, async (req, res) => {
   try {
-    const countRow = await db.get('SELECT COUNT(*) as total FROM gps_logs WHERE user_id = ?', [req.user.id]);
-    const latestPing = await db.get(
-      'SELECT id, latitude, longitude, accuracy, timestamp FROM gps_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT 1',
-      [req.user.id]
-    );
+    const [countRow, latestPing, cfg] = await Promise.all([
+      db.get('SELECT COUNT(*) as total FROM gps_logs WHERE user_id = ?', [req.user.id]),
+      db.get(
+        'SELECT id, latitude, longitude, accuracy, timestamp FROM gps_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT 1',
+        [req.user.id]
+      ),
+      db.get(
+        'SELECT owntracks_mode, owntracks_recorder_pull_cadence, owntracks_recorder_last_auto_sync, owntracks_recorder_last_sync_status FROM user_configs WHERE user_id = ?',
+        [req.user.id]
+      )
+    ]);
+
+    let parsedSyncStatus = null;
+    if (cfg?.owntracks_recorder_last_sync_status) {
+      try { parsedSyncStatus = JSON.parse(cfg.owntracks_recorder_last_sync_status); } catch (_) {}
+    }
 
     res.json({
       totalPoints: countRow ? countRow.total : 0,
-      latestPing: latestPing || null
+      latestPing: latestPing || null,
+      recorderSync: {
+        mode: cfg?.owntracks_mode || 'webhook',
+        cadence: normalizeOwnTracksCadence(cfg?.owntracks_recorder_pull_cadence),
+        lastAutoSync: cfg?.owntracks_recorder_last_auto_sync || null,
+        lastSyncStatus: parsedSyncStatus
+      }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1654,31 +1674,64 @@ app.post('/api/owntracks/recorder/test', authenticateToken, async (req, res) => 
   }
 });
 
-// Manual Sync from OwnTracks Recorder
-app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => {
-  const { fromDate, toDate, tripId, mode, sinceLast, range } = req.body || {};
-  try {
-    const config = await db.get('SELECT * FROM user_configs WHERE user_id = ?', [req.user.id]);
-    if (!config || !config.owntracks_recorder_url || !config.owntracks_recorder_user || !config.owntracks_recorder_device) {
-      return res.status(400).json({ error: 'OwnTracks Recorder URL, User, and Device are not configured for your account.' });
-    }
+const OWNTRACKS_CADENCE_MS_MAP = {
+  off: 0,
+  '1h': 1 * 60 * 60 * 1000,
+  '6h': 6 * 60 * 60 * 1000,
+  '12h': 12 * 60 * 60 * 1000,
+  '1d': 24 * 60 * 60 * 1000,
+  '3d': 3 * 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000
+};
 
+function normalizeOwnTracksCadence(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return Object.prototype.hasOwnProperty.call(OWNTRACKS_CADENCE_MS_MAP, raw) ? raw : '1d';
+}
+
+const activeOwnTracksSyncUsers = new Set();
+const ownTracksSchedulerRetryAfter = new Map();
+
+/**
+ * Shared OwnTracks Recorder incremental pull & timestamp-deduplicated importer.
+ * Used by both manual POST /api/owntracks/recorder/sync and the periodic background scheduler.
+ */
+async function syncOwnTracksRecorderForUser(
+  userId,
+  config,
+  { fromDate, toDate, tripId, mode, sinceLast, range, source = 'manual' } = {}
+) {
+  const userKey = String(userId);
+  if (activeOwnTracksSyncUsers.has(userKey)) {
+    if (source === 'auto') {
+      return { skipped: true, reason: 'already_running' };
+    }
+    const busyErr = new Error('An OwnTracks Recorder sync is already running for your account. Please wait a moment.');
+    busyErr.statusCode = 409;
+    throw busyErr;
+  }
+
+  activeOwnTracksSyncUsers.add(userKey);
+  try {
     const nowUnix = Math.floor(Date.now() / 1000);
     let startUnix = null;
     let endUnix = nowUnix;
     let syncScopeLabel = 'last 7 days';
+    let coversUpToNow = true;
 
     if (tripId) {
-      const trip = await db.get('SELECT start_date, end_date FROM trips WHERE id = ? AND user_id = ?', [tripId, req.user.id]);
+      const trip = await db.get('SELECT start_date, end_date FROM trips WHERE id = ? AND user_id = ?', [tripId, userId]);
       if (trip && trip.start_date && trip.end_date) {
         startUnix = Math.floor(new Date(trip.start_date + 'T00:00:00').getTime() / 1000);
         endUnix = Math.floor(new Date(trip.end_date + 'T23:59:59').getTime() / 1000);
         syncScopeLabel = 'trip dates';
+        coversUpToNow = endUnix >= nowUnix - 120;
       }
     } else if (fromDate && toDate) {
       startUnix = Math.floor(new Date(fromDate + 'T00:00:00').getTime() / 1000);
       endUnix = Math.floor(new Date(toDate + 'T23:59:59').getTime() / 1000);
       syncScopeLabel = `${fromDate} to ${toDate}`;
+      coversUpToNow = endUnix >= nowUnix - 120;
     } else if (range === 'all') {
       startUnix = null;
       endUnix = nowUnix;
@@ -1691,7 +1744,7 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
     } else if (mode === 'latest' || sinceLast === true) {
       const latestRow = await db.get(
         'SELECT MAX(timestamp) AS latestTs FROM gps_logs WHERE user_id = ?',
-        [req.user.id]
+        [userId]
       );
       if (latestRow && latestRow.latestTs != null && !Number.isNaN(Number(latestRow.latestTs))) {
         // 60-second safety overlap; deduplicated by (user_id, timestamp)
@@ -1733,7 +1786,7 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
     if (normalizedPoints.length > 0) {
       const existingRows = await db.all(
         'SELECT timestamp FROM gps_logs WHERE user_id = ? AND timestamp >= ? AND timestamp <= ?',
-        [req.user.id, minTs, maxTs]
+        [userId, minTs, maxTs]
       );
       for (const row of existingRows) {
         seenTimestamps.add(Number(row.timestamp));
@@ -1759,7 +1812,7 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
           const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
           const params = [];
           for (const pt of chunk) {
-            params.push(crypto.randomUUID(), req.user.id, pt.lat, pt.lon, pt.acc, pt.alt, pt.vel, pt.batt, pt.tst);
+            params.push(crypto.randomUUID(), userId, pt.lat, pt.lon, pt.acc, pt.alt, pt.vel, pt.batt, pt.tst);
           }
           await db.run(
             `INSERT INTO gps_logs (id, user_id, latitude, longitude, accuracy, altitude, velocity, battery, timestamp) VALUES ${placeholders}`,
@@ -1777,15 +1830,43 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
       }
     }
 
-    if (insertedCount > 0) {
-      notifyUserClients(req.user.id);
+    const completedAtIso = new Date().toISOString();
+    const statusPayload = {
+      ok: true,
+      source,
+      insertedCount,
+      totalFetched: points.length,
+      syncScope: syncScopeLabel,
+      at: completedAtIso
+    };
+
+    try {
+      if (source === 'auto' || coversUpToNow) {
+        await db.run(
+          'UPDATE user_configs SET owntracks_recorder_last_auto_sync = ?, owntracks_recorder_last_sync_status = ? WHERE user_id = ?',
+          [completedAtIso, JSON.stringify(statusPayload), userId]
+        );
+      } else {
+        await db.run(
+          'UPDATE user_configs SET owntracks_recorder_last_sync_status = ? WHERE user_id = ?',
+          [JSON.stringify(statusPayload), userId]
+        );
+      }
+    } catch (metaErr) {
+      console.warn('[OwnTracks Recorder] Could not persist last sync metadata:', metaErr.message);
     }
 
-    res.json({
+    if (insertedCount > 0) {
+      notifyUserClients(userId);
+    }
+
+    return {
       success: true,
       totalFetched: points.length,
       insertedCount,
       syncScope: syncScopeLabel,
+      lastAutoSync: (source === 'auto' || coversUpToNow) ? completedAtIso : (config.owntracks_recorder_last_auto_sync || null),
+      lastSyncStatus: statusPayload,
       points: normalizedPoints.map(pt => ({
         lat: pt.lat,
         lon: pt.lon,
@@ -1795,9 +1876,96 @@ app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => 
       message: insertedCount > 0
         ? `Synced ${insertedCount} new location ${insertedCount === 1 ? 'point' : 'points'} from OwnTracks Recorder (${points.length} received · ${syncScopeLabel}).`
         : `Already up to date — no new location points found (${points.length} checked · ${syncScopeLabel}).`
-    });
+    };
+  } finally {
+    activeOwnTracksSyncUsers.delete(userKey);
+  }
+}
+
+async function runScheduledOwnTracksRecorderSync() {
+  try {
+    const eligibleConfigs = await db.all(
+      `SELECT * FROM user_configs
+       WHERE owntracks_mode = 'recorder'
+         AND owntracks_recorder_url IS NOT NULL AND TRIM(owntracks_recorder_url) != ''
+         AND owntracks_recorder_user IS NOT NULL AND TRIM(owntracks_recorder_user) != ''
+         AND owntracks_recorder_device IS NOT NULL AND TRIM(owntracks_recorder_device) != ''
+         AND COALESCE(owntracks_recorder_pull_cadence, '1d') != 'off'`
+    );
+    if (!eligibleConfigs || eligibleConfigs.length === 0) return;
+
+    const nowMs = Date.now();
+    for (const cfg of eligibleConfigs) {
+      const cadence = normalizeOwnTracksCadence(cfg.owntracks_recorder_pull_cadence);
+      const intervalMs = OWNTRACKS_CADENCE_MS_MAP[cadence] || 0;
+      if (intervalMs <= 0) continue;
+
+      const userKey = String(cfg.user_id);
+      const retryUntil = ownTracksSchedulerRetryAfter.get(userKey) || 0;
+      if (nowMs < retryUntil) continue;
+
+      const lastSyncMs = cfg.owntracks_recorder_last_auto_sync ? Date.parse(cfg.owntracks_recorder_last_auto_sync) : NaN;
+      if (!Number.isNaN(lastSyncMs) && (nowMs - lastSyncMs) < intervalMs) {
+        continue;
+      }
+
+      try {
+        const result = await syncOwnTracksRecorderForUser(cfg.user_id, cfg, { sinceLast: true, source: 'auto' });
+        if (!result?.skipped) {
+          ownTracksSchedulerRetryAfter.delete(userKey);
+          console.log(
+            `[OwnTracks Scheduler] Auto-synced user ${cfg.user_id} (cadence=${cadence}): +${result.insertedCount} new points (${result.totalFetched} checked).`
+          );
+        }
+      } catch (userErr) {
+        // Back off 1 hour on network/recorder errors so unreachable servers don't spam every tick
+        ownTracksSchedulerRetryAfter.set(userKey, Date.now() + (60 * 60 * 1000));
+        const errPayload = {
+          ok: false,
+          source: 'auto',
+          error: userErr.message || 'OwnTracks Recorder unreachable',
+          at: new Date().toISOString()
+        };
+        await db.run(
+          'UPDATE user_configs SET owntracks_recorder_last_sync_status = ? WHERE user_id = ?',
+          [JSON.stringify(errPayload), cfg.user_id]
+        ).catch(() => {});
+        console.warn(`[OwnTracks Scheduler] Auto-sync failed for user ${cfg.user_id}:`, userErr.message || userErr);
+      }
+    }
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn('[OwnTracks Scheduler] Periodic check error:', err.message || err);
+  }
+}
+
+function initOwnTracksRecorderScheduler() {
+  const initialDelayMs = Math.max(1000, parseInt(process.env.OWNTRACKS_SCHEDULER_INITIAL_DELAY_MS, 10) || 45000);
+  const checkIntervalMs = Math.max(5000, parseInt(process.env.OWNTRACKS_SCHEDULER_CHECK_INTERVAL_MS, 10) || (15 * 60 * 1000));
+  setTimeout(runScheduledOwnTracksRecorderSync, initialDelayMs);
+  setInterval(runScheduledOwnTracksRecorderSync, checkIntervalMs);
+}
+
+// Manual Sync from OwnTracks Recorder
+app.post('/api/owntracks/recorder/sync', authenticateToken, async (req, res) => {
+  const { fromDate, toDate, tripId, mode, sinceLast, range } = req.body || {};
+  try {
+    const config = await db.get('SELECT * FROM user_configs WHERE user_id = ?', [req.user.id]);
+    if (!config || !config.owntracks_recorder_url || !config.owntracks_recorder_user || !config.owntracks_recorder_device) {
+      return res.status(400).json({ error: 'OwnTracks Recorder URL, User, and Device are not configured for your account.' });
+    }
+
+    const result = await syncOwnTracksRecorderForUser(req.user.id, config, {
+      fromDate,
+      toDate,
+      tripId,
+      mode,
+      sinceLast,
+      range,
+      source: 'manual'
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -9224,6 +9392,9 @@ async function warmAiModelDiscoveryCache() {
       
       // Schedule background photo retry every 6 hours
       setInterval(runBackgroundPhotoSyncRetry, 6 * 60 * 60 * 1000);
+
+      // Start periodic OwnTracks Recorder automatic pull scheduler
+      initOwnTracksRecorderScheduler();
     });
   } catch (err) {
     console.error('Critical database initialization failure:', err);

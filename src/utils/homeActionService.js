@@ -204,10 +204,16 @@ export async function saveSuggestedPlaceToLibrary({ suggestion, token }) {
 
 /**
  * Saves an AI-suggested place (if not already saved) and adds it as a stop on a specific Trip day.
+ * Prevents inserting duplicate itinerary entries when the place is already scheduled in that trip.
  */
 export async function addSuggestedPlaceToTrip({ suggestion, tripId, dateKey, token }) {
   const { location, place } = await saveSuggestedPlaceToLibrary({ suggestion, token });
   const existingItems = await db.itinerary_items.where('trip_id').equals(tripId).toArray();
+  const existingMatch = existingItems.find((it) => String(it.place_id) === String(place.id));
+  if (existingMatch) {
+    return { location, place, itineraryItem: existingMatch, alreadyInTrip: true };
+  }
+
   const dayItems = existingItems.filter((it) => String(it.date) === String(dateKey));
   const maxOrder = dayItems.reduce((acc, it) => Math.max(acc, Number(it.sequence_order) || 0), 0);
 
@@ -223,7 +229,7 @@ export async function addSuggestedPlaceToTrip({ suggestion, tripId, dateKey, tok
   };
 
   await queueSyncAction('itinerary_items', 'insert', newItem);
-  return { location, place, itineraryItem: newItem };
+  return { location, place, itineraryItem: newItem, alreadyInTrip: false };
 }
 
 /**

@@ -154,7 +154,7 @@ export default function AnimatedCoverSlideshow({
       (entries) => {
         if (entries[0]) setIsVisible(entries[0].isIntersecting);
       },
-      { threshold: 0.05 }
+      { threshold: 0.05, rootMargin: '40px 0px' }
     );
     obs.observe(el);
     return () => obs.disconnect();

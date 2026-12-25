@@ -1253,12 +1253,37 @@ export default function HomePage({
     }
   };
 
-  const handleOpenAddToTrip = (idx) => {
+  const resolveSuggestionExistingPlaceId = (sug, keyId) => {
+    const saved = savedPlaceMap[keyId];
+    if (saved?.placeId) return String(saved.placeId);
+    const sugName = String(sug?.name || '').trim().toLowerCase();
+    if (!sugName) return null;
+    const match = (dexiePlaces || []).find(
+      (p) => Number(p?.is_archived) !== 1 && String(p?.name || '').trim().toLowerCase() === sugName
+    );
+    return match?.id ? String(match.id) : null;
+  };
+
+  const getTripsContainingPlace = (placeId) => {
+    const tripIds = new Set();
+    if (!placeId) return tripIds;
+    const pid = String(placeId);
+    for (const it of dexieItineraries || []) {
+      if (it && String(it.place_id) === pid) {
+        tripIds.add(String(it.trip_id));
+      }
+    }
+    return tripIds;
+  };
+
+  const handleOpenAddToTrip = (idx, sug, keyId) => {
     if (addToTripOpenIdx === idx) {
       setAddToTripOpenIdx(null);
       return;
     }
-    const defaultTrip = assignableTrips[0] || null;
+    const existingPid = resolveSuggestionExistingPlaceId(sug, keyId);
+    const alreadyTrips = getTripsContainingPlace(existingPid);
+    const defaultTrip = assignableTrips.find((t) => !alreadyTrips.has(String(t.id))) || assignableTrips[0] || null;
     setAddToTripOpenIdx(idx);
     setAddToTripTargetId(defaultTrip?.id || '');
     const dayOpts = buildTripDayOptions(defaultTrip);
@@ -1277,7 +1302,10 @@ export default function HomePage({
       });
       setSavedPlaceMap((p) => ({ ...p, [keyId]: { locationId: res.location.id, placeId: res.place.id } }));
       const tName = assignableTrips.find((t) => String(t.id) === String(addToTripTargetId))?.name || 'Trip';
-      setAddToTripFeedback((p) => ({ ...p, [keyId]: `Added to ${tName}` }));
+      setAddToTripFeedback((p) => ({
+        ...p,
+        [keyId]: res.alreadyInTrip ? `Already in ${tName}` : `Added to ${tName}`
+      }));
       setAddToTripOpenIdx(null);
     } catch (err) {
       setActionBanner(err.message || 'Could not add place to trip.');
@@ -2318,7 +2346,7 @@ export default function HomePage({
                                     type="button"
                                     className={`tb-sug-btn ${addToTripOpenIdx === idx ? 'is-active' : ''}`}
                                     disabled={isSaving}
-                                    onClick={() => handleOpenAddToTrip(idx)}
+                                    onClick={() => handleOpenAddToTrip(idx, sug, keyId)}
                                   >
                                     <Calendar size={12} /> {addedMsg || 'Add to Trip ▾'}
                                   </button>
@@ -2336,43 +2364,55 @@ export default function HomePage({
                               </div>
                             </div>
 
-                            {addToTripOpenIdx === idx && assignableTrips.length > 0 && (
-                              <div className="tb-home-add-trip-picker">
-                                <select
-                                  className="form-control"
-                                  value={addToTripTargetId || assignableTrips[0]?.id || ''}
-                                  onChange={(e) => {
-                                    const nextId = e.target.value;
-                                    setAddToTripTargetId(nextId);
-                                    const tObj = assignableTrips.find((t) => String(t.id) === String(nextId));
-                                    const dOpts = buildTripDayOptions(tObj);
-                                    setAddToTripDayKey(dOpts[0]?.key || 'Day 1');
-                                  }}
-                                >
-                                  {assignableTrips.map((t) => (
-                                    <option key={t.id} value={t.id}>{t.name}</option>
-                                  ))}
-                                </select>
-                                <select
-                                  className="form-control"
-                                  value={addToTripDayKey}
-                                  onChange={(e) => setAddToTripDayKey(e.target.value)}
-                                >
-                                  {addDayOptions.map((d) => (
-                                    <option key={d.key} value={d.key}>{d.label}</option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  style={{ width: 'auto', height: '32px', padding: '0 12px', fontSize: '0.76rem' }}
-                                  disabled={isSaving}
-                                  onClick={() => handleConfirmAddToTrip(sug, idx, keyId)}
-                                >
-                                  Add Stop
-                                </button>
-                              </div>
-                            )}
+                            {addToTripOpenIdx === idx && assignableTrips.length > 0 && (() => {
+                              const existingPid = resolveSuggestionExistingPlaceId(sug, keyId);
+                              const alreadyTrips = getTripsContainingPlace(existingPid);
+                              const currentTargetId = addToTripTargetId || assignableTrips[0]?.id || '';
+                              const targetAlreadyAdded = alreadyTrips.has(String(currentTargetId));
+                              return (
+                                <div className="tb-home-add-trip-picker">
+                                  <select
+                                    className="form-control"
+                                    value={currentTargetId}
+                                    onChange={(e) => {
+                                      const nextId = e.target.value;
+                                      setAddToTripTargetId(nextId);
+                                      const tObj = assignableTrips.find((t) => String(t.id) === String(nextId));
+                                      const dOpts = buildTripDayOptions(tObj);
+                                      setAddToTripDayKey(dOpts[0]?.key || 'Day 1');
+                                    }}
+                                  >
+                                    {assignableTrips.map((t) => {
+                                      const isIn = alreadyTrips.has(String(t.id));
+                                      return (
+                                        <option key={t.id} value={t.id}>
+                                          {isIn ? `✓ ${t.name} (Already added)` : t.name}
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                  <select
+                                    className="form-control"
+                                    value={addToTripDayKey}
+                                    disabled={targetAlreadyAdded}
+                                    onChange={(e) => setAddToTripDayKey(e.target.value)}
+                                  >
+                                    {addDayOptions.map((d) => (
+                                      <option key={d.key} value={d.key}>{d.label}</option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    style={{ width: 'auto', height: '32px', padding: '0 12px', fontSize: '0.76rem' }}
+                                    disabled={isSaving || targetAlreadyAdded}
+                                    onClick={() => handleConfirmAddToTrip(sug, idx, keyId)}
+                                  >
+                                    {targetAlreadyAdded ? 'Already in Trip' : 'Add Stop'}
+                                  </button>
+                                </div>
+                              );
+                            })()}
                           </div>
                         );
                       })}

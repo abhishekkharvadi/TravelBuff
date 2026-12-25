@@ -1,6 +1,6 @@
 {
   "name": "travelbuff",
-  "version": "8.0.1",
+  "version": "8.1.0",
   "description": "Self-hosted travel log, planning and trip app",
   "main": "server.js",
   "type": "module",
@@ -20,7 +20,6 @@
   "dependencies": {
     "axios": "^1.20.0",
     "bcryptjs": "^2.4.3",
-    "cheerio": "^1.2.0",
     "cors": "^2.8.5",
     "dexie": "^4.0.10",
     "dexie-react-hooks": "^4.0.2",
@@ -31,6 +30,7 @@
     "lucide-react": "^0.395.0",
     "mammoth": "^1.12.0",
     "multer": "^2.5.0",
+    "parse5": "^8.1.1",
     "pdf-parse": "^2.4.5",
     "pdf2md": "^1.0.2",
     "playwright": "^1.61.1",
@@ -62,7 +62,6 @@
     "follow-redirects": "^1.16.2",
     "body-parser": "^1.20.9",
     "minimatch": "^11.0.8",
-    "cross-spawn": "^7.1.0",
-    "css-what": "^8.1.0"
+    "cross-spawn": "^7.1.0"
   }
 }

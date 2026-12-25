@@ -5,8 +5,10 @@ import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import { 
   Calendar, Check, Plus, DollarSign, Image as ImageIcon, 
   MapPin, RefreshCw, Sparkles, Navigation, X, ShieldAlert,
-  Utensils, FileText, Star, Compass, Coffee, Trash2, Edit, Download
+  Utensils, FileText, Star, Compass, Coffee, Trash2, Edit, Download,
+  ChevronDown, Ticket, Wallet
 } from 'lucide-react';
+import ExpandableNotes from './common/ExpandableNotes.jsx';
 import { performSync } from '../sync.js';
 import { getDayColor } from '../utils/dayColors.js';
 import JourneyTransitBanner from './JourneyTransitBanner.jsx';
@@ -164,6 +166,15 @@ export default function TripMode({ token }) {
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
+  const [noteCategoryFilter, setNoteCategoryFilter] = useState('All');
+  const [editingNoteId, setEditingNoteId] = useState(null);
+  const [editNoteTitle, setEditNoteTitle] = useState('');
+  const [editNoteCategory, setEditNoteCategory] = useState('General');
+  const [editNoteContent, setEditNoteContent] = useState('');
+
+  // 3-Pill Sub-Navigation State (v8.1.0)
+  const [activeTripModeTab, setActiveTripModeTab] = useState('today');
+  const tabButtonRefs = useRef({});
   
   // OwnTracks distance & trail
   const [ownTracksLoading, setOwnTracksLoading] = useState(false);
@@ -481,8 +492,34 @@ export default function TripMode({ token }) {
   };
 
   const handleDeleteTripNote = async (id) => {
+    if (isReadOnlyTrip) return;
     await queueSyncAction('trip_notes', 'delete', { id });
+    if (editingNoteId === id) {
+      setEditingNoteId(null);
+    }
     showToast('Trip note removed');
+  };
+
+  const handleStartEditTripNote = (note) => {
+    if (isReadOnlyTrip) return;
+    setEditingNoteId(note.id);
+    setEditNoteTitle(note.title || '');
+    setEditNoteCategory(note.category || 'General');
+    setEditNoteContent(note.content || '');
+  };
+
+  const handleSaveEditTripNote = async (note) => {
+    if (isReadOnlyTrip || !editNoteContent.trim()) return;
+    const updatedNote = {
+      ...note,
+      title: editNoteTitle.trim() || 'Trip Note',
+      category: editNoteCategory || 'General',
+      content: editNoteContent.trim(),
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'update', updatedNote);
+    setEditingNoteId(null);
+    showToast('Trip note updated');
   };
 
   const handleFindNearbyFood = async (categoryFilter = 'all') => {
@@ -1723,28 +1760,114 @@ export default function TripMode({ token }) {
     URL.revokeObjectURL(url);
   };
 
+  // Derived trip-level counts & metrics for 3-pill tabs (v8.1.0)
+  const allTripReservations = useMemo(() => {
+    if (!currentTrip) return [];
+    return reservations
+      .filter(r => String(r.trip_id) === String(currentTrip.id))
+      .sort((a, b) => {
+        const da = (() => { try { return (typeof a.details === 'string' ? JSON.parse(a.details) : a.details)?.date || ''; } catch { return ''; } })();
+        const dbDate = (() => { try { return (typeof b.details === 'string' ? JSON.parse(b.details) : b.details)?.date || ''; } catch { return ''; } })();
+        return da.localeCompare(dbDate);
+      });
+  }, [reservations, currentTrip]);
+
+  const activeDayReservations = useMemo(() => {
+    return allTripReservations.filter(r => {
+      try {
+        const details = typeof r.details === 'string' ? JSON.parse(r.details) : r.details;
+        return details && details.date === displayDayStr;
+      } catch (_) {
+        return false;
+      }
+    });
+  }, [allTripReservations, displayDayStr]);
+
+  const currentTripNotesList = useMemo(() => {
+    if (!currentTrip) return [];
+    return tripNotes.filter(n => String(n.trip_id) === String(currentTrip.id));
+  }, [tripNotes, currentTrip]);
+
+  const todayPlannedKm = useMemo(() => {
+    const sum = (distancesList || []).reduce((acc, d) => {
+      const val = typeof d === 'object' ? parseFloat(d?.distance) : parseFloat(d);
+      return acc + (Number.isFinite(val) ? val : 0);
+    }, 0);
+    return Math.round(sum * 10) / 10;
+  }, [distancesList]);
+
+  const todayRegularStopsCount = useMemo(
+    () => dayElements.filter(el => !el.isFixedEndpoint).length,
+    [dayElements]
+  );
+
+  const tripModeTabs = [
+    { id: 'today', label: 'Today' },
+    { id: 'tickets_budget', label: 'Tickets & Budget', count: activeDayReservations.length > 0 ? activeDayReservations.length : null },
+    { id: 'notes', label: 'Notes', count: currentTripNotesList.length > 0 ? currentTripNotesList.length : null }
+  ];
+
+  const handleTripModeTabKeyDown = (e, idx) => {
+    const total = tripModeTabs.length;
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % total;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + total) % total;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = total - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextTab = tripModeTabs[nextIdx];
+      setActiveTripModeTab(nextTab.id);
+      const btn = tabButtonRefs.current[nextTab.id];
+      if (btn) btn.focus();
+    }
+  };
+
+  const getStopCategoryIcon = (category, isHome) => {
+    if (isHome) return '🏠';
+    const c = (category || '').toLowerCase();
+    if (c.includes('cafe') || c.includes('coffee')) return '☕';
+    if (c.includes('restaurant') || c.includes('food') || c.includes('dining') || c.includes('market')) return '🍽️';
+    if (c.includes('hotel') || c.includes('stay') || c.includes('resort') || c.includes('lodging')) return '🏨';
+    if (c.includes('temple') || c.includes('shrine') || c.includes('church') || c.includes('mosque')) return '⛩️';
+    if (c.includes('beach') || c.includes('nature') || c.includes('park') || c.includes('lake') || c.includes('mountain')) return '🌿';
+    if (c.includes('museum') || c.includes('monument') || c.includes('fort') || c.includes('palace') || c.includes('castle')) return '🏛️';
+    if (c.includes('shop')) return '🛍️';
+    if (c.includes('airport') || c.includes('station') || c.includes('transit')) return '🚉';
+    return '📍';
+  };
+
+  const formattedHeroDayNum = activeDayObj?.dayNumber
+    ? `DAY ${String(activeDayObj.dayNumber).padStart(2, '0')}`
+    : (activeDayObj ? activeDayObj.label.split(' (')[0] : displayDayStr);
+
+  const todayGpsDistance = distanceByDay[displayDayStr] !== undefined
+    ? `${distanceByDay[displayDayStr]} km`
+    : (ownTracksDistance !== null ? `${ownTracksDistance} km` : null);
+
   return (
-    <div className="container" style={{ maxWidth: '480px', padding: '16px' }}>
-      
+    <div className="tb-tm-shell">
+
       {/* Auto-selected banner */}
       {currentTrip && isAutoSelected && !isCurrentlyActive && (
         <div style={{
-          background: 'rgba(139, 92, 246, 0.15)',
+          background: 'rgba(139, 92, 246, 0.14)',
           border: '1px solid rgba(139, 92, 246, 0.3)',
           borderRadius: 'var(--radius-md)',
-          padding: '12px 16px',
-          marginBottom: '16px',
+          padding: '10px 14px',
+          marginBottom: '12px',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: '12px'
+          gap: '10px'
         }}>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
             Showing <strong>{currentTrip.name}</strong> based on current date.
           </span>
-          <button 
+          <button
+            type="button"
             className="btn btn-primary"
-            style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', height: '28px' }}
+            style={{ width: 'auto', padding: '5px 11px', fontSize: '0.75rem', minHeight: '30px' }}
             onClick={() => handlePinActiveTrip(currentTrip.id)}
           >
             Pin active
@@ -1754,11 +1877,12 @@ export default function TripMode({ token }) {
 
       {currentTrip ? (
         <div>
-          <div style={{ background: 'var(--bg-surface-elevated)', padding: '18px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)', marginBottom: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
-              <div>
+          {/* Compact Trip Masthead (v8.1.0) */}
+          <header className="tb-tm-masthead">
+            <div className="tb-tm-masthead-top">
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h2 style={{ fontSize: '1.2rem', margin: 0 }}>{currentTrip.name}</h2>
+                  <h2 className="tb-tm-trip-title">{currentTrip.name}</h2>
                   {currentTrip.shared_permission && (
                     <span
                       style={{
@@ -1771,662 +1895,866 @@ export default function TripMode({ token }) {
                         border: `1px solid ${currentTrip.shared_permission === 'edit' ? 'rgba(16, 185, 129, 0.4)' : 'rgba(56, 189, 248, 0.4)'}`
                       }}
                     >
-                      {currentTrip.shared_permission === 'edit' ? '✏️ Co-Editor' : '👁️ View-Only'} • Shared by {currentTrip.owner_display_name || currentTrip.owner_username || 'User'}
+                      {currentTrip.shared_permission === 'edit' ? '✏️ Co-Editor' : '👁️ View-Only'} • {currentTrip.owner_display_name || currentTrip.owner_username || 'Shared'}
                     </span>
                   )}
                 </div>
-                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '4px', margin: 0 }}>
-                  {formatStartDate(currentTrip.start_date)} ({currentTrip.length || 1} {currentTrip.length === 1 ? 'day' : 'days'})
-                </p>
 
-                {/* Companion Tags */}
-                {(() => {
-                  let compIds = [];
-                  try {
-                    compIds = typeof currentTrip.companions === 'string' ? JSON.parse(currentTrip.companions) : (currentTrip.companions || []);
-                  } catch (e) {
-                    compIds = [];
-                  }
-                  if (!Array.isArray(compIds) || compIds.length === 0) return null;
-                  const matched = people.filter(p => compIds.includes(p.id));
-                  if (matched.length === 0) return null;
-                  return (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', marginTop: '6px' }}>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>👥 Travelers:</span>
-                      {matched.map(p => (
-                        <span key={p.id} style={{ background: 'rgba(139, 92, 246, 0.15)', color: 'var(--accent-primary)', padding: '1px 6px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: 'bold' }}>
-                          {p.name} ({p.relation})
-                        </span>
-                      ))}
-                    </div>
-                  );
-                })()}
-
-
-              </div>
-
-              {/* Quick Action Toolbar */}
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {!isReadOnlyTrip && (
-                  <button 
-                    onClick={() => setShowExpenseModal(true)}
-                    className="btn btn-primary"
-                    style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <DollarSign size={14} /> Log Expense
-                  </button>
-                )}
-                <button 
-                  onClick={() => handleFindNearbyFood('all')}
-                  className="btn btn-secondary"
-                  style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '4px', backgroundColor: 'rgba(245, 158, 11, 0.15)', color: '#f59e0b', border: '1px solid rgba(245, 158, 11, 0.4)' }}
-                >
-                  <Utensils size={14} /> Find Nearby Food
-                </button>
-                {!isReadOnlyTrip && (
-                  <button 
-                    onClick={() => setShowTripNoteModal(true)}
-                    className="btn btn-secondary"
-                    style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    <FileText size={14} /> Add Note
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Budget Tracker Progress (Main Person / Me) & Who Owes Whom Summary */}
-            {(() => {
-              const tripExps = expenses.filter(e => String(e.trip_id) === String(currentTrip.id));
-              const baseCur = expenseSplitSummary.baseCur;
-              const mySpent = expenseSplitSummary.myTotalTripSpend;
-              const groupTotal = expenseSplitSummary.totalAllExpenses;
-              const showSplitDetails = tripSplitConfig.isSplitConfigured || expenseSplitSummary.totalSplitExpenses > 0 || Math.abs(groupTotal - mySpent) > 0.01;
-
-              let plannedBudget = 0;
-              if (currentTrip.notes) {
-                const parsed = safeParseNotes(currentTrip.notes);
-                if (parsed.plannedBudget) plannedBudget = parseFloat(parsed.plannedBudget) || 0;
-              }
-
-              const pct = plannedBudget > 0 ? (mySpent / plannedBudget) * 100 : 0;
-
-              return (
-                <div style={{ marginTop: '14px', background: 'rgba(255,255,255,0.02)', padding: '12px', borderRadius: '6px', border: '1px solid var(--border-glass)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.8rem', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
-                    <span title="Your personal trip spend = Your Split Share + Your Personal (Unsplit) Expenses">
-                      My Spend (Me): <b style={{ color: 'var(--accent-primary-hover)' }}>{mySpent.toFixed(2)} {baseCur}</b>
-                    </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span>Limit: <b>{plannedBudget > 0 ? `${plannedBudget.toFixed(2)} ${baseCur}` : 'None'}</b></span>
-                      {tripExps.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={handleExportExpensesCsv}
-                          className="btn btn-secondary"
-                          style={{ width: 'auto', padding: '2px 8px', fontSize: '0.7rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                          title="Export Expenses & Who Owes Whom CSV"
-                        >
-                          <Download size={11} /> CSV
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {plannedBudget > 0 && (
-                    <div className="budget-progress-container" style={{ height: '6px' }}>
-                      <div 
-                        className={`budget-progress-bar ${mySpent > plannedBudget ? 'over' : ''}`}
-                        style={{ width: `${Math.min(pct, 100)}%` }}
-                      />
-                    </div>
-                  )}
-
-                  {showSplitDetails && (
-                    <div style={{ marginTop: '10px', paddingTop: '8px', borderTop: '1px dashed rgba(255,255,255,0.08)', fontSize: '0.74rem' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                        <span>Paid by Me: <b style={{ color: 'var(--text-primary)' }}>{expenseSplitSummary.myOutOfPocketPaid.toFixed(2)} {baseCur}</b></span>
-                        <span>Group Total: <b style={{ color: 'var(--text-primary)' }}>{groupTotal.toFixed(2)} {baseCur}</b></span>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--text-secondary)' }}>
-                        <span>🤝 Split Pool: <b style={{ color: '#c4b5fd' }}>{expenseSplitSummary.totalSplitExpenses.toFixed(2)} {baseCur}</b></span>
-                        <span>Per Share (÷{tripSplitConfig.splitCount}): <b style={{ color: '#4ade80' }}>{expenseSplitSummary.perMemberShare.toFixed(2)} {baseCur}</b></span>
-                      </div>
-
-                      <div style={{ marginTop: '8px' }}>
-                        <div style={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-secondary)', marginBottom: '4px' }}>
-                          💸 Who Owes Whom
-                        </div>
-                        {expenseSplitSummary.settlements.length > 0 ? (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                            {expenseSplitSummary.settlements.map((s, idx) => (
-                              <span
-                                key={idx}
-                                style={{
-                                  background: 'rgba(16, 185, 129, 0.14)',
-                                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                                  color: '#d1fae5',
-                                  padding: '3px 9px',
-                                  borderRadius: '999px',
-                                  fontSize: '0.73rem',
-                                  fontWeight: 600
-                                }}
-                                title={s.breakdownNote}
-                              >
-                                💸 <strong>{s.fromName}</strong> owes <strong>{s.toName}</strong>: <strong>{s.amount.toFixed(2)} {baseCur}</strong>
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                            ✅ All split expenses are settled — no one owes anything.
-                          </div>
+                <div className="tb-tm-masthead-meta">
+                  <span>{formatStartDate(currentTrip.start_date)} ({currentTrip.length || 1} {currentTrip.length === 1 ? 'day' : 'days'})</span>
+                  {(() => {
+                    let compIds = [];
+                    try {
+                      compIds = typeof currentTrip.companions === 'string' ? JSON.parse(currentTrip.companions) : (currentTrip.companions || []);
+                    } catch (_) {
+                      compIds = [];
+                    }
+                    if (!Array.isArray(compIds) || compIds.length === 0) return null;
+                    const matched = people.filter(p => compIds.includes(p.id));
+                    if (matched.length === 0) return null;
+                    return (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                        <span>·</span>
+                        {matched.slice(0, 3).map(p => (
+                          <span key={p.id} style={{ background: 'rgba(139, 92, 246, 0.14)', color: 'var(--accent-primary-hover)', padding: '1px 7px', borderRadius: '999px', fontSize: '0.7rem', fontWeight: 600 }}>
+                            {p.name}
+                          </span>
+                        ))}
+                        {matched.length > 3 && (
+                          <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>+{matched.length - 3}</span>
                         )}
-                      </div>
-                    </div>
-                  )}
+                      </span>
+                    );
+                  })()}
                 </div>
-              );
-            })()}
+              </div>
 
-            {/* OwnTracks Distance logging */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '12px', background: 'rgba(255,255,255,0.03)', padding: '10px 14px', borderRadius: 'var(--radius-sm)' }}>
-              <div>
-                <span style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Distance Traveled Today</span>
-                <span style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--accent-secondary)' }}>
-                  {distanceByDay[displayDayStr] !== undefined ? `${distanceByDay[displayDayStr]} km` : (ownTracksDistance !== null ? `${ownTracksDistance} km (Total)` : 'Not pulled')}
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <button 
-                  onClick={handleViewDayTrail} 
-                  className="photo-action-btn"
-                  style={{ background: 'rgba(6, 182, 212, 0.2)', border: '1px solid #06b6d4', width: 'auto', padding: '6px 12px', color: '#06b6d4', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  title="View GPS Breadcrumb Trail on Map"
-                >
-                  <MapPin size={12} />
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>Trail Map</span>
-                </button>
-                <button 
-                  onClick={handlePullOwnTracks} 
-                  disabled={ownTracksLoading}
-                  className="photo-action-btn"
-                  style={{ background: 'var(--accent-primary)', width: 'auto', padding: '6px 12px', color: '#000', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px' }}
-                >
-                  {ownTracksLoading ? <RefreshCw size={12} className="sync-spinner" /> : <Navigation size={12} />}
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>Pull GPS</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                className={`tb-tm-gps-pill${todayGpsDistance ? '' : ' is-idle'}`}
+                onClick={todayGpsDistance ? handleViewDayTrail : handlePullOwnTracks}
+                disabled={ownTracksLoading}
+                title={todayGpsDistance ? 'View today GPS breadcrumb trail' : 'Pull latest OwnTracks GPS distance'}
+              >
+                {ownTracksLoading
+                  ? <RefreshCw size={12} className="sync-spinner" aria-hidden="true" />
+                  : <Navigation size={12} aria-hidden="true" />}
+                <span>{todayGpsDistance ? `GPS · ${todayGpsDistance}` : 'GPS'}</span>
+              </button>
             </div>
+          </header>
+
+          {/* 3-Pill Accessible Segmented Sub-Navigation */}
+          <div className="tb-tm-tabs" role="tablist" aria-label="Trip Mode sections">
+            {tripModeTabs.map((tab, idx) => {
+              const isActive = activeTripModeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  id={`tb-tm-tab-${tab.id}`}
+                  ref={(el) => { tabButtonRefs.current[tab.id] = el; }}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  className="tb-tm-tab"
+                  onClick={() => setActiveTripModeTab(tab.id)}
+                  onKeyDown={(e) => handleTripModeTabKeyDown(e, idx)}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count !== null && (
+                    <span className="tb-tm-tab-count">{tab.count}</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
-          {/* Today's Stops */}
-          <div style={{ marginBottom: '20px' }}>
-            {/* Row 1: Day Title and Day (Date) Selector */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: (assignedDayLocName || hotelPlace) ? '8px' : '12px' }}>
-              <h3 style={{ fontSize: '1.1rem', margin: 0, color: 'var(--text-primary)' }}>
-                {activeDayObj ? activeDayObj.label.split(' (')[0] : displayDayStr}
-              </h3>
-              {itineraryDays.length > 1 && (
-                <select 
-                  value={displayDayStr} 
-                  onChange={(e) => setCurrentDayStr(e.target.value)}
-                  style={{ background: 'transparent', border: 'none', color: 'var(--accent-primary-hover)', fontWeight: 600, fontSize: '0.85rem', cursor: 'pointer', outline: 'none' }}
-                >
-                  {itineraryDays.map(day => (
-                    <option key={day.date} value={day.date}>{day.label}</option>
-                  ))}
-                </select>
+          {/* ==============================================================
+              TAB 1: TODAY (Default Active Tab)
+             ============================================================== */}
+          {activeTripModeTab === 'today' && (
+            <div role="tabpanel" aria-labelledby="tb-tm-tab-today">
+              {/* Two-Tier Hero Day Header (matching v8.0.0 visual language) */}
+              <div
+                className="tb-tm-hero-day"
+                style={{ '--tb-day-accent': currentDayColor || 'var(--accent-primary)' }}
+              >
+                <div className="tb-tm-hero-day-row1">
+                  <h3 className="tb-tm-hero-day-title">
+                    <span className="tb-tm-day-num">{formattedHeroDayNum}</span>
+                    {assignedDayLocName && (
+                      <>
+                        <span className="tb-tm-day-dot" aria-hidden="true">·</span>
+                        <span>{assignedDayLocName}</span>
+                      </>
+                    )}
+                  </h3>
+                  {itineraryDays.length > 1 ? (
+                    <select
+                      aria-label="Select itinerary day"
+                      value={displayDayStr}
+                      onChange={(e) => setCurrentDayStr(e.target.value)}
+                      className="tb-tm-day-select"
+                    >
+                      {itineraryDays.map(day => (
+                        <option key={day.date} value={day.date}>{day.label}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      {formatAppDate(displayDayStr)}
+                    </span>
+                  )}
+                </div>
+
+                {/* Row 2: Quiet Metadata Whisper (Stay · Weather · Stops · Planned km) */}
+                <div className="tb-tm-hero-day-row2">
+                  {hotelPlace && (
+                    <span className="tb-tm-whisper-item" title={`Stay: ${hotelPlace.name}`}>
+                      🏨 {hotelPlace.name}
+                    </span>
+                  )}
+                  {activeTripModeWeather && (
+                    <button
+                      type="button"
+                      className="tb-tripmode-wx-chip"
+                      onClick={() => setShowWeatherDetails((prev) => !prev)}
+                      aria-expanded={showWeatherDetails}
+                      title={`${activeTripModeWeather.label}${activeWeatherIsStale ? ' (Offline cached)' : ''}`}
+                    >
+                      <span>{activeTripModeWeather.icon}</span>
+                      <strong>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</strong>
+                      {activeTripModeWeather.precipProbPct != null && activeTripModeWeather.precipProbPct >= 20 && (
+                        <span className="tb-hier-rain">💧{activeTripModeWeather.precipProbPct}%</span>
+                      )}
+                      {activeTripModeWeather.kind === 'typical' && <small>Typical</small>}
+                      {activeWeatherIsStale && activeWeatherCachedAt && (
+                        <small className="tb-wx-cached-tag">Cached {formatCachedAgeShort(activeWeatherCachedAt)}</small>
+                      )}
+                    </button>
+                  )}
+                  <span>
+                    {todayRegularStopsCount} {todayRegularStopsCount === 1 ? 'stop' : 'stops'}
+                    {todayPlannedKm > 0 ? ` · ${todayPlannedKm} km` : ''}
+                  </span>
+                </div>
+              </div>
+
+              {/* Expandable Weather Breakdown Card */}
+              {activeTripModeWeather && showWeatherDetails && (
+                <div className="tb-tripmode-wx-card" role="region" aria-label="Today's weather breakdown" style={{ marginBottom: '14px' }}>
+                  <div className="tb-wx-pop-head">
+                    <strong>
+                      {activeTripModeWeather.icon} {activeTripModeWeather.label}
+                      {assignedDayLocName ? ` · ${assignedDayLocName}` : ''}
+                    </strong>
+                    <button
+                      type="button"
+                      className="tb-icon-ghost-btn"
+                      onClick={() => setShowWeatherDetails(false)}
+                      aria-label="Close weather details"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="tb-wx-pop-grid">
+                    <span>Range: <b>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</b></span>
+                    {activeTripModeWeather.precipProbPct != null && (
+                      <span>Rain: <b>{activeTripModeWeather.precipProbPct}%</b></span>
+                    )}
+                    {activeTripModeWeather.windKmh != null && (
+                      <span>Wind: <b>{activeTripModeWeather.windKmh} km/h</b></span>
+                    )}
+                    {activeTripModeWeather.uvIndex != null && (
+                      <span>UV: <b>{activeTripModeWeather.uvIndex}</b></span>
+                    )}
+                    {activeTripModeWeather.sunrise && <span>Sunrise: <b>{activeTripModeWeather.sunrise}</b></span>}
+                    {activeTripModeWeather.sunset && <span>Sunset: <b>{activeTripModeWeather.sunset}</b></span>}
+                  </div>
+                  <small className="tb-wx-pop-source">
+                    {activeWeatherIsStale && activeWeatherCachedAt
+                      ? `Offline cached snapshot (${formatCachedAgeShort(activeWeatherCachedAt)}) · Open-Meteo`
+                      : activeTripModeWeather.kind === 'typical'
+                      ? '5-year historical seasonal typical · Open-Meteo'
+                      : 'Live forecast · Open-Meteo'}
+                  </small>
+                </div>
               )}
-            </div>
 
-            {/* Row 2: Location, Stay, and Offline-Resilient Open-Meteo Weather Chip */}
-            {(assignedDayLocName || hotelPlace || activeTripModeWeather) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px', position: 'relative' }}>
-                {assignedDayLocName && (
-                  <span 
-                    title={assignedDayLocName}
-                    style={{ 
-                      fontSize: '0.75rem', 
-                      color: 'var(--accent-primary)', 
-                      background: 'rgba(139, 92, 246, 0.15)', 
-                      padding: '3px 8px', 
-                      borderRadius: '4px', 
-                      fontWeight: '600',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px'
+              {/* Outbound Transit Card for Day 1 */}
+              {isFirstDay && currentTrip && (
+                <div style={{ marginBottom: '14px' }}>
+                  <JourneyTransitBanner
+                    trip={currentTrip}
+                    type="outbound"
+                    title="Day 1 Outbound Journey"
+                    userAddresses={userAddresses}
+                    firstDayDate={activeDayObj?.date || displayDayStr}
+                    firstDayStayName={hotelPlace ? hotelPlace.name : 'Destination Stay'}
+                    readOnly={isReadOnlyTrip}
+                    onUpdateTrip={async (updatedTrip) => {
+                      await db.trips.update(updatedTrip.id, updatedTrip);
+                      await queueSyncAction('trips', 'update', updatedTrip);
+                      setActiveTrip(updatedTrip);
                     }}
-                  >
-                    📍 {assignedDayLocName}
-                  </span>
-                )}
-                {hotelPlace && (
-                  <span 
-                    title={`Stay: ${hotelPlace.name}`}
-                    style={{ 
-                      fontSize: '0.75rem', 
-                      color: 'var(--text-secondary)', 
-                      background: 'rgba(255,255,255,0.05)', 
-                      padding: '3px 8px', 
-                      borderRadius: '4px', 
-                      border: '1px solid var(--border-glass)',
-                      maxWidth: '260px',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      display: 'inline-block'
-                    }}
-                  >
-                    🏨 Stay: {hotelPlace.name}
-                  </span>
-                )}
-                {activeTripModeWeather && (
-                  <button
-                    type="button"
-                    className="tb-tripmode-wx-chip"
-                    onClick={() => setShowWeatherDetails((prev) => !prev)}
-                    aria-expanded={showWeatherDetails}
-                    title={`${activeTripModeWeather.label}${activeWeatherIsStale ? ' (Offline cached)' : ''}`}
-                  >
-                    <span>{activeTripModeWeather.icon}</span>
-                    <strong>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</strong>
-                    {activeTripModeWeather.precipProbPct != null && activeTripModeWeather.precipProbPct >= 20 && (
-                      <span className="tb-hier-rain">💧{activeTripModeWeather.precipProbPct}%</span>
-                    )}
-                    {activeTripModeWeather.kind === 'typical' && <small>Typical</small>}
-                    {activeWeatherIsStale && activeWeatherCachedAt && (
-                      <small className="tb-wx-cached-tag">Cached {formatCachedAgeShort(activeWeatherCachedAt)}</small>
-                    )}
-                  </button>
-                )}
-              </div>
-            )}
-
-            {/* Expandable Weather Breakdown Card in Trip Mode */}
-            {activeTripModeWeather && showWeatherDetails && (
-              <div className="tb-tripmode-wx-card" role="region" aria-label="Today's weather breakdown">
-                <div className="tb-wx-pop-head">
-                  <strong>
-                    {activeTripModeWeather.icon} {activeTripModeWeather.label}
-                    {assignedDayLocName ? ` · ${assignedDayLocName}` : ''}
-                  </strong>
-                  <button
-                    type="button"
-                    className="tb-icon-ghost-btn"
-                    onClick={() => setShowWeatherDetails(false)}
-                    aria-label="Close weather details"
-                  >
-                    <X size={14} />
-                  </button>
+                  />
                 </div>
-                <div className="tb-wx-pop-grid">
-                  <span>Range: <b>{formatTempRange(activeTripModeWeather, weatherPrefs.unit)}</b></span>
-                  {activeTripModeWeather.precipProbPct != null && (
-                    <span>Rain: <b>{activeTripModeWeather.precipProbPct}%</b></span>
-                  )}
-                  {activeTripModeWeather.windKmh != null && (
-                    <span>Wind: <b>{activeTripModeWeather.windKmh} km/h</b></span>
-                  )}
-                  {activeTripModeWeather.uvIndex != null && (
-                    <span>UV: <b>{activeTripModeWeather.uvIndex}</b></span>
-                  )}
-                  {activeTripModeWeather.sunrise && <span>Sunrise: <b>{activeTripModeWeather.sunrise}</b></span>}
-                  {activeTripModeWeather.sunset && <span>Sunset: <b>{activeTripModeWeather.sunset}</b></span>}
+              )}
+
+              {/* Clean Unnumbered Chronological Stops */}
+              {dayElements.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '36px 20px', border: '1px dashed var(--border-glass)', borderRadius: 'var(--radius-md)', color: 'var(--text-secondary)' }}>
+                  <MapPin size={24} style={{ marginBottom: '8px', color: 'var(--text-muted)' }} aria-hidden="true" />
+                  <p style={{ fontSize: '0.85rem', margin: 0 }}>No stops logged for this date.</p>
                 </div>
-                <small className="tb-wx-pop-source">
-                  {activeWeatherIsStale && activeWeatherCachedAt
-                    ? `Offline cached snapshot (${formatCachedAgeShort(activeWeatherCachedAt)}) · Open-Meteo`
-                    : activeTripModeWeather.kind === 'typical'
-                    ? '5-year historical seasonal typical · Open-Meteo'
-                    : 'Live forecast · Open-Meteo'}
-                </small>
-              </div>
-            )}
+              ) : (
+                <div className="tb-tm-stops-list">
+                  {dayElements.map((el, idx) => {
+                    const place = el.place;
+                    const dist = distancesList[idx - 1];
+                    const isHomePlace = el.endpointType?.includes('home') || place?.is_home === true;
+                    const isVisited = place && place.visited === 1;
 
-            {/* Outbound Transit Card for Day 1 */}
-            {isFirstDay && currentTrip && (
-              <div style={{ marginBottom: '14px' }}>
-                <JourneyTransitBanner
-                  trip={currentTrip}
-                  type="outbound"
-                  title="Day 1 Outbound Journey"
-                  userAddresses={userAddresses}
-                  firstDayDate={activeDayObj?.date || displayDayStr}
-                  firstDayStayName={hotelPlace ? hotelPlace.name : 'Destination Stay'}
-                  readOnly={isReadOnlyTrip}
-                  onUpdateTrip={async (updatedTrip) => {
-                    await db.trips.update(updatedTrip.id, updatedTrip);
-                    await queueSyncAction('trips', 'update', updatedTrip);
-                    setActiveTrip(updatedTrip);
-                  }}
-                />
-              </div>
-            )}
+                    const isAppleDevice = typeof window !== 'undefined' &&
+                      (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent) ||
+                       (navigator.userAgent.includes('Mac') && 'ontouchend' in document));
+                    const navPref = localStorage.getItem('navigation_provider') || 'google';
+                    const actualProvider = isAppleDevice ? navPref : 'google';
 
-            {dayElements.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '40px 20px', border: '1px dashed var(--border-glass)', borderRadius: 'var(--radius-md)', color: 'var(--text-secondary)' }}>
-                <MapPin size={24} style={{ marginBottom: '8px', color: 'var(--text-muted)' }} />
-                <p style={{ fontSize: '0.85rem' }}>No stops logged for this date.</p>
-              </div>
-            ) : (
-              <div className="timeline" style={{ paddingLeft: '16px' }}>
-                {dayElements.map((el, idx) => {
-                  const place = el.place;
-                  const dist = distancesList[idx - 1];
-                  const isHomePlace = el.endpointType?.includes('home') || place?.is_home === true;
-                  const isVisited = place && place.visited === 1;
-
-                  const isAppleDevice = typeof window !== 'undefined' && 
-                    (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent) || 
-                     (navigator.userAgent.includes('Mac') && 'ontouchend' in document));
-                  const navPref = localStorage.getItem('navigation_provider') || 'google';
-                  const actualProvider = isAppleDevice ? navPref : 'google';
-
-                  const handleNavigate = () => {
-                    if (!place) return;
-                    const query = (place.latitude && place.longitude) 
-                      ? `${place.latitude},${place.longitude}` 
-                      : (place.address || place.name);
-                    let url = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
-                    if (actualProvider === 'apple') {
-                      url = `maps://?q=${encodeURIComponent(place.name)}`;
-                      if (place.latitude && place.longitude) {
-                        url += `&ll=${place.latitude},${place.longitude}`;
+                    const handleNavigate = () => {
+                      if (!place) return;
+                      const query = (place.latitude && place.longitude)
+                        ? `${place.latitude},${place.longitude}`
+                        : (place.address || place.name);
+                      let url = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+                      if (actualProvider === 'apple') {
+                        url = `maps://?q=${encodeURIComponent(place.name)}`;
+                        if (place.latitude && place.longitude) {
+                          url += `&ll=${place.latitude},${place.longitude}`;
+                        }
                       }
-                    }
-                    window.open(url, '_blank');
-                  };
+                      window.open(url, '_blank');
+                    };
 
-                  return (
-                    <div key={`${place?.id || 'elem'}-${idx}`} className="timeline-item" style={{ paddingBottom: '16px' }}>
-                      {idx > 0 && dist !== undefined && (() => {
-                        const isUsingGmaps = typeof window !== 'undefined' && 
-                          localStorage.getItem('google_maps_api_key') && 
-                          localStorage.getItem('google_maps_enabled') !== 'false';
-                        const distVal = typeof dist === 'object' ? dist.distance : dist;
-                        const durVal = typeof dist === 'object' ? dist.duration : 0;
-                        const mode = typeof dist === 'object' ? (dist.mode || 'drive') : 'drive';
-                        const modeIcon = mode === 'walk' ? '🚶' : (mode === 'flight' ? '✈️' : (mode === 'train' ? '🚆' : (mode === 'ferry' ? '⛴️' : '🚗')));
+                    const handleToggleVisited = async () => {
+                      if (!place || isReadOnlyTrip || isHomePlace) return;
+                      const nextVisited = isVisited ? 0 : 1;
+                      await queueSyncAction('places', 'update', { ...place, visited: nextVisited });
+                      if (nextVisited === 1) {
+                        const parentLoc = locations.find(l => l.id === place.location_id);
+                        if (parentLoc && parentLoc.visited !== 1) {
+                          await queueSyncAction('locations', 'update', { ...parentLoc, visited: 1 });
+                        }
+                      }
+                    };
 
-                        return (
-                          <div className="timeline-distance" style={{ marginBottom: '8px', fontSize: '0.75rem', color: 'var(--accent-primary-hover)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                            <span>{modeIcon}</span>
-                            <img 
-                              src={isUsingGmaps ? "/gmaps.png" : "/osm.png"} 
-                              style={{ width: 12, height: 12, objectFit: 'contain' }} 
-                              alt={isUsingGmaps ? "GMaps" : "OSM"}
-                              title={isUsingGmaps ? "Route calculated via Google Maps" : "Route calculated via OpenStreetMap (OSRM)"}
-                            />
-                            <span>
-                              {distVal} km{durVal > 0 ? ` (${formatDuration(durVal)})` : ''}
-                            </span>
-                          </div>
-                        );
-                      })()}
+                    return (
+                      <div key={`${place?.id || 'elem'}-${idx}`}>
+                        {idx > 0 && dist !== undefined && (() => {
+                          const isUsingGmaps = typeof window !== 'undefined' &&
+                            localStorage.getItem('google_maps_api_key') &&
+                            localStorage.getItem('google_maps_enabled') !== 'false';
+                          const distVal = typeof dist === 'object' ? dist.distance : dist;
+                          const durVal = typeof dist === 'object' ? dist.duration : 0;
+                          const mode = typeof dist === 'object' ? (dist.mode || 'drive') : 'drive';
+                          const modeIcon = mode === 'walk' ? '🚶' : (mode === 'flight' ? '✈️' : (mode === 'train' ? '🚆' : (mode === 'ferry' ? '⛴️' : '🚗')));
 
-                      {el.isFixedEndpoint ? (
-                        <div style={{
-                          background: isHomePlace ? 'var(--endpoint-bg, rgba(74, 222, 128, 0.08))' : 'rgba(139, 92, 246, 0.08)',
-                          border: isHomePlace ? '1px solid var(--endpoint-border, rgba(74, 222, 128, 0.35))' : `1px solid ${currentDayColor}`,
-                          padding: '10px 14px',
-                          borderRadius: '8px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          color: isHomePlace ? 'var(--endpoint-color, #15803d)' : 'var(--accent-secondary)',
-                          fontWeight: 600,
-                          fontSize: '0.85rem'
-                        }}>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                            {(() => {
-                              const endpointPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
-                              if (!endpointPhotoUrl) return null;
-                              return (
-                                <img 
-                                  src={endpointPhotoUrl} 
-                                  alt={place?.name || ''} 
-                                  style={{ width: '48px', height: '48px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0, border: '1px solid var(--border-glass)', boxShadow: '0 2px 6px rgba(0,0,0,0.18)' }} 
-                                  loading="lazy" 
-                                />
-                              );
-                            })()}
-                            <span>{el.label}</span>
-                          </span>
-                          {place && (
-                            <button 
-                              onClick={handleNavigate}
-                              title={`Navigate using ${actualProvider === 'apple' ? 'Apple Maps' : 'Google Maps'}`}
-                              style={{ background: 'transparent', border: '1px solid var(--border-glass)', borderRadius: '4px', width: '26px', height: '26px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
-                            >
-                              <Navigation size={12} style={{ color: isHomePlace ? 'var(--endpoint-color, #15803d)' : 'var(--accent-secondary)' }} />
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="timeline-card" style={{ padding: '14px', background: 'var(--bg-surface-elevated)', border: isHomePlace ? '1px solid rgba(74, 222, 128, 0.4)' : (isVisited ? '1px solid rgba(34, 197, 94, 0.2)' : '1px solid var(--border-glass)') }}>
-                          {(() => {
-                            const placeIdx = sortedActivePlaces.findIndex(x => x.id === place?.id);
-                            const placeNum = placeIdx !== -1 ? placeIdx + 1 : (idx + 1);
-                            const stopPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
-                            return (
-                              <div style={{ display: 'flex', gap: '14px', alignItems: 'flex-start' }}>
-                                {stopPhotoUrl && (
-                                  <img 
-                                    src={stopPhotoUrl} 
-                                    alt={place?.name || ''} 
-                                    style={{
-                                      width: '64px',
-                                      height: '64px',
-                                      borderRadius: '8px',
-                                      objectFit: 'cover',
-                                      flexShrink: 0,
-                                      border: '1px solid var(--border-glass)',
-                                      boxShadow: '0 2px 8px rgba(0, 0, 0, 0.2)'
-                                    }}
+                          return (
+                            <div className="tb-tm-transit-connector">
+                              <span aria-hidden="true">{modeIcon}</span>
+                              <img
+                                src={isUsingGmaps ? '/gmaps.png' : '/osm.png'}
+                                style={{ width: 12, height: 12, objectFit: 'contain' }}
+                                alt=""
+                                aria-hidden="true"
+                                title={isUsingGmaps ? 'Route calculated via Google Maps' : 'Route calculated via OpenStreetMap (OSRM)'}
+                              />
+                              <span>
+                                {distVal} km{durVal > 0 ? ` (${formatDuration(durVal)})` : ''}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        {el.isFixedEndpoint ? (
+                          <div style={{
+                            background: isHomePlace ? 'var(--endpoint-bg, rgba(74, 222, 128, 0.08))' : 'rgba(139, 92, 246, 0.08)',
+                            border: isHomePlace ? '1px solid var(--endpoint-border, rgba(74, 222, 128, 0.35))' : `1px solid ${currentDayColor}`,
+                            padding: '10px 12px',
+                            borderRadius: 'var(--radius-md)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '10px',
+                            color: isHomePlace ? 'var(--endpoint-color, #15803d)' : 'var(--accent-secondary)',
+                            fontWeight: 600,
+                            fontSize: '0.84rem'
+                          }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                              {(() => {
+                                const endpointPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
+                                if (!endpointPhotoUrl) return null;
+                                return (
+                                  <img
+                                    src={endpointPhotoUrl}
+                                    alt={place?.name || ''}
+                                    style={{ width: '44px', height: '44px', borderRadius: '8px', objectFit: 'cover', flexShrink: 0, border: '1px solid var(--border-glass)' }}
                                     loading="lazy"
                                   />
-                                )}
-                                <div style={{ flex: 1, minWidth: 0 }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-                                      <span style={{
-                                        width: '22px',
-                                        height: '22px',
-                                        borderRadius: '50%',
-                                        background: isHomePlace ? '#4ade80' : (isVisited ? 'var(--success)' : currentDayColor),
-                                        color: isHomePlace ? '#000' : '#fff',
-                                        fontSize: '0.75rem',
-                                        fontWeight: 'bold',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        flexShrink: 0
-                                      }}>
-                                        {isHomePlace ? '🏠' : placeNum}
-                                      </span>
-                                      <b style={{ fontSize: '0.95rem', textDecoration: isVisited ? 'line-through' : 'none', color: isVisited ? 'var(--text-muted)' : 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {place ? place.name : 'Unknown Stop'}
-                                      </b>
-                                    </div>
-                                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexShrink: 0 }}>
-                                      {place && (
-                                        <button 
-                                          onClick={handleNavigate}
-                                          title={`Navigate using ${actualProvider === 'apple' ? 'Apple Maps' : 'Google Maps'}`}
-                                          style={{ background: 'transparent', border: '1px solid var(--border-glass)', borderRadius: '4px', width: '24px', height: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
-                                        >
-                                          <Navigation size={12} style={{ color: 'var(--accent-secondary)' }} />
-                                        </button>
-                                      )}
-                                      {place && !isVisited && !isReadOnlyTrip && (
-                                        <button 
-                                          onClick={async () => {
-                                            await queueSyncAction('places', 'update', { ...place, visited: 1 });
-                                            const parentLoc = locations.find(l => l.id === place.location_id);
-                                            if (parentLoc && parentLoc.visited !== 1) {
-                                              await queueSyncAction('locations', 'update', { ...parentLoc, visited: 1 });
-                                            }
-                                          }}
-                                          title="Mark Done"
-                                          style={{ background: 'transparent', border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '0 8px', display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer', height: '24px' }}
-                                        >
-                                          <Check size={12} style={{ color: 'var(--success)' }} />
-                                          <span style={{ fontSize: '0.7rem', color: 'var(--text-primary)' }}>Done</span>
-                                        </button>
-                                      )}
-                                      {isVisited && (
-                                        <span style={{ fontSize: '0.75rem', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '2px', fontWeight: 'bold' }}>
-                                          <Check size={12} /> Visited
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                  {place && (
-                                    <div style={{ marginTop: '3px' }}>
-                                      <span style={{ fontSize: '0.75rem', color: isHomePlace ? '#4ade80' : 'var(--text-secondary)' }}>{place.category}</span>
-                                    </div>
+                                );
+                              })()}
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{el.label}</span>
+                            </span>
+                            {place && (
+                              <button
+                                type="button"
+                                className="tb-tm-touch-btn is-nav"
+                                onClick={handleNavigate}
+                                title={`Navigate using ${actualProvider === 'apple' ? 'Apple Maps' : 'Google Maps'}`}
+                                aria-label={`Navigate to ${place.name || 'endpoint'}`}
+                              >
+                                <Navigation size={16} aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          (() => {
+                            const stopPhotoUrl = (!isHomePlace && place?.id) ? getFeaturedPhotoUrl(place.id, photos, locations, places) : null;
+                            const stopNotesText = place?.notes || el.itemObj?.notes || '';
+                            return (
+                              <div className={`tb-tm-stop-card${isVisited ? ' is-visited' : ''}${isHomePlace ? ' is-home' : ''}`}>
+                                <div className="tb-tm-stop-main">
+                                  {stopPhotoUrl ? (
+                                    <img
+                                      src={stopPhotoUrl}
+                                      alt={place?.name || ''}
+                                      className="tb-tm-stop-thumb"
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <span className="tb-tm-stop-icon-badge" aria-hidden="true">
+                                      {getStopCategoryIcon(place?.category, isHomePlace)}
+                                    </span>
                                   )}
-                                  {place && place.notes && <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '4px', marginBottom: 0 }}>{place.notes}</p>}
+
+                                  <div className="tb-tm-stop-info">
+                                    <h4 className="tb-tm-stop-name">
+                                      {place ? place.name : 'Unknown Stop'}
+                                    </h4>
+                                    {place?.category && (
+                                      <span className="tb-tm-stop-cat" style={isHomePlace ? { color: 'var(--endpoint-color)' } : undefined}>
+                                        {place.category}
+                                      </span>
+                                    )}
+                                    <ExpandableNotes
+                                      value={stopNotesText}
+                                      maxLines={5}
+                                      hideWhenEmpty
+                                      surface="inline"
+                                      ariaContext={place?.name || 'stop notes'}
+                                    />
+                                  </div>
+
+                                  <div className="tb-tm-stop-actions">
+                                    {place && (
+                                      <button
+                                        type="button"
+                                        className="tb-tm-touch-btn is-nav"
+                                        onClick={handleNavigate}
+                                        title={`Navigate using ${actualProvider === 'apple' ? 'Apple Maps' : 'Google Maps'}`}
+                                        aria-label={`Navigate to ${place.name}`}
+                                      >
+                                        <Navigation size={16} aria-hidden="true" />
+                                      </button>
+                                    )}
+                                    {place && !isHomePlace && !isReadOnlyTrip && (
+                                      <button
+                                        type="button"
+                                        className={`tb-tm-touch-btn${isVisited ? ' is-visited-done' : ''}`}
+                                        onClick={handleToggleVisited}
+                                        aria-pressed={Boolean(isVisited)}
+                                        aria-label={isVisited ? `Visited ${place.name} (tap to unmark)` : `Mark ${place.name} visited`}
+                                        title={isVisited ? 'Visited (tap to undo)' : 'Mark Visited'}
+                                      >
+                                        <Check size={17} aria-hidden="true" />
+                                      </button>
+                                    )}
+                                    {place && isVisited && isReadOnlyTrip && (
+                                      <span className="tb-tm-touch-btn is-visited-done" aria-label={`Visited ${place.name}`}>
+                                        <Check size={17} aria-hidden="true" />
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                               </div>
                             );
-                          })()}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                          })()
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Return Transit Card for Last Day */}
+              {isLastDay && currentTrip && (
+                <div style={{ marginTop: '14px' }}>
+                  <JourneyTransitBanner
+                    trip={currentTrip}
+                    type="return"
+                    title={currentTrip.length > 1 ? `Day ${currentTrip.length} Return Journey` : 'Return Journey'}
+                    userAddresses={userAddresses}
+                    lastDayDate={activeDayObj?.date || displayDayStr}
+                    lastDayStayName={hotelPlace ? hotelPlace.name : 'Destination Stay'}
+                    readOnly={isReadOnlyTrip}
+                    onUpdateTrip={async (updatedTrip) => {
+                      await db.trips.update(updatedTrip.id, updatedTrip);
+                      await queueSyncAction('trips', 'update', updatedTrip);
+                      setActiveTrip(updatedTrip);
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Compact Utility Row below Today's Stops */}
+              <div className="tb-tm-utility-row">
+                <button
+                  type="button"
+                  className="tb-tm-utility-btn is-food"
+                  onClick={() => handleFindNearbyFood('all')}
+                >
+                  <Utensils size={14} aria-hidden="true" />
+                  <span>Nearby Food</span>
+                </button>
+                <button
+                  type="button"
+                  className="tb-tm-utility-btn is-trail"
+                  onClick={handleViewDayTrail}
+                >
+                  <MapPin size={14} aria-hidden="true" />
+                  <span>Trail Map</span>
+                </button>
+                <button
+                  type="button"
+                  className="tb-tm-utility-btn"
+                  onClick={handlePullOwnTracks}
+                  disabled={ownTracksLoading}
+                >
+                  {ownTracksLoading
+                    ? <RefreshCw size={14} className="sync-spinner" aria-hidden="true" />
+                    : <Navigation size={14} aria-hidden="true" />}
+                  <span>Pull GPS</span>
+                </button>
               </div>
-            )}
+            </div>
+          )}
 
-            {/* Return Transit Card for Last Day */}
-            {isLastDay && currentTrip && (
-              <div style={{ marginTop: '14px' }}>
-                <JourneyTransitBanner
-                  trip={currentTrip}
-                  type="return"
-                  title={currentTrip.length > 1 ? `Day ${currentTrip.length} Return Journey` : "Return Journey"}
-                  userAddresses={userAddresses}
-                  lastDayDate={activeDayObj?.date || displayDayStr}
-                  lastDayStayName={hotelPlace ? hotelPlace.name : 'Destination Stay'}
-                  readOnly={isReadOnlyTrip}
-                  onUpdateTrip={async (updatedTrip) => {
-                    await db.trips.update(updatedTrip.id, updatedTrip);
-                    await queueSyncAction('trips', 'update', updatedTrip);
-                    setActiveTrip(updatedTrip);
-                  }}
-                />
-              </div>
-            )}
-          </div>
+          {/* ==============================================================
+              TAB 2: TICKETS & BUDGET
+             ============================================================== */}
+          {activeTripModeTab === 'tickets_budget' && (
+            <div role="tabpanel" aria-labelledby="tb-tm-tab-tickets_budget">
+              {/* Today's Reservations Pinned at Top */}
+              <div className="tb-tm-panel-card">
+                <h3 className="tb-tm-section-heading">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                    <Ticket size={16} style={{ color: 'var(--accent-secondary)' }} aria-hidden="true" />
+                    Today's Reservations
+                  </span>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 500 }}>
+                    {formatAppDate(displayDayStr)}
+                  </span>
+                </h3>
 
-            {/* Daily Reservations */}
-            {(() => {
-              const activeDayReservations = reservations.filter(r => {
-                if (!currentTrip || String(r.trip_id) !== String(currentTrip.id)) return false;
-                try {
-                  const details = typeof r.details === 'string' ? JSON.parse(r.details) : r.details;
-                  return details && details.date === displayDayStr;
-                } catch (e) {
-                  return false;
-                }
-              });
-
-              if (activeDayReservations.length === 0) return null;
-
-              return (
-                <div style={{ marginTop: '24px', paddingTop: '16px', borderTop: '1px dashed var(--border-glass)' }}>
-                  <h4 style={{ fontSize: '0.9rem', marginBottom: '12px', color: 'var(--text-primary)', textTransform: 'uppercase', letterSpacing: '0.5px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    📅 Reservations for Today
-                  </h4>
+                {activeDayReservations.length === 0 ? (
+                  <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', margin: 0 }}>
+                    No bookings scheduled for {formatAppDate(displayDayStr)}.
+                  </p>
+                ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     {activeDayReservations.map(res => {
-                      const details = typeof res.details === 'string' ? JSON.parse(res.details) : res.details || {};
+                      const details = (() => { try { return typeof res.details === 'string' ? JSON.parse(res.details) : (res.details || {}); } catch { return {}; } })();
                       return (
-                        <div key={res.id} style={{ padding: '12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '6px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--accent-secondary)', textTransform: 'uppercase' }}>
+                        <div key={res.id} style={{ padding: '12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '10px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--accent-secondary)', textTransform: 'uppercase' }}>
                               {res.type}
                             </span>
                             {res.file_path && (
-                              <button 
+                              <button
+                                type="button"
+                                className="btn btn-primary"
                                 onClick={() => setActivePdfUrl(res.file_path)}
-                                style={{ background: 'transparent', border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '2px 8px', fontSize: '0.65rem', cursor: 'pointer', color: 'var(--text-primary)' }}
+                                style={{ width: 'auto', padding: '4px 10px', fontSize: '0.74rem', minHeight: '30px' }}
                               >
                                 View Ticket
                               </button>
                             )}
                           </div>
-                          <b style={{ display: 'block', fontSize: '0.9rem', margin: '4px 0', color: 'var(--text-primary)' }}>{res.title}</b>
+                          <b style={{ display: 'block', fontSize: '0.92rem', margin: '4px 0', color: 'var(--text-primary)' }}>{res.title}</b>
                           {details.confirmation && (
-                            <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
                               Conf #: <strong>{details.confirmation}</strong>
                             </div>
                           )}
                           {details.notes && (
-                            <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>{details.notes}</p>
+                            <p style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>{details.notes}</p>
                           )}
                         </div>
                       );
                     })}
                   </div>
-                </div>
-              );
-            })()}
-
-            {/* Trip Notes & Travel Journal Section */}
-            <div style={{ background: 'var(--bg-surface-elevated)', padding: '20px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-glass)', marginTop: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-                <h3 style={{ margin: 0, fontSize: '1.05rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <FileText size={18} style={{ color: 'var(--accent-primary)' }} /> Trip Notes & Journal
-                </h3>
-                {!isReadOnlyTrip && (
-                  <button 
-                    className="btn btn-primary"
-                    style={{ width: 'auto', padding: '4px 10px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '4px' }}
-                    onClick={() => setShowTripNoteModal(true)}
-                  >
-                    <Plus size={12} /> Add Note
-                  </button>
                 )}
               </div>
 
-              {(() => {
-                const currentNotes = tripNotes.filter(n => currentTrip && String(n.trip_id) === String(currentTrip.id));
-                if (currentNotes.length === 0) {
-                  return (
-                    <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontStyle: 'italic', margin: 0 }}>
-                      No notes logged yet. Tap "+ Add Note" to save flight numbers, hotel details, or daily reflections!
-                    </p>
-                  );
-                }
-
-                return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    {currentNotes.map(note => (
-                      <div key={note.id} style={{ background: 'var(--bg-app)', border: '1px solid var(--border-glass)', borderRadius: '6px', padding: '12px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                          <span style={{ fontWeight: 'bold', fontSize: '0.88rem', color: 'var(--text-primary)' }}>{note.title || 'Trip Note'}</span>
-                          {!isReadOnlyTrip && (
-                            <button className="photo-action-btn" onClick={() => handleDeleteTripNote(note.id)} title="Delete Note">
-                              <Trash2 size={12} />
-                            </button>
+              {/* Collapsible All Trip Reservations */}
+              {allTripReservations.length > 0 && (
+                <details
+                  className="tb-tm-disclosure"
+                  open={activeDayReservations.length === 0}
+                >
+                  <summary>
+                    <span>All Trip Reservations ({allTripReservations.length})</span>
+                    <ChevronDown size={15} aria-hidden="true" />
+                  </summary>
+                  <div className="tb-tm-disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {allTripReservations.map(res => {
+                      const details = (() => { try { return typeof res.details === 'string' ? JSON.parse(res.details) : (res.details || {}); } catch { return {}; } })();
+                      return (
+                        <div key={res.id} style={{ padding: '10px 12px', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '8px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--accent-secondary)', textTransform: 'uppercase' }}>
+                              {res.type}{details.date ? ` · ${formatAppDate(details.date)}` : ''}
+                            </span>
+                            {res.file_path && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                onClick={() => setActivePdfUrl(res.file_path)}
+                                style={{ width: 'auto', padding: '3px 9px', fontSize: '0.7rem', minHeight: '28px' }}
+                              >
+                                View Ticket
+                              </button>
+                            )}
+                          </div>
+                          <b style={{ display: 'block', fontSize: '0.86rem', marginTop: '3px', color: 'var(--text-primary)' }}>{res.title}</b>
+                          {details.confirmation && (
+                            <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                              Conf #: <strong>{details.confirmation}</strong>
+                            </div>
                           )}
                         </div>
-                        <span style={{ fontSize: '0.65rem', backgroundColor: 'rgba(139, 92, 246, 0.15)', color: 'var(--accent-primary-hover)', padding: '2px 6px', borderRadius: '4px', textTransform: 'uppercase', fontWeight: 600, display: 'inline-block', marginBottom: '6px' }}>
-                          {note.category || 'General'}
-                        </span>
-                        <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', margin: 0 }}>
-                          {note.content}
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
+                </details>
+              )}
+
+              {/* Budget Progress & Group Split */}
+              {(() => {
+                const tripExps = expenses.filter(e => String(e.trip_id) === String(currentTrip.id));
+                const baseCur = expenseSplitSummary.baseCur;
+                const mySpent = expenseSplitSummary.myTotalTripSpend;
+                const groupTotal = expenseSplitSummary.totalAllExpenses;
+                const showSplitDetails = tripSplitConfig.isSplitConfigured || expenseSplitSummary.totalSplitExpenses > 0 || Math.abs(groupTotal - mySpent) > 0.01;
+
+                let plannedBudget = 0;
+                if (currentTrip.notes) {
+                  const parsed = safeParseNotes(currentTrip.notes);
+                  if (parsed.plannedBudget) plannedBudget = parseFloat(parsed.plannedBudget) || 0;
+                }
+                const pct = plannedBudget > 0 ? (mySpent / plannedBudget) * 100 : 0;
+
+                return (
+                  <>
+                    <div className="tb-tm-panel-card">
+                      <h3 className="tb-tm-section-heading">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                          <Wallet size={16} style={{ color: 'var(--accent-primary)' }} aria-hidden="true" />
+                          Trip Budget
+                        </span>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', fontWeight: 500 }}>
+                          {tripExps.length} {tripExps.length === 1 ? 'expense' : 'expenses'}
+                        </span>
+                      </h3>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '0.85rem' }} title="Your personal trip spend = Your Split Share + Your Personal (Unsplit) Expenses">
+                          My Spend: <strong style={{ fontSize: '1.1rem', color: 'var(--accent-primary-hover)' }}>{mySpent.toFixed(2)} {baseCur}</strong>
+                        </span>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                          Limit: <strong>{plannedBudget > 0 ? `${plannedBudget.toFixed(2)} ${baseCur}` : 'None'}</strong>
+                        </span>
+                      </div>
+
+                      {plannedBudget > 0 && (
+                        <div className="budget-progress-container" style={{ height: '8px', marginBottom: '12px' }}>
+                          <div
+                            className={`budget-progress-bar ${mySpent > plannedBudget ? 'over' : ''}`}
+                            style={{ width: `${Math.min(pct, 100)}%` }}
+                          />
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px' }}>
+                        {tripExps.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleExportExpensesCsv}
+                            className="btn btn-secondary"
+                            style={{ width: 'auto', padding: '7px 12px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px', minHeight: '38px' }}
+                            title="Export Expenses & Who Owes Whom CSV"
+                          >
+                            <Download size={14} aria-hidden="true" /> CSV Export
+                          </button>
+                        )}
+                        {!isReadOnlyTrip && (
+                          <button
+                            type="button"
+                            onClick={() => setShowExpenseModal(true)}
+                            className="btn btn-primary"
+                            style={{ width: 'auto', padding: '7px 14px', fontSize: '0.78rem', display: 'inline-flex', alignItems: 'center', gap: '5px', minHeight: '38px', flex: 1, justifyContent: 'center' }}
+                          >
+                            <DollarSign size={14} aria-hidden="true" /> Log Expense
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {showSplitDetails && (
+                      <details className="tb-tm-disclosure">
+                        <summary>
+                          <span>
+                            Group Split & Who Owes Whom
+                            {expenseSplitSummary.settlements.length > 0 ? ` (${expenseSplitSummary.settlements.length})` : ' (Settled)'}
+                          </span>
+                          <ChevronDown size={15} aria-hidden="true" />
+                        </summary>
+                        <div className="tb-tm-disclosure-body" style={{ fontSize: '0.78rem' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                            <span>Paid by Me: <b style={{ color: 'var(--text-primary)' }}>{expenseSplitSummary.myOutOfPocketPaid.toFixed(2)} {baseCur}</b></span>
+                            <span>Group Total: <b style={{ color: 'var(--text-primary)' }}>{groupTotal.toFixed(2)} {baseCur}</b></span>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--text-secondary)', marginBottom: '10px' }}>
+                            <span>🤝 Split Pool: <b style={{ color: 'var(--accent-purple-text)' }}>{expenseSplitSummary.totalSplitExpenses.toFixed(2)} {baseCur}</b></span>
+                            <span>Per Share (÷{tripSplitConfig.splitCount}): <b style={{ color: 'var(--success)' }}>{expenseSplitSummary.perMemberShare.toFixed(2)} {baseCur}</b></span>
+                          </div>
+
+                          {expenseSplitSummary.settlements.length > 0 ? (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                              {expenseSplitSummary.settlements.map((s, idx) => (
+                                <span
+                                  key={idx}
+                                  style={{
+                                    background: 'rgba(16, 185, 129, 0.14)',
+                                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                                    color: 'var(--accent-emerald-text)',
+                                    padding: '4px 10px',
+                                    borderRadius: '999px',
+                                    fontSize: '0.74rem',
+                                    fontWeight: 600
+                                  }}
+                                  title={s.breakdownNote}
+                                >
+                                  💸 <strong>{s.fromName}</strong> owes <strong>{s.toName}</strong>: <strong>{s.amount.toFixed(2)} {baseCur}</strong>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                              ✅ All split expenses are settled — no one owes anything.
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    )}
+                  </>
                 );
               })()}
             </div>
-          </div>
-        ) : (
+          )}
+
+          {/* ==============================================================
+              TAB 3: NOTES (With Category Filters + Inline Edit)
+             ============================================================== */}
+          {activeTripModeTab === 'notes' && (
+            <div role="tabpanel" aria-labelledby="tb-tm-tab-notes">
+              <div className="tb-tm-panel-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <FileText size={16} style={{ color: 'var(--accent-primary)' }} aria-hidden="true" />
+                    Trip Notes & Journal
+                  </h3>
+                  {!isReadOnlyTrip && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem', display: 'inline-flex', alignItems: 'center', gap: '4px', minHeight: '34px' }}
+                      onClick={() => setShowTripNoteModal(true)}
+                    >
+                      <Plus size={13} aria-hidden="true" /> Add Note
+                    </button>
+                  )}
+                </div>
+
+                {/* Category Filter Chips */}
+                {(() => {
+                  const categories = ['All', ...Array.from(new Set(currentTripNotesList.map(n => n.category || 'General')))];
+                  const filteredNotes = noteCategoryFilter === 'All'
+                    ? currentTripNotesList
+                    : currentTripNotesList.filter(n => (n.category || 'General') === noteCategoryFilter);
+
+                  return (
+                    <>
+                      {categories.length > 2 && (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                          {categories.map(cat => {
+                            const active = noteCategoryFilter === cat;
+                            return (
+                              <button
+                                key={cat}
+                                type="button"
+                                onClick={() => setNoteCategoryFilter(cat)}
+                                style={{
+                                  padding: '4px 10px',
+                                  borderRadius: '999px',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  border: active ? '1px solid var(--accent-primary)' : '1px solid var(--border-glass)',
+                                  background: active ? 'var(--accent-primary)' : 'var(--bg-surface-elevated)',
+                                  color: active ? '#ffffff' : 'var(--text-secondary)'
+                                }}
+                              >
+                                {cat}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {filteredNotes.length === 0 ? (
+                        <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontStyle: 'italic', margin: 0 }}>
+                          {currentTripNotesList.length === 0
+                            ? 'No notes logged yet. Tap "+ Add Note" to save flight numbers, hotel details, or daily reflections!'
+                            : `No notes in "${noteCategoryFilter}".`}
+                        </p>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {filteredNotes.map(note => {
+                            const isEditingThis = editingNoteId === note.id;
+                            return (
+                              <div key={note.id} style={{ background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '10px', padding: '12px 14px' }}>
+                                {isEditingThis ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                      <input
+                                        type="text"
+                                        className="form-control"
+                                        value={editNoteTitle}
+                                        onChange={(e) => setEditNoteTitle(e.target.value)}
+                                        placeholder="Note title"
+                                        aria-label="Edit note title"
+                                        style={{ flex: 2, minWidth: '140px', fontSize: '0.84rem' }}
+                                      />
+                                      <select
+                                        className="form-control"
+                                        value={editNoteCategory}
+                                        onChange={(e) => setEditNoteCategory(e.target.value)}
+                                        aria-label="Edit note category"
+                                        style={{ flex: 1, minWidth: '110px', fontSize: '0.8rem' }}
+                                      >
+                                        <option value="General">General</option>
+                                        <option value="Flight">Flight</option>
+                                        <option value="Hotel">Hotel</option>
+                                        <option value="Packing">Packing</option>
+                                        <option value="Journal">Journal</option>
+                                      </select>
+                                    </div>
+                                    <textarea
+                                      className="form-control"
+                                      rows="4"
+                                      value={editNoteContent}
+                                      onChange={(e) => setEditNoteContent(e.target.value)}
+                                      aria-label="Edit note content"
+                                      style={{ fontSize: '0.84rem', resize: 'vertical' }}
+                                    />
+                                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-secondary"
+                                        style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem' }}
+                                        onClick={() => setEditingNoteId(null)}
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem' }}
+                                        disabled={!editNoteContent.trim()}
+                                        onClick={() => handleSaveEditTripNote(note)}
+                                      >
+                                        Save
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                                      <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>
+                                        {note.title || 'Trip Note'}
+                                      </span>
+                                      {!isReadOnlyTrip && (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                          <button
+                                            type="button"
+                                            className="photo-action-btn"
+                                            onClick={() => handleStartEditTripNote(note)}
+                                            title="Edit Note"
+                                            aria-label={`Edit note ${note.title || 'Trip Note'}`}
+                                            style={{ minWidth: '30px', minHeight: '30px' }}
+                                          >
+                                            <Edit size={13} aria-hidden="true" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="photo-action-btn"
+                                            onClick={() => handleDeleteTripNote(note.id)}
+                                            title="Delete Note"
+                                            aria-label={`Delete note ${note.title || 'Trip Note'}`}
+                                            style={{ minWidth: '30px', minHeight: '30px' }}
+                                          >
+                                            <Trash2 size={13} aria-hidden="true" />
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span style={{ fontSize: '0.68rem', backgroundColor: 'rgba(139, 92, 246, 0.14)', color: 'var(--accent-primary-hover)', padding: '2px 7px', borderRadius: '999px', textTransform: 'uppercase', fontWeight: 600, display: 'inline-block', marginBottom: '4px' }}>
+                                      {note.category || 'General'}
+                                    </span>
+                                    <ExpandableNotes
+                                      value={note.content}
+                                      maxLines={5}
+                                      surface="inline"
+                                      ariaContext={note.title || 'trip note'}
+                                    />
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
         <div className="empty-state">
           <Calendar size={48} className="empty-state-icon" />
           <h3>No Active Trips</h3>
@@ -2434,20 +2762,16 @@ export default function TripMode({ token }) {
         </div>
       )}
 
-      {/* Floating Action Button (Quick Expense Logger) */}
+      {/* Safe-Area Floating Action Button (Quick Expense Logger) */}
       {currentTrip && !isReadOnlyTrip && (
-        <button 
+        <button
+          type="button"
+          className="tb-tm-fab"
           onClick={() => setShowExpenseModal(true)}
-          style={{
-            position: 'fixed', bottom: '24px', right: '24px',
-            width: '60px', height: '60px', borderRadius: '50%',
-            background: 'var(--accent-primary)', color: 'black',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            boxShadow: '0 8px 24px rgba(139, 92, 246, 0.4)',
-            border: 'none', cursor: 'pointer', zIndex: 100
-          }}
+          aria-label="Log quick expense"
+          title="Log Expense"
         >
-          <DollarSign size={28} />
+          <DollarSign size={24} aria-hidden="true" />
         </button>
       )}
 

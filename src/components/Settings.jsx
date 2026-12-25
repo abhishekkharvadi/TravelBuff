@@ -1316,6 +1316,10 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [owntracksRecorderAuthType, setOwnTracksRecorderAuthType] = useState('none'); // 'none' | 'basic'
   const [owntracksRecorderUsername, setOwnTracksRecorderUsername] = useState('');
   const [owntracksRecorderPassword, setOwnTracksRecorderPassword] = useState('');
+  const [owntracksRecorderPullCadence, setOwnTracksRecorderPullCadence] = useState('1d'); // 'off' | '1h' | '6h' | '12h' | '1d' | '3d' | '7d'
+  const [owntracksRecorderLastAutoSync, setOwnTracksRecorderLastAutoSync] = useState(null);
+  const [owntracksRecorderLastSyncStatus, setOwnTracksRecorderLastSyncStatus] = useState(null);
+  const [recorderCadenceSaved, setRecorderCadenceSaved] = useState(false);
   const [recorderTestStatus, setRecorderTestStatus] = useState(null); // 'testing' | 'success' | 'error' | null
   const [recorderTestMsg, setRecorderTestMsg] = useState('');
   const [recorderSyncStatus, setRecorderSyncStatus] = useState(null); // 'syncing' | 'success' | 'error' | null
@@ -1468,6 +1472,17 @@ export default function SettingsComponent({ token, userId, username, displayName
     setTimeout(() => {
       const el = document.getElementById(sectionId);
       if (el) {
+        // Automatically expand native <details> disclosure (target or any ancestor) on search jump
+        if (el.tagName === 'DETAILS') {
+          el.open = true;
+        }
+        let ancestor = el.parentElement;
+        while (ancestor) {
+          if (ancestor.tagName === 'DETAILS') {
+            ancestor.open = true;
+          }
+          ancestor = ancestor.parentElement;
+        }
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     }, 120);
@@ -2131,6 +2146,17 @@ export default function SettingsComponent({ token, userId, username, displayName
           setOwnTracksRecorderAuthType(data.config.owntracks_recorder_auth_type || 'none');
           setOwnTracksRecorderUsername(data.config.owntracks_recorder_username || '');
           setOwnTracksRecorderPassword(data.config.owntracks_recorder_password || '');
+          setOwnTracksRecorderPullCadence(data.config.owntracks_recorder_pull_cadence || '1d');
+          setOwnTracksRecorderLastAutoSync(data.config.owntracks_recorder_last_auto_sync || null);
+          if (data.config.owntracks_recorder_last_sync_status) {
+            try {
+              setOwnTracksRecorderLastSyncStatus(JSON.parse(data.config.owntracks_recorder_last_sync_status));
+            } catch (_) {
+              setOwnTracksRecorderLastSyncStatus(null);
+            }
+          } else {
+            setOwnTracksRecorderLastSyncStatus(null);
+          }
           if (data.config.ai_settings) {
             try {
               const aiOpts = JSON.parse(data.config.ai_settings);
@@ -2191,6 +2217,13 @@ export default function SettingsComponent({ token, userId, username, displayName
       if (res.ok) {
         const data = await res.json();
         setWebhookStatusData(data);
+        if (data?.recorderSync) {
+          if (data.recorderSync.cadence) {
+            setOwnTracksRecorderPullCadence(data.recorderSync.cadence);
+          }
+          setOwnTracksRecorderLastAutoSync(data.recorderSync.lastAutoSync || null);
+          setOwnTracksRecorderLastSyncStatus(data.recorderSync.lastSyncStatus || null);
+        }
       }
     } catch (e) {
       console.warn('Failed to fetch owntracks status:', e);
@@ -2298,6 +2331,7 @@ export default function SettingsComponent({ token, userId, username, displayName
         owntracks_recorder_auth_type: fieldsToUpdate.owntracks_recorder_auth_type !== undefined ? fieldsToUpdate.owntracks_recorder_auth_type : current.owntracks_recorder_auth_type || 'none',
         owntracks_recorder_username: fieldsToUpdate.owntracks_recorder_username !== undefined ? fieldsToUpdate.owntracks_recorder_username : current.owntracks_recorder_username || '',
         owntracks_recorder_password: fieldsToUpdate.owntracks_recorder_password !== undefined ? fieldsToUpdate.owntracks_recorder_password : current.owntracks_recorder_password || '',
+        owntracks_recorder_pull_cadence: fieldsToUpdate.owntracks_recorder_pull_cadence !== undefined ? fieldsToUpdate.owntracks_recorder_pull_cadence : current.owntracks_recorder_pull_cadence || '1d',
         owntracks_base_url: fieldsToUpdate.owntracks_base_url !== undefined ? fieldsToUpdate.owntracks_base_url : current.owntracks_base_url || '',
         date_format: fieldsToUpdate.date_format !== undefined ? fieldsToUpdate.date_format : current.date_format || 'YYYY-MM-DD',
         time_format: fieldsToUpdate.time_format !== undefined ? fieldsToUpdate.time_format : current.time_format || '24h',
@@ -2455,7 +2489,8 @@ export default function SettingsComponent({ token, userId, username, displayName
         owntracks_recorder_device: owntracksRecorderDevice,
         owntracks_recorder_auth_type: owntracksRecorderAuthType,
         owntracks_recorder_username: owntracksRecorderUsername,
-        owntracks_recorder_password: owntracksRecorderPassword
+        owntracks_recorder_password: owntracksRecorderPassword,
+        owntracks_recorder_pull_cadence: owntracksRecorderPullCadence
       });
 
       const res = await fetch('/api/owntracks/recorder/sync', {
@@ -2470,6 +2505,12 @@ export default function SettingsComponent({ token, userId, username, displayName
       if (res.ok && data.success) {
         setRecorderSyncStatus('success');
         setRecorderSyncMsg(data.message);
+        if (data.lastAutoSync) {
+          setOwnTracksRecorderLastAutoSync(data.lastAutoSync);
+        }
+        if (data.lastSyncStatus) {
+          setOwnTracksRecorderLastSyncStatus(data.lastSyncStatus);
+        }
         if (Array.isArray(data.points)) {
           setRecorderSyncedPoints(data.points);
         }
@@ -2764,8 +2805,19 @@ export default function SettingsComponent({ token, userId, username, displayName
 
   return (
     <div className="container settings-container">
-      <div className="page-header" style={{ marginBottom: '16px' }}>
-        <h2>Settings & Configurations</h2>
+      <div className="page-header" style={{ marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+        <h2 style={{ margin: 0 }}>Settings & Configurations</h2>
+        {onOpenWhatsNew && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onOpenWhatsNew}
+            style={{ width: 'auto', padding: '6px 12px', fontSize: '0.78rem', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+          >
+            <Sparkles size={14} style={{ color: 'var(--accent-primary-hover)' }} aria-hidden="true" />
+            <span>What&apos;s New in {APP_VERSION}</span>
+          </button>
+        )}
       </div>
 
       {/* Category Tabs Header & Global Search Bar */}
@@ -3245,15 +3297,15 @@ export default function SettingsComponent({ token, userId, username, displayName
                       position: 'absolute',
                       bottom: '22px',
                       left: '0',
-                      background: '#1a1a24',
+                      background: 'var(--bg-surface-elevated)',
                       border: '1px solid var(--border-glass)',
-                      borderRadius: '4px',
+                      borderRadius: '6px',
                       padding: '8px 12px',
-                      color: '#fff',
+                      color: 'var(--text-primary)',
                       fontSize: '0.75rem',
                       width: '260px',
                       zIndex: 100,
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.5)',
+                      boxShadow: '0 6px 18px rgba(0,0,0,0.35)',
                       pointerEvents: 'none',
                       fontWeight: 'normal',
                       lineHeight: '1.3'
@@ -3271,61 +3323,79 @@ export default function SettingsComponent({ token, userId, username, displayName
                   onBlur={(e) => handleSaveField('immich', { immich_url: e.target.value })}
                 />
               </div>
-              <div className="form-group">
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', position: 'relative' }}>
-                  Immich Alternative URL
-                  <span 
-                    onMouseEnter={() => setShowAltTooltip(true)}
-                    onMouseLeave={() => setShowAltTooltip(false)}
-                    onClick={(e) => { e.stopPropagation(); setShowAltTooltip(!showAltTooltip); }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: '15px',
-                      height: '15px',
-                      borderRadius: '50%',
-                      background: 'var(--accent-primary)',
-                      color: '#000',
-                      fontSize: '10px',
-                      fontWeight: 'bold',
-                      cursor: 'pointer',
-                      userSelect: 'none'
-                    }}
-                  >
-                    i
-                  </span>
-                  {showAltTooltip && (
-                    <span style={{
-                      position: 'absolute',
-                      bottom: '22px',
-                      left: '0',
-                      background: '#1a1a24',
-                      border: '1px solid var(--border-glass)',
-                      borderRadius: '4px',
-                      padding: '8px 12px',
-                      color: '#fff',
-                      fontSize: '0.75rem',
-                      width: '260px',
-                      zIndex: 100,
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.5)',
-                      pointerEvents: 'none',
-                      fontWeight: 'normal',
-                      lineHeight: '1.3'
-                    }}>
-                      Adding this field will use this URL to open Albums which are added to the Locations. When empty, it will use the Endpoint URL instead.
+              <details className="tb-settings-disclosure" style={{ marginTop: '8px', marginBottom: '14px' }}>
+                <summary>
+                  <div className="tb-settings-disclosure-lead">
+                    <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                      <ChevronDown size={16} />
                     </span>
-                  )}
-                </label>
-                <input 
-                  type="url" 
-                  className="form-control" 
-                  placeholder="https://immich-alt.yourdomain.com"
-                  value={immichAltUrl}
-                  onChange={(e) => setImmichAltUrl(e.target.value)}
-                  onBlur={(e) => handleSaveField('immich', { immich_alt_url: e.target.value })}
-                />
-              </div>
+                    <div className="tb-settings-disclosure-text">
+                      <span className="tb-settings-disclosure-title">Immich Advanced / Alternative LAN URL</span>
+                      <span className="tb-settings-disclosure-desc">Optional alternate public or LAN URL used when opening linked albums</span>
+                    </div>
+                  </div>
+                  <span className={`tb-settings-status-pill ${immichAltUrl.trim() ? 'is-ok' : ''}`}>
+                    {immichAltUrl.trim() ? 'Configured' : 'Default'}
+                  </span>
+                </summary>
+                <div className="tb-settings-disclosure-body">
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', position: 'relative' }}>
+                      Immich Alternative URL
+                      <span 
+                        onMouseEnter={() => setShowAltTooltip(true)}
+                        onMouseLeave={() => setShowAltTooltip(false)}
+                        onClick={(e) => { e.stopPropagation(); setShowAltTooltip(!showAltTooltip); }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          width: '15px',
+                          height: '15px',
+                          borderRadius: '50%',
+                          background: 'var(--accent-primary)',
+                          color: '#000',
+                          fontSize: '10px',
+                          fontWeight: 'bold',
+                          cursor: 'pointer',
+                          userSelect: 'none'
+                        }}
+                      >
+                        i
+                      </span>
+                      {showAltTooltip && (
+                        <span style={{
+                          position: 'absolute',
+                          bottom: '22px',
+                          left: '0',
+                          background: 'var(--bg-surface-elevated)',
+                          border: '1px solid var(--border-glass)',
+                          borderRadius: '6px',
+                          padding: '8px 12px',
+                          color: 'var(--text-primary)',
+                          fontSize: '0.75rem',
+                          width: '260px',
+                          zIndex: 100,
+                          boxShadow: '0 6px 18px rgba(0,0,0,0.35)',
+                          pointerEvents: 'none',
+                          fontWeight: 'normal',
+                          lineHeight: '1.3'
+                        }}>
+                          Adding this field will use this URL to open Albums which are added to the Locations. When empty, it will use the Endpoint URL instead.
+                        </span>
+                      )}
+                    </label>
+                    <input 
+                      type="url" 
+                      className="form-control" 
+                      placeholder="https://immich-alt.yourdomain.com"
+                      value={immichAltUrl}
+                      onChange={(e) => setImmichAltUrl(e.target.value)}
+                      onBlur={(e) => handleSaveField('immich', { immich_alt_url: e.target.value })}
+                    />
+                  </div>
+                </div>
+              </details>
               <div className="form-group">
                 <label>Immich API Key</label>
                 <input 
@@ -3579,31 +3649,53 @@ export default function SettingsComponent({ token, userId, username, displayName
                 </div>
               )}
 
-              <div className="form-group">
-                <label>Firecrawl API Key (Optional)</label>
-                <input
-                  type="password"
-                  className="form-control"
-                  placeholder="Enter Firecrawl API Key"
-                  value={firecrawlKey}
-                  onChange={(e) => setFirecrawlKey(e.target.value)}
-                  onBlur={(e) => handleSaveField('ai', { ai_firecrawlKey: e.target.value })}
-                />
-              </div>
+              <details
+                className="tb-settings-disclosure"
+                open={['Ollama', 'Local AI'].includes(aiProvider)}
+                style={{ marginTop: '10px', marginBottom: '12px' }}
+              >
+                <summary>
+                  <div className="tb-settings-disclosure-lead">
+                    <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                      <ChevronDown size={16} />
+                    </span>
+                    <div className="tb-settings-disclosure-text">
+                      <span className="tb-settings-disclosure-title">Custom AI Endpoint URL &amp; Firecrawl Key</span>
+                      <span className="tb-settings-disclosure-desc">Optional local/custom base URL override and Firecrawl web-scraping key</span>
+                    </div>
+                  </div>
+                  <span className={`tb-settings-status-pill ${(firecrawlKey.trim() || aiEndpointUrl.trim()) ? 'is-ok' : ''}`}>
+                    {(firecrawlKey.trim() || aiEndpointUrl.trim()) ? 'Configured' : 'Default'}
+                  </span>
+                </summary>
+                <div className="tb-settings-disclosure-body">
+                  <div className="form-group">
+                    <label>Firecrawl API Key (Optional)</label>
+                    <input
+                      type="password"
+                      className="form-control"
+                      placeholder="Enter Firecrawl API Key"
+                      value={firecrawlKey}
+                      onChange={(e) => setFirecrawlKey(e.target.value)}
+                      onBlur={(e) => handleSaveField('ai', { ai_firecrawlKey: e.target.value })}
+                    />
+                  </div>
 
-              {['Ollama', 'Local AI', 'OpenAI', 'Claude'].includes(aiProvider) && (
-                <div className="form-group">
-                  <label>Endpoint URL (Optional for Cloud Providers)</label>
-                  <input
-                    type="url"
-                    className="form-control"
-                    placeholder="https://api... or http://localhost..."
-                    value={aiEndpointUrl}
-                    onChange={(e) => setAiEndpointUrl(e.target.value)}
-                    onBlur={(e) => handleSaveField('ai', { ai_endpointUrl: e.target.value })}
-                  />
+                  {['Ollama', 'Local AI', 'OpenAI', 'Claude'].includes(aiProvider) && (
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label>Endpoint URL (Optional for Cloud Providers)</label>
+                      <input
+                        type="url"
+                        className="form-control"
+                        placeholder="https://api... or http://localhost..."
+                        value={aiEndpointUrl}
+                        onChange={(e) => setAiEndpointUrl(e.target.value)}
+                        onBlur={(e) => handleSaveField('ai', { ai_endpointUrl: e.target.value })}
+                      />
+                    </div>
+                  )}
                 </div>
-              )}
+              </details>
 
               {/* Model Selection Mode: Auto (Smart Tiered Routing) vs Manual Override */}
               <div className="form-group" style={{ marginTop: '14px' }}>
@@ -4183,14 +4275,33 @@ export default function SettingsComponent({ token, userId, username, displayName
           </div>
 
           
-          {/* SECTION 3: GOOGLE MAPS API KEY (OPTIONAL) */}
-          <div id="section-gmaps" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-gmaps' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', boxShadow: highlightedSectionId === 'section-gmaps' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <Key size={22} style={{ color: 'var(--accent-primary-hover)' }} />
-                <h3 style={{ margin: 0 }}>Google Maps Integration</h3>
+          {/* SECTION 3: GOOGLE MAPS API KEY (OPTIONAL) — Collapsible Disclosure */}
+          <details
+            id="section-gmaps"
+            className="tb-settings-disclosure"
+            style={{
+              border: highlightedSectionId === 'section-gmaps' ? '1.5px solid var(--accent-primary)' : undefined,
+              boxShadow: highlightedSectionId === 'section-gmaps' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+            }}
+          >
+            <summary>
+              <div className="tb-settings-disclosure-lead">
+                <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                  <ChevronDown size={16} />
+                </span>
+                <Key size={18} style={{ color: 'var(--accent-primary-hover)', flexShrink: 0 }} aria-hidden="true" />
+                <div className="tb-settings-disclosure-text">
+                  <span className="tb-settings-disclosure-title">Google Maps Integration</span>
+                  <span className="tb-settings-disclosure-desc">Optional street routing (Routes API), geocoding &amp; Places autocomplete</span>
+                </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className={`tb-settings-status-pill ${googleMapsApiKey.trim() && googleMapsEnabled ? 'is-ok' : ''}`}>
+                {!googleMapsEnabled ? 'Disabled' : (googleMapsApiKey.trim() ? 'Configured' : 'Not configured')}
+              </span>
+            </summary>
+
+            <div className="tb-settings-disclosure-body">
+              <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem', cursor: 'pointer', margin: 0 }}>
                   <input 
                     type="checkbox" 
@@ -4213,99 +4324,122 @@ export default function SettingsComponent({ token, userId, username, displayName
                   </span>
                 )}
               </div>
-            </div>
 
-            <div style={{ opacity: googleMapsEnabled ? 1 : 0.4, pointerEvents: googleMapsEnabled ? 'auto' : 'none', transition: 'opacity 0.2s' }}>
-              <div className="form-group" style={{ position: 'relative' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  Google Maps API Key (Optional)
-                  <span 
-                    onClick={(e) => { e.stopPropagation(); setShowGmapsTooltip(!showGmapsTooltip); }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: '16px',
-                      height: '16px',
-                      borderRadius: '50%',
-                      background: 'var(--accent-primary)',
-                      color: '#000',
-                      fontSize: '11px',
-                      fontWeight: 'bold',
-                      cursor: 'pointer',
-                      userSelect: 'none'
-                    }}
-                    title="Key Setup Instructions & Cost Warning"
-                  >
-                    i
+              <div style={{ opacity: googleMapsEnabled ? 1 : 0.4, pointerEvents: googleMapsEnabled ? 'auto' : 'none', transition: 'opacity 0.2s' }}>
+                <div className="form-group" style={{ position: 'relative', marginBottom: 0 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    Google Maps API Key (Optional)
+                    <span 
+                      onClick={(e) => { e.stopPropagation(); setShowGmapsTooltip(!showGmapsTooltip); }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: '16px',
+                        height: '16px',
+                        borderRadius: '50%',
+                        background: 'var(--accent-primary)',
+                        color: '#000',
+                        fontSize: '11px',
+                        fontWeight: 'bold',
+                        cursor: 'pointer',
+                        userSelect: 'none'
+                      }}
+                      title="Key Setup Instructions & Cost Warning"
+                    >
+                      i
+                    </span>
+                  </label>
+
+                  {showGmapsTooltip && (
+                    <div style={{
+                      background: 'var(--bg-surface-elevated)',
+                      border: '1px solid var(--border-glass)',
+                      borderRadius: '8px',
+                      padding: '16px',
+                      fontSize: '0.8rem',
+                      color: 'var(--text-primary)',
+                      marginBottom: '16px',
+                      boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                      lineHeight: '1.4'
+                    }}>
+                      <h5 style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: 'var(--accent-primary-hover)' }}>🔑 Google Maps Key Requirements</h5>
+                      <p style={{ margin: '0 0 10px 0' }}>The following APIs must be enabled for this key in your Google Cloud Console:</p>
+                      <ul style={{ margin: '0 0 12px 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <li><b>Maps JavaScript API</b>: Renders the map canvas and plots markers.</li>
+                        <li><b>Routes API</b>: Computes street route polylines, travel distances, and durations (replaces legacy Directions &amp; Distance Matrix APIs).</li>
+                        <li><b>Geocoding API</b>: Resolves coordinates for locations and curation queue rows.</li>
+                        <li><b>Places API</b>: Provides autocomplete recommendations when searching areas.</li>
+                      </ul>
+
+                      <h5 style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: 'var(--accent-primary-hover)' }}>🛠️ Setup Instructions</h5>
+                      <ol style={{ margin: '0 0 12px 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        <li>Go to the <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}>Google Cloud Console</a>.</li>
+                        <li>Create or select a project, then go to <b>APIs &amp; Services &gt; Library</b>.</li>
+                        <li>Search for and enable the APIs listed above.</li>
+                        <li>Link an active <b>Billing Account</b> under <a href="https://console.cloud.google.com/project/_/billing/enable" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}>Google Cloud Billing</a> (Google requires this to use the Maps JavaScript API, even for the $200 free monthly tier).</li>
+                        <li>Go to <b>APIs &amp; Services &gt; Credentials</b>, click <b>Create Credentials</b>, and select <b>API Key</b>.</li>
+                        <li>(Recommended) Set HTTP Referrer restrictions to limit usage to your domain.</li>
+                      </ol>
+
+                      <h5 style={{ margin: '0 0 6px 0', fontSize: '0.85rem', color: 'var(--danger)' }}>⚠️ Cost &amp; Billing Warning</h5>
+                      <p style={{ margin: 0 }}>
+                        Google offers <b>$200 in free monthly credits</b> (approx. 28,000 map loads). Usage exceeding this will be billed to your GCP account. If billing is not attached or the key fails, TravelBuff automatically falls back to OpenStreetMap / Leaflet.
+                      </p>
+                    </div>
+                  )}
+
+                  <input 
+                    type="password"
+                    className="form-control"
+                    placeholder="Enter Google Maps API Key for alternative map view"
+                    value={googleMapsApiKey}
+                    onChange={(e) => setGoogleMapsApiKey(e.target.value)}
+                    onBlur={(e) => handleSaveMapsKey(e.target.value)}
+                  />
+                  <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                    When disabled, blank, or if Google Cloud billing is inactive, the app automatically defaults to OpenStreetMap/Leaflet.
                   </span>
-                </label>
-
-                {showGmapsTooltip && (
-                  <div style={{
-                    background: 'var(--bg-surface-elevated)',
-                    border: '1px solid var(--border-glass)',
-                    borderRadius: '8px',
-                    padding: '16px',
-                    fontSize: '0.8rem',
-                    color: 'var(--text-primary)',
-                    marginBottom: '16px',
-                    boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
-                    lineHeight: '1.4'
-                  }}>
-                    <h5 style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: 'var(--accent-primary-hover)' }}>🔑 Google Maps Key Requirements</h5>
-                    <p style={{ margin: '0 0 10px 0' }}>The following APIs must be enabled for this key in your Google Cloud Console:</p>
-                    <ul style={{ margin: '0 0 12px 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <li><b>Maps JavaScript API</b>: Renders the map canvas and plots markers.</li>
-                      <li><b>Routes API</b>: Computes street route polylines, travel distances, and durations (replaces legacy Directions &amp; Distance Matrix APIs).</li>
-                      <li><b>Geocoding API</b>: Resolves coordinates for locations and curation queue rows.</li>
-                      <li><b>Places API</b>: Provides autocomplete recommendations when searching areas.</li>
-                    </ul>
-
-                    <h5 style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: 'var(--accent-primary-hover)' }}>🛠️ Setup Instructions</h5>
-                    <ol style={{ margin: '0 0 12px 18px', padding: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <li>Go to the <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}>Google Cloud Console</a>.</li>
-                      <li>Create or select a project, then go to <b>APIs &amp; Services &gt; Library</b>.</li>
-                      <li>Search for and enable the APIs listed above.</li>
-                      <li>Link an active <b>Billing Account</b> under <a href="https://console.cloud.google.com/project/_/billing/enable" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary)', textDecoration: 'underline' }}>Google Cloud Billing</a> (Google requires this to use the Maps JavaScript API, even for the $200 free monthly tier).</li>
-                      <li>Go to <b>APIs &amp; Services &gt; Credentials</b>, click <b>Create Credentials</b>, and select <b>API Key</b>.</li>
-                      <li>(Recommended) Set HTTP Referrer restrictions to limit usage to your domain.</li>
-                    </ol>
-
-                    <h5 style={{ margin: '0 0 6px 0', fontSize: '0.85rem', color: 'var(--danger)' }}>⚠️ Cost &amp; Billing Warning</h5>
-                    <p style={{ margin: 0 }}>
-                      Google offers <b>$200 in free monthly credits</b> (approx. 28,000 map loads). Usage exceeding this will be billed to your GCP account. If billing is not attached or the key fails, TravelBuff automatically falls back to OpenStreetMap / Leaflet.
-                    </p>
-                  </div>
-                )}
-
-                <input 
-                  type="password"
-                  className="form-control"
-                  placeholder="Enter Google Maps API Key for alternative map view"
-                  value={googleMapsApiKey}
-                  onChange={(e) => setGoogleMapsApiKey(e.target.value)}
-                  onBlur={(e) => handleSaveMapsKey(e.target.value)}
-                />
-                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                  When disabled, blank, or if Google Cloud billing is inactive, the app automatically defaults to OpenStreetMap/Leaflet.
-                </span>
+                </div>
               </div>
             </div>
-          </div>
+          </details>
 
           
-          {/* SECTION 5: OWNTRACKS INTEGRATION */}
-          <div id="section-owntracks" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-owntracks' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', boxShadow: highlightedSectionId === 'section-owntracks' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <h4 style={{ color: 'var(--accent-secondary)', fontSize: '0.95rem', margin: 0 }}>OwnTracks GPS Tracking</h4>
+          {/* SECTION 5: OWNTRACKS INTEGRATION — Collapsible Disclosure */}
+          <details
+            id="section-owntracks"
+            className="tb-settings-disclosure"
+            style={{
+              border: highlightedSectionId === 'section-owntracks' ? '1.5px solid var(--accent-primary)' : undefined,
+              boxShadow: highlightedSectionId === 'section-owntracks' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+            }}
+          >
+            <summary>
+              <div className="tb-settings-disclosure-lead">
+                <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                  <ChevronDown size={16} />
+                </span>
+                <MapPin size={18} style={{ color: 'var(--accent-secondary)', flexShrink: 0 }} aria-hidden="true" />
+                <div className="tb-settings-disclosure-text">
+                  <span className="tb-settings-disclosure-title">OwnTracks GPS Tracking &amp; Recorder Sync</span>
+                  <span className="tb-settings-disclosure-desc">Webhook push endpoint, Recorder pull credentials &amp; historical GPS sync</span>
                 </div>
-                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-                  Capture real-time and historical travel mileage & GPS telemetry via mobile webhook or OwnTracks Recorder.
-                </p>
               </div>
+              <span className={`tb-settings-status-pill ${(owntracksMode === 'recorder' && owntracksRecorderUrl) || owntracksKey ? 'is-ok' : ''}`}>
+                {owntracksMode === 'recorder'
+                  ? (owntracksRecorderUrl
+                    ? `Recorder · ${({ off: 'Manual', '1h': 'Every 1h', '6h': 'Every 6h', '12h': 'Every 12h', '1d': 'Daily', '3d': 'Every 3d', '7d': 'Weekly' }[owntracksRecorderPullCadence] || 'Daily')}`
+                    : 'Recorder')
+                  : (owntracksKey ? 'Webhook Ready' : 'Not configured')}
+              </span>
+            </summary>
+
+            <div className="tb-settings-disclosure-body">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
+                <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>
+                  Capture real-time and historical travel mileage &amp; GPS telemetry via mobile webhook or OwnTracks Recorder.
+                </p>
 
               {/* Mode Switcher Tabs */}
               <div style={{ display: 'flex', background: 'var(--bg-app)', padding: '3px', borderRadius: '8px', border: '1px solid var(--border-glass)' }}>
@@ -4674,6 +4808,40 @@ export default function SettingsComponent({ token, userId, username, displayName
                     </select>
                   </div>
 
+                  <div className="form-group" style={{ margin: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
+                      <label htmlFor="owntracks-recorder-cadence" style={{ fontSize: '0.82rem', fontWeight: 600, margin: 0 }}>
+                        Auto-Pull Cadence
+                      </label>
+                      {recorderCadenceSaved && (
+                        <span style={{ fontSize: '0.72rem', color: '#10b981', fontWeight: 600 }}>✓ Saved</span>
+                      )}
+                    </div>
+                    <select
+                      id="owntracks-recorder-cadence"
+                      className="form-control"
+                      value={owntracksRecorderPullCadence}
+                      onChange={async (e) => {
+                        const nextCadence = e.target.value;
+                        setOwnTracksRecorderPullCadence(nextCadence);
+                        const ok = await saveFieldConfig({ owntracks_recorder_pull_cadence: nextCadence });
+                        if (ok) {
+                          setRecorderCadenceSaved(true);
+                          setTimeout(() => setRecorderCadenceSaved(false), 2000);
+                        }
+                      }}
+                      style={{ fontSize: '0.85rem' }}
+                    >
+                      <option value="off">Off (Manual only)</option>
+                      <option value="1h">Every 1 hour</option>
+                      <option value="6h">Every 6 hours</option>
+                      <option value="12h">Every 12 hours</option>
+                      <option value="1d">Every 1 day (Default)</option>
+                      <option value="3d">Every 3 days</option>
+                      <option value="7d">Every 7 days</option>
+                    </select>
+                  </div>
+
                   {owntracksRecorderAuthType === 'basic' && (
                     <>
                       <div className="form-group" style={{ margin: 0 }}>
@@ -4703,6 +4871,85 @@ export default function SettingsComponent({ token, userId, username, displayName
                     </>
                   )}
                 </div>
+
+                {/* Scheduled Auto-Pull Status Strip */}
+                {(() => {
+                  const cadenceMsMap = {
+                    off: 0,
+                    '1h': 3600000,
+                    '6h': 21600000,
+                    '12h': 43200000,
+                    '1d': 86400000,
+                    '3d': 259200000,
+                    '7d': 604800000
+                  };
+                  const cadenceMs = cadenceMsMap[owntracksRecorderPullCadence] || 0;
+                  const credsReady = Boolean(owntracksRecorderUrl.trim() && owntracksRecorderUser.trim() && owntracksRecorderDevice.trim());
+                  const lastMs = owntracksRecorderLastAutoSync ? Date.parse(owntracksRecorderLastAutoSync) : NaN;
+                  const nextSyncIso = (cadenceMs > 0 && credsReady && !Number.isNaN(lastMs))
+                    ? new Date(lastMs + cadenceMs).toISOString()
+                    : null;
+                  const statusOk = owntracksRecorderLastSyncStatus?.ok !== false;
+
+                  return (
+                    <div
+                      className="tb-owntracks-cadence-status"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        padding: '8px 12px',
+                        borderRadius: '8px',
+                        background: 'var(--bg-surface-elevated)',
+                        border: '1px solid var(--border-glass)',
+                        fontSize: '0.77rem',
+                        color: 'var(--text-secondary)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            width: '7px',
+                            height: '7px',
+                            borderRadius: '50%',
+                            background: !statusOk
+                              ? '#ef4444'
+                              : (cadenceMs > 0 && credsReady ? '#10b981' : '#6b7280')
+                          }}
+                        />
+                        {owntracksRecorderLastSyncStatus?.ok === false ? (
+                          <span style={{ color: 'var(--error, #ef4444)' }}>
+                            Last auto-sync failed ({formatAppDateTime(owntracksRecorderLastSyncStatus.at)}): {owntracksRecorderLastSyncStatus.error}
+                          </span>
+                        ) : owntracksRecorderLastAutoSync ? (
+                          <span>
+                            <strong style={{ color: 'var(--text-primary)' }}>Last sync:</strong>{' '}
+                            {formatAppDateTime(owntracksRecorderLastAutoSync)}
+                            {owntracksRecorderLastSyncStatus && typeof owntracksRecorderLastSyncStatus.insertedCount === 'number' && (
+                              <> · {owntracksRecorderLastSyncStatus.insertedCount} new ({owntracksRecorderLastSyncStatus.source === 'auto' ? 'auto' : 'manual'})</>
+                            )}
+                          </span>
+                        ) : (
+                          <span>
+                            {cadenceMs > 0 && credsReady
+                              ? 'Automatic background pull is enabled — initial sync will run automatically on schedule.'
+                              : cadenceMs === 0
+                                ? 'Automatic pull is turned off (manual sync only).'
+                                : 'Enter Recorder URL, User, and Device to enable scheduled automatic pulls.'}
+                          </span>
+                        )}
+                      </div>
+                      {cadenceMs > 0 && credsReady && (
+                        <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                          {nextSyncIso ? `Next pull ~ ${formatAppDateTime(nextSyncIso)}` : 'Checked every 15 min'}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Recorder Test & Sync Action Buttons */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginTop: '6px' }}>
@@ -4811,7 +5058,8 @@ export default function SettingsComponent({ token, userId, username, displayName
                 )}
               </div>
             )}
-          </div>
+            </div>
+          </details>
 
           {/* Recorder Track Map Modal */}
           {showRecorderMapModal && (
@@ -6003,22 +6251,36 @@ export default function SettingsComponent({ token, userId, username, displayName
             </div>
           </div>
 
-          {/* EMAIL & SMTP SETTINGS CARD (Admin Only) */}
+          {/* EMAIL & SMTP SETTINGS CARD (Admin Only) — Collapsible Disclosure */}
           {isAdmin && (
-            <div id="section-smtp" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-smtp' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', boxShadow: highlightedSectionId === 'section-smtp' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <Mail size={22} style={{ color: 'var(--accent-secondary)' }} />
-                  <h3 style={{ margin: 0 }}>Email & SMTP Settings</h3>
+            <details
+              id="section-smtp"
+              className="tb-settings-disclosure"
+              style={{
+                border: highlightedSectionId === 'section-smtp' ? '1.5px solid var(--accent-primary)' : undefined,
+                boxShadow: highlightedSectionId === 'section-smtp' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+              }}
+            >
+              <summary>
+                <div className="tb-settings-disclosure-lead">
+                  <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                    <ChevronDown size={16} />
+                  </span>
+                  <Mail size={18} style={{ color: 'var(--accent-secondary)', flexShrink: 0 }} aria-hidden="true" />
+                  <div className="tb-settings-disclosure-text">
+                    <span className="tb-settings-disclosure-title">Email &amp; SMTP Server Settings</span>
+                    <span className="tb-settings-disclosure-desc">Outbound invites, emailed itineraries, trip reminders &amp; password resets (Admin)</span>
+                  </div>
                 </div>
-                <span style={{ background: 'rgba(168, 85, 247, 0.2)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.4)', padding: '2px 10px', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 'bold' }}>
-                  ★ Admin Only
+                <span className={`tb-settings-status-pill ${smtpConfig.enabled && smtpConfig.host ? 'is-ok' : ''}`}>
+                  {smtpConfig.enabled && smtpConfig.host ? 'Connected' : 'Not configured'}
                 </span>
-              </div>
+              </summary>
 
-              <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-                Configure an outbound SMTP server to send trip sharing invitations, emailed trip itineraries, expense split summaries, upcoming trip reminders, and password reset codes.
-              </p>
+              <div className="tb-settings-disclosure-body">
+                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
+                  Configure an outbound SMTP server to send trip sharing invitations, emailed trip itineraries, expense split summaries, upcoming trip reminders, and password reset codes.
+                </p>
 
               <form onSubmit={handleSaveSmtp} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '0.88rem' }}>
@@ -6168,26 +6430,42 @@ export default function SettingsComponent({ token, userId, username, displayName
                   </div>
                 </div>
               </form>
-            </div>
+              </div>
+            </details>
           )}
 
           
-          {/* PRIVACY & TELEMETRY CARD (Admin Only) */}
+          {/* PRIVACY & TELEMETRY CARD (Admin Only) — Collapsible Disclosure */}
           {isAdmin && (
-            <div id="section-telemetry" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-telemetry' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', boxShadow: highlightedSectionId === 'section-telemetry' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <Server size={22} style={{ color: 'var(--accent-primary-hover)' }} />
-                  <h3 style={{ margin: 0 }}>Privacy & Telemetry</h3>
+            <details
+              id="section-telemetry"
+              className="tb-settings-disclosure"
+              style={{
+                border: highlightedSectionId === 'section-telemetry' ? '1.5px solid var(--accent-primary)' : undefined,
+                boxShadow: highlightedSectionId === 'section-telemetry' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+              }}
+            >
+              <summary>
+                <div className="tb-settings-disclosure-lead">
+                  <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                    <ChevronDown size={16} />
+                  </span>
+                  <Server size={18} style={{ color: 'var(--accent-primary-hover)', flexShrink: 0 }} aria-hidden="true" />
+                  <div className="tb-settings-disclosure-text">
+                    <span className="tb-settings-disclosure-title">Privacy &amp; Telemetry</span>
+                    <span className="tb-settings-disclosure-desc">Anonymous system usage stats and payload inspection (Admin)</span>
+                  </div>
                 </div>
-                <span style={{ background: 'rgba(168, 85, 247, 0.2)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.4)', padding: '2px 10px', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 'bold' }}>
-                  ★ Admin Only
+                <span className={`tb-settings-status-pill ${telemetryStatus?.enabled ? 'is-ok' : ''}`}>
+                  {telemetryStatus?.enabled ? 'Enabled' : 'Off'}
                 </span>
-              </div>
-              <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-                Help improve TravelBuff by sending 100% anonymous system and usage statistics (like node version, generic feature usage, and rough bucket scale). <br/>
-                <strong>Zero personal data, IPs, or location details are ever collected.</strong> Read our <a href="https://travelbuff.app/#privacy" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary-hover)' }}>Privacy Policy</a>.
-              </p>
+              </summary>
+
+              <div className="tb-settings-disclosure-body">
+                <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
+                  Help improve TravelBuff by sending 100% anonymous system and usage statistics (like node version, generic feature usage, and rough bucket scale). <br/>
+                  <strong>Zero personal data, IPs, or location details are ever collected.</strong> Read our <a href="https://travelbuff.app/#privacy" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary-hover)' }}>Privacy Policy</a>.
+                </p>
               
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', gap: '8px' }}>
@@ -6246,17 +6524,50 @@ export default function SettingsComponent({ token, userId, username, displayName
                   </div>
                 </div>
               )}
-            </div>
+              </div>
+            </details>
           )}
 
           
-          {/* API USAGE TRACKER SECTION */}
-      <div id="section-logs" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-logs' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', boxShadow: highlightedSectionId === 'section-logs' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '22px' }}>📊</span>
-            <h3 style={{ margin: 0 }}>External API Usage Logs (Past 6 Months)</h3>
+          {/* API USAGE TRACKER SECTION — Collapsible Disclosure */}
+      <details
+        id="section-logs"
+        className="tb-settings-disclosure"
+        style={{
+          border: highlightedSectionId === 'section-logs' ? '1.5px solid var(--accent-primary)' : undefined,
+          boxShadow: highlightedSectionId === 'section-logs' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+        }}
+      >
+        <summary>
+          <div className="tb-settings-disclosure-lead">
+            <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+              <ChevronDown size={16} />
+            </span>
+            <span style={{ fontSize: '18px', flexShrink: 0 }} aria-hidden="true">📊</span>
+            <div className="tb-settings-disclosure-text">
+              <span className="tb-settings-disclosure-title">External API Usage Logs (Past 6 Months)</span>
+              <span className="tb-settings-disclosure-desc">Monthly call counts for Google Maps, OSM, Wikipedia &amp; AI tiers + CSV export</span>
+            </div>
           </div>
+          {(() => {
+            let totalCalls = 0;
+            try {
+              const logsObj = JSON.parse(localStorage.getItem('api_call_logs') || '{}');
+              Object.values(logsObj).forEach(monthObj => {
+                if (monthObj && typeof monthObj === 'object') {
+                  Object.values(monthObj).forEach(v => { totalCalls += Number(v) || 0; });
+                }
+              });
+            } catch (_) {}
+            return (
+              <span className={`tb-settings-status-pill ${totalCalls > 0 ? 'is-info' : ''}`}>
+                {totalCalls} {totalCalls === 1 ? 'call' : 'calls'}
+              </span>
+            );
+          })()}
+        </summary>
+        <div className="tb-settings-disclosure-body">
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '12px' }}>
           <button 
             className="btn btn-secondary" 
             onClick={() => {
@@ -6372,32 +6683,51 @@ export default function SettingsComponent({ token, userId, username, displayName
             </tbody>
           </table>
         </div>
-      </div>
+        </div>
+      </details>
 
       
           
-          {/* SECTION: DATABASE MAINTENANCE & RESET */}
-          <div id="section-maintenance" style={{ background: 'var(--bg-surface)', border: highlightedSectionId === 'section-maintenance' ? '1.5px solid var(--accent-primary)' : '1px solid var(--border-glass)', borderRadius: 'var(--radius-lg)', padding: '24px', boxShadow: highlightedSectionId === 'section-maintenance' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined, transition: 'box-shadow 0.3s ease, border-color 0.3s ease' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
-              <RefreshCw size={22} style={{ color: 'var(--accent-primary-hover)' }} />
-              <h3 style={{ margin: 0 }}>Database Maintenance & Cache</h3>
+          {/* SECTION: DATABASE MAINTENANCE & RESET — Collapsed by Default for Safety */}
+          <details
+            id="section-maintenance"
+            className="tb-settings-disclosure is-danger"
+            style={{
+              border: highlightedSectionId === 'section-maintenance' ? '1.5px solid var(--accent-primary)' : undefined,
+              boxShadow: highlightedSectionId === 'section-maintenance' ? '0 0 20px rgba(124, 58, 237, 0.4)' : undefined
+            }}
+          >
+            <summary>
+              <div className="tb-settings-disclosure-lead">
+                <span className="tb-settings-disclosure-chevron" aria-hidden="true">
+                  <ChevronDown size={16} />
+                </span>
+                <RefreshCw size={18} style={{ color: 'var(--error)', flexShrink: 0 }} aria-hidden="true" />
+                <div className="tb-settings-disclosure-text">
+                  <span className="tb-settings-disclosure-title">Database Maintenance &amp; Cache</span>
+                  <span className="tb-settings-disclosure-desc">Re-synchronize offline client cache and media avatars</span>
+                </div>
+              </div>
+              <span className="tb-settings-status-pill is-danger">Protected</span>
+            </summary>
+            <div className="tb-settings-disclosure-body">
+              <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
+                Re-synchronize your offline client cache and media avatars if you notice discrepancies with the server.
+              </p>
+              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleResyncMedia}
+                  disabled={resyncingMedia}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <RefreshCw size={16} className={resyncingMedia ? 'sync-spinner' : ''} />
+                  <span>{resyncingMedia ? 'Re-synchronizing...' : '🔄 Re-sync Local Cache & Avatars'}</span>
+                </button>
+              </div>
             </div>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-              Re-synchronize your offline client cache and media avatars if you notice discrepancies with the server.
-            </p>
-            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleResyncMedia}
-                disabled={resyncingMedia}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}
-              >
-                <RefreshCw size={16} className={resyncingMedia ? 'sync-spinner' : ''} />
-                <span>{resyncingMedia ? 'Re-synchronizing...' : '🔄 Re-sync Local Cache & Avatars'}</span>
-              </button>
-            </div>
-          </div>
+          </details>
 
           </div>
         </div>

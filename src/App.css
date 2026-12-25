@@ -85,6 +85,7 @@ body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  overflow-x: clip;
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -2731,7 +2732,8 @@ progress.trip-budget-ring::slider-fill {
 }
 
 .trip-copilot-map-canvas {
-  height: clamp(440px, calc(100dvh - 200px), 740px);
+  height: clamp(440px, calc(100vh - 200px), 740px);
+  height: clamp(440px, calc(100svh - 200px), 740px);
   position: relative;
   isolation: isolate;
 }
@@ -3123,7 +3125,8 @@ body.light-theme .trip-budget-cat-row {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  max-height: calc(100dvh - 100px);
+  max-height: calc(100vh - 100px);
+  max-height: calc(100svh - 100px);
   overflow-y: auto;
   min-inline-size: 0;
 }
@@ -4259,10 +4262,9 @@ body.light-theme .trip-budget-cat-row {
 
 @media (prefers-reduced-motion: no-preference) {
   .trip-poster-card {
-    transition: transform 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+    transition: box-shadow 0.22s ease, border-color 0.22s ease;
   }
   .trip-poster-card:hover {
-    transform: translateY(-4px);
     border-color: rgba(139, 92, 246, 0.55);
     box-shadow: 0 14px 32px rgba(0, 0, 0, 0.42);
   }
@@ -4317,8 +4319,6 @@ body.light-theme .trip-budget-cat-row {
   gap: 8px;
   padding: 12px 12px 0 12px;
   pointer-events: none;
-  transform: translateZ(0);
-  backface-visibility: hidden;
 }
 
 .trip-poster-top > * {
@@ -4399,8 +4399,6 @@ body.light-theme .trip-budget-cat-row {
   flex-direction: column;
   gap: 6px;
   color: #ffffff;
-  transform: translateZ(0);
-  backface-visibility: hidden;
 }
 
 .trip-avatar-stack {
@@ -5727,6 +5725,10 @@ body.light-theme .trip-hero-banner .detail-hero-crumb-btn {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
 }
 
+:is(.app-sidebar-shell .grid, .editorial-card-grid) .card:hover {
+  transform: none;
+}
+
 body.light-theme :is(.app-sidebar-shell .grid, .editorial-card-grid) .card {
   border-color: rgba(15, 23, 42, 0.12);
   box-shadow: 0 8px 22px rgba(15, 23, 42, 0.12);
@@ -5919,6 +5921,7 @@ body.light-theme :is(.app-sidebar-shell .grid, .editorial-card-grid) .card {
 }
 
 .trip-poster-bottom {
+  z-index: 3;
   height: 136px;
   min-height: 136px;
   max-height: 136px;
@@ -10673,3 +10676,1156 @@ body.light-theme .tb-atlas-svg.is-style-editorial .tb-atlas-country.is-selected 
     break-inside: avoid;
   }
 }
+
+/* ==========================================================================
+   TravelBuff v8.1.0 — Visual Clutter Reduction & UX Polish
+   (ExpandableNotes, TripMode 3-Pill Overhaul, Locations Sub-Tabs & Popover,
+    Settings Native <details> Disclosures, Accessible FilterableSelect)
+   ========================================================================== */
+
+/* Visually hidden utility (accessible names / labels) */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* --------------------------------------------------------------------------
+   1. Shared Read-First ExpandableNotes (5-line clamp + More + Edit)
+   -------------------------------------------------------------------------- */
+.tb-expandable-notes.is-card {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+}
+
+.tb-expandable-notes.is-inline {
+  margin-top: 6px;
+}
+
+.tb-notes-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.tb-notes-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tb-notes-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  min-block-size: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border-glass);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.tb-notes-edit-btn:hover {
+  background: rgba(139, 92, 246, 0.12);
+  border-color: rgba(139, 92, 246, 0.35);
+  color: var(--accent-purple-text);
+}
+
+.tb-notes-edit-btn:focus-visible,
+.tb-notes-more-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.tb-notes-text {
+  margin: 0;
+  font-size: 0.87rem;
+  line-height: 1.58;
+  color: var(--text-secondary);
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.tb-expandable-notes.is-inline .tb-notes-text {
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.tb-notes-text.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--tb-clamp-lines, 5);
+  line-clamp: var(--tb-clamp-lines, 5);
+  overflow: hidden;
+}
+
+.tb-notes-more-btn {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 0;
+  background: transparent;
+  border: none;
+  color: var(--accent-primary-hover);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+
+.tb-notes-more-btn:hover {
+  color: var(--accent-primary);
+  text-decoration: underline;
+}
+
+.tb-notes-empty {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.tb-notes-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 110px;
+  background: var(--bg-app);
+  border: 1px solid rgba(139, 92, 246, 0.45);
+  color: var(--text-primary);
+  line-height: 1.55;
+  font-size: 0.86rem;
+}
+
+.tb-notes-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.tb-notes-editor-hint {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.tb-notes-editor-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.tb-notes-action-btn {
+  width: auto !important;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px !important;
+  font-size: 0.78rem !important;
+}
+
+/* --------------------------------------------------------------------------
+   2. A1 — Mobile TripMode 3-Pill Overhaul (Offline-First)
+   -------------------------------------------------------------------------- */
+.tb-tm-shell {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 16px 16px calc(92px + env(safe-area-inset-bottom, 0px));
+}
+
+.tb-tm-masthead {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.tb-tm-masthead-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tb-tm-trip-title {
+  margin: 0;
+  font-size: 1.2rem;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.tb-tm-masthead-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.tb-tm-gps-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--accent-emerald-text);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.tb-tm-gps-pill.is-idle {
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+  border-color: var(--border-glass);
+}
+
+.tb-tm-gps-pill:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+/* 3-Pill Segmented Sub-Navigation */
+.tb-tm-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: 12px;
+  padding: 4px;
+  margin-bottom: 14px;
+}
+
+.tb-tm-tab {
+  position: relative;
+  min-block-size: 38px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.tb-tm-tab:hover {
+  color: var(--text-primary);
+}
+
+.tb-tm-tab[aria-selected="true"] {
+  background: var(--accent-primary);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 10px rgba(139, 92, 246, 0.28);
+}
+
+.tb-tm-tab:focus-visible {
+  outline: 2px solid var(--accent-primary-hover);
+  outline-offset: 2px;
+}
+
+.tb-tm-tab-count {
+  font-size: 0.68rem;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.tb-tm-tab[aria-selected="true"] .tb-tm-tab-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+/* Two-Tier Hero Day Header (matching v8.0.0 visual grammar) */
+.tb-tm-hero-day {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-left: 4px solid var(--tb-day-accent, var(--accent-primary));
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.tb-tm-hero-day-row1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tb-tm-hero-day-title {
+  margin: 0;
+  font-family: var(--font-brand);
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tb-tm-day-num {
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.tb-tm-day-dot {
+  color: var(--text-muted);
+}
+
+.tb-tm-day-select {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-glass);
+  border-radius: 8px;
+  color: var(--accent-purple-text);
+  font-weight: 600;
+  font-size: 0.8rem;
+  padding: 5px 10px;
+  min-block-size: 34px;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.tb-tm-hero-day-row2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.tb-tm-whisper-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Clean Unnumbered Stop Cards + Thumb-Friendly 44x44px Targets */
+.tb-tm-stops-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.tb-tm-transit-connector {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0 6px 14px;
+  margin-left: 14px;
+  border-left: 2px solid var(--border-glass);
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
+
+.tb-tm-stop-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  transition: border-color var(--transition-fast);
+}
+
+.tb-tm-stop-card.is-visited {
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.tb-tm-stop-card.is-home {
+  border-color: var(--endpoint-border);
+}
+
+.tb-tm-stop-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.tb-tm-stop-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border-glass);
+}
+
+.tb-tm-stop-icon-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-glass);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-secondary);
+  font-size: 1.05rem;
+}
+
+.tb-tm-stop-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.tb-tm-stop-name {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.tb-tm-stop-card.is-visited .tb-tm-stop-name {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.tb-tm-stop-cat {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-top: 2px;
+  display: block;
+}
+
+.tb-tm-stop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tb-tm-touch-btn {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.tb-tm-touch-btn:hover {
+  border-color: rgba(139, 92, 246, 0.45);
+}
+
+.tb-tm-touch-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.tb-tm-touch-btn.is-nav {
+  color: var(--accent-secondary);
+}
+
+.tb-tm-touch-btn.is-visited-done {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--success);
+}
+
+.tb-tm-utility-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.tb-tm-utility-btn {
+  min-block-size: 42px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.tb-tm-utility-btn:hover {
+  background: var(--bg-surface-elevated);
+  border-color: rgba(139, 92, 246, 0.4);
+}
+
+.tb-tm-utility-btn.is-food {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.tb-tm-utility-btn.is-trail {
+  color: var(--accent-secondary);
+  border-color: rgba(6, 182, 212, 0.35);
+}
+
+.tb-tm-panel-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  margin-bottom: 14px;
+}
+
+.tb-tm-section-heading {
+  margin: 0 0 12px 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tb-tm-fab {
+  position: fixed;
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 8px 24px rgba(139, 92, 246, 0.42);
+  border: none;
+  cursor: pointer;
+  z-index: 100;
+  transition: transform var(--transition-fast), background var(--transition-fast);
+}
+
+.tb-tm-fab:hover {
+  background: var(--accent-primary-hover);
+  transform: translateY(-2px);
+}
+
+.tb-tm-fab:focus-visible {
+  outline: 3px solid var(--accent-purple-strong);
+  outline-offset: 3px;
+}
+
+@media (max-width: 768px) {
+  .tb-tm-shell {
+    padding: 12px 12px calc(136px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .tb-tm-fab {
+    bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    right: 16px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   3. A2 — Locations Detail & Folder Sub-Tabs, Light Fixes & + Add to Trip
+   -------------------------------------------------------------------------- */
+.tb-loc-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--border-glass);
+  margin-bottom: 18px;
+}
+
+.tb-loc-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+  flex: 1;
+  min-width: 0;
+}
+
+.tb-loc-subtabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tb-loc-subtab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: color var(--transition-fast);
+}
+
+.tb-loc-subtab:hover {
+  color: var(--text-primary);
+}
+
+.tb-loc-subtab[aria-selected="true"] {
+  color: var(--accent-primary-hover);
+}
+
+.tb-loc-subtab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0 8px;
+  border-block-end: 3px solid var(--accent-primary);
+  border-radius: 3px 3px 0 0;
+}
+
+.tb-loc-subtab:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.tb-loc-mobile-map-toggle {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  min-block-size: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-bottom: 4px;
+}
+
+.tb-loc-mobile-map-toggle[aria-pressed="true"] {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: var(--accent-primary);
+  color: var(--accent-purple-text);
+}
+
+.tb-loc-visit-card {
+  background: var(--bg-surface-elevated);
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-glass);
+}
+
+.tb-loc-visit-link {
+  color: var(--accent-primary-hover);
+  font-weight: 600;
+  text-decoration: none;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font-size: inherit;
+}
+
+.tb-loc-visit-link:hover {
+  text-decoration: underline;
+}
+
+.tb-loc-tag-input {
+  background: var(--bg-surface-elevated) !important;
+  border: 1px solid var(--border-glass) !important;
+  border-radius: 6px !important;
+  padding: 5px 10px !important;
+  font-size: 0.8rem !important;
+  color: var(--text-primary) !important;
+  width: 132px;
+}
+
+/* + Add to Trip Anchored Popover / Mobile Bottom Sheet */
+.tb-add-to-trip-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.tb-add-to-trip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  min-block-size: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  background: rgba(139, 92, 246, 0.1);
+  color: var(--accent-purple-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.tb-add-to-trip-btn:hover {
+  background: rgba(139, 92, 246, 0.2);
+  border-color: var(--accent-primary);
+}
+
+.tb-add-to-trip-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.tb-add-to-trip-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1190;
+  background: transparent;
+}
+
+.tb-add-to-trip-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 1200;
+  width: 280px;
+  max-width: min(320px, calc(100vw - 24px));
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tb-add-to-trip-popover.is-flipped-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.tb-add-to-trip-popover-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tb-loc-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  z-index: 10;
+}
+
+@media (max-width: 768px) {
+  .tb-loc-mobile-map-toggle {
+    display: inline-flex;
+  }
+
+  .location-detail-grid.tb-mobile-map-collapsed .tb-loc-right-col {
+    display: none;
+  }
+
+  .location-detail-grid:not(.tb-mobile-map-collapsed) .tb-loc-right-col {
+    order: -1;
+  }
+
+  .tb-add-to-trip-backdrop {
+    background: rgba(0, 0, 0, 0.45);
+  }
+
+  .tb-add-to-trip-popover,
+  .tb-add-to-trip-popover.is-flipped-up {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100%;
+    max-width: 100%;
+    border-radius: 18px 18px 0 0;
+    padding: 18px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+    z-index: 1250;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   4. A3 — Settings Native <details> Progressive Disclosure
+   -------------------------------------------------------------------------- */
+.tb-settings-disclosure {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  margin-bottom: 16px;
+  overflow: hidden;
+  transition: border-color var(--transition-fast);
+}
+
+.tb-settings-disclosure[open] {
+  border-color: rgba(139, 92, 246, 0.32);
+}
+
+.tb-settings-disclosure.is-danger {
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.tb-settings-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  cursor: pointer;
+  user-select: none;
+  min-block-size: 52px;
+  transition: background var(--transition-fast);
+}
+
+.tb-settings-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tb-settings-disclosure > summary:hover {
+  background: rgba(139, 92, 246, 0.05);
+}
+
+.tb-settings-disclosure > summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+}
+
+.tb-settings-disclosure-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tb-settings-disclosure-chevron {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  transform: rotate(-90deg);
+}
+
+.tb-settings-disclosure[open] > summary .tb-settings-disclosure-chevron {
+  transform: rotate(0deg);
+  color: var(--accent-primary-hover);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tb-settings-disclosure-chevron {
+    transition: transform 0.2s ease, color 0.15s ease;
+  }
+
+  .tb-settings-disclosure::details-content {
+    interpolate-size: allow-keywords;
+    overflow: clip;
+    contain: layout;
+    transition: block-size 0.25s ease, content-visibility 0.25s ease;
+    transition-behavior: allow-discrete;
+  }
+
+  .tb-settings-disclosure:not([open])::details-content {
+    block-size: 0;
+  }
+}
+
+.tb-settings-disclosure-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tb-settings-disclosure-title {
+  font-family: var(--font-brand);
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tb-settings-disclosure-desc {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.tb-settings-status-pill {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+}
+
+.tb-settings-status-pill.is-ok {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: var(--accent-emerald-text);
+}
+
+.tb-settings-status-pill.is-info {
+  background: rgba(6, 182, 212, 0.14);
+  border-color: rgba(6, 182, 212, 0.35);
+  color: var(--accent-secondary);
+}
+
+.tb-settings-status-pill.is-danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: var(--accent-red-text);
+}
+
+.tb-settings-disclosure-body {
+  padding: 0 18px 18px 18px;
+  border-top: 1px solid var(--border-glass);
+  padding-top: 16px;
+}
+
+/* Inline disclosure inside TripMode Tickets & Budget */
+.tb-tm-disclosure {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-md);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.tb-tm-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  cursor: pointer;
+  min-block-size: 44px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tb-tm-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tb-tm-disclosure > summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+}
+
+.tb-tm-disclosure-body {
+  padding: 0 14px 14px;
+  border-top: 1px solid var(--border-glass);
+  padding-top: 12px;
+}
+
+/* --------------------------------------------------------------------------
+   5. A4 — FilterableSelect Accessibility & Keyboard Highlight
+   -------------------------------------------------------------------------- */
+.tb-fselect-trigger {
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 0.78rem;
+  background-color: var(--bg-app);
+  border: 1px solid var(--border-glass);
+  border-radius: 6px;
+  cursor: pointer;
+  min-block-size: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.tb-fselect-trigger.has-error {
+  border-color: rgba(239, 68, 68, 0.65);
+  color: var(--error);
+}
+
+.tb-fselect-trigger:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.tb-fselect-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  min-width: 160px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  border-radius: 8px;
+  z-index: 1000;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  padding: 6px;
+}
+
+.tb-fselect-option {
+  padding: 6px 8px;
+  font-size: 0.78rem;
+  cursor: pointer;
+  border-radius: 5px;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tb-fselect-option.is-highlighted,
+.tb-fselect-option:hover {
+  background-color: var(--bg-surface-elevated);
+}
+
+.tb-fselect-option.is-selected {
+  color: var(--accent-primary-hover);
+  font-weight: 600;
+}
+
+/* --------------------------------------------------------------------------
+   6. Light Alabaster Theme Parity Overrides for v8.1.0 Components
+   -------------------------------------------------------------------------- */
+body.light-theme .tb-notes-edit-btn:hover {
+  background: rgba(124, 58, 237, 0.1);
+  color: var(--accent-primary);
+}
+
+body.light-theme .tb-tm-gps-pill {
+  background: rgba(5, 150, 105, 0.1);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.3);
+}
+
+body.light-theme .tb-tm-day-select {
+  color: var(--accent-primary);
+}
+
+body.light-theme .tb-tm-tab-count {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+body.light-theme .tb-tm-tab[aria-selected="true"] .tb-tm-tab-count {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+body.light-theme .tb-loc-subtab[aria-selected="true"] {
+  color: var(--accent-primary);
+}
+
+body.light-theme .tb-loc-visit-link {
+  color: var(--accent-primary);
+}
+
+body.light-theme .tb-add-to-trip-btn {
+  color: var(--accent-primary);
+  background: rgba(124, 58, 237, 0.08);
+  border-color: rgba(124, 58, 237, 0.3);
+}
+
+body.light-theme .tb-add-to-trip-popover {
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+}
+
+body.light-theme .tb-settings-status-pill.is-ok {
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.3);
+  color: #047857;
+}
+
+body.light-theme .tb-settings-status-pill.is-danger {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.28);
+  color: #b91c1c;
+}
+
+body.light-theme .tb-tm-utility-btn.is-food {
+  color: #b45309;
+  border-color: rgba(180, 83, 9, 0.3);
+}
+
+body.light-theme .tb-tm-utility-btn.is-trail {
+  color: #0e7490;
+  border-color: rgba(14, 116, 144, 0.3);
+}
+
+body.light-theme .tb-loc-mobile-map-toggle[aria-pressed="true"] {
+  color: var(--accent-primary);
+}
+

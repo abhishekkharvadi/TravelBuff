@@ -2,6 +2,27 @@
 
 All notable changes to TravelBuff will be documented in this file.
 
+## [v8.1.0] - 2026-12-22
+
+### ✨ Visual Clutter Reduction & UX Polish
+- **Mobile `TripMode` 3-Pill Overhaul (100% Offline-First)**:
+  - Replaced the cramped `480px` vertical scroll wall with a responsive layout (`max-width: 680px`, safe-area bottom clearance) led by a compact Trip Masthead (title, shared role badge, dates, companions, and clickable GPS distance pill) and an accessible 3-pill segmented tab bar (**`Today`**, **`Tickets & Budget`**, **`Notes`**).
+  - **`Today`** opens straight into the v8.0.0 Two-Tier Hero Day Header (`DAY # · Stay Location`, day selector, stay whisper, offline-cached Open-Meteo weather chip, stop count & planned km), clean **unnumbered** chronological stops (eliminating legacy alphabetical index badges), `44×44px` thumb-friendly `Navigate` and `✓ Visited` toggle buttons, read-first 5-line stop notes, and a compact `Nearby Food · Trail Map · Pull GPS` utility bar.
+  - **`Tickets & Budget`** pins Today's Reservations with 1-tap offline `View Ticket` above collapsible **All Trip Reservations** and **Group Split & Who Owes Whom** drawers alongside the Budget Progress Bar, `CSV Export`, and `+ Log Expense`.
+  - **`Notes`** adds category filter chips, read-first 5-line note previews, and full offline **inline Edit Note** (`Save` / `Cancel`) while preserving read-only locks on View-Only shared trips.
+- **Opened Location & Folder Sub-Tabs, `+ Add to Trip`, Read-First Notes & Light Alabaster Fixes (`Locations.jsx`)**:
+  - Re-prioritized both **Opened Locations** (`Places (N)` | `Notes & Photos (N)` | `History (N)`) and **Opened Folders** (`Sub-Locations (N)` | `Notes & Photos (N)` | `History (N)`) beside the sticky map so Places to Visit and Sub-Locations appear immediately above the fold, with a dedicated mobile **`Map`** toggle pill (`<= 768px`).
+  - Added an anchored **`+ Add to Trip`** popover (`PlaceAddToTripPopover.jsx`, switching to a bottom sheet on mobile) on every Place card to append spots directly to any editable trip and day, with duplicate-stop protection across both Locations and Home AI suggestions (flagging already-added trips with their scheduled day, smartly defaulting to the next available trip, and preventing duplicate inserts).
+  - Replaced always-open notes `<textarea>` fields with the shared read-first **`ExpandableNotes`** component (showing full prose for `≤ 5` lines, revealing **`More` / `Show less`** only when rendered height exceeds 5 lines, plus an inline **`Edit`** button with `Save` / `Cancel` and stray `"null"` filtering) across Location Notes, Folder Notes, Place cards, and Trip Mode.
+  - Upgraded Visit History entries to clickable `#/trips/<slug>` links and eliminated hardcoded dark hex surfaces (`#1c1b22`, `#1a1a24`) for crisp **Light Alabaster** theme parity.
+- **Settings Progressive Disclosure, Scheduled OwnTracks Recorder Pulls & Dynamic Version Copy (`Settings.jsx`, `server.js`, `db.js`)**:
+  - Wrapped secondary/advanced integration and system configs (`Immich Alternative URL`, `Custom AI Endpoint / Firecrawl`, `Google Maps`, `OwnTracks`, `SMTP`, `Telemetry`, `External API Usage Logs`, and `Database Maintenance`) inside native `<details class="tb-settings-disclosure">` drawers with live status pills (`Configured`, `Connected`, `Not configured`, `Protected`).
+  - Added a server-side **OwnTracks Recorder Auto-Pull Scheduler** with a configurable **Auto-Pull Cadence** in Settings (`Off (Manual only)`, `Every 1 hour`, `Every 6 hours`, `Every 12 hours`, `Every 1 day (Default)`, `Every 3 days`, `Every 7 days`), incremental deduplicated `sinceLast` pulls, 1-hour error backoff, live WebSocket notifications, and an inline last-sync / next-pull status bar (persisted in `user_configs` and automatically included in Backup & Restore).
+  - Updated `jumpToSection()` so jumping via Settings Search automatically opens any collapsed `<details>` drawer, and added a dynamic `What's New in ${APP_VERSION}` button in the Settings header.
+- **Trips Scroll Stability & AI Import Dropdown Ergonomics (`App.css`, `AnimatedCoverSlideshow.jsx`, `AiImportModal.jsx`)**:
+  - Eliminated Trips page bottom-scroll flickering by replacing `body { overflow-x: hidden }` with `overflow-x: clip` (removing the unintended secondary `body` scroll container around sticky elements), removing card hover-lift vertical hit-box oscillation (`translateY(-4px)`), clearing competing `translateZ(0)` GPU backdrop roots on `.trip-poster-top`/`.trip-poster-bottom`, stabilizing sticky heights with `svh`, and buffering slideshow `IntersectionObserver` boundaries (`rootMargin: '40px 0px'`).
+  - Refactored `FilterableSelect` to replace twitchy `onMouseLeave` dismissal with a real button trigger, scoped `pointerdown` outside-click dismissal, `Escape` close + focus return, and `ArrowDown` / `ArrowUp` / `Enter` keyboard selection.
+
 ## [v8.0.1] - 2026-12-19
 
 ### 🛠️ Bug Fixes & Stability Improvements

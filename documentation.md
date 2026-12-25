@@ -10,7 +10,7 @@ Welcome to the official documentation for **TravelBuff** — your personal trave
 TravelBuff is designed for travelers who value reliability, speed, and privacy. Traditional travel planners stop working when you lose internet connection in remote locations, subways, or during flights. TravelBuff solves this with an **Offline-First** approach:
 * All your travel details are saved directly on your device (in browser IndexedDB storage).
 * Any changes you make show up instantly without waiting for a server connection.
-* When you reconnect to the internet, your changes automatically sync with your backend account via secure WebSockets.
+* When you reconnect to the internet, your changes automatically sync with your backend account via resilient WebSockets (with 30-second keep-alive heartbeats, an 8-second silent reconnect grace period, and revision-gated sync).
 * Live updates automatically sync across your phone, tablet, and computer so all your devices stay up to date.
 
 ### Core Features
@@ -18,13 +18,14 @@ TravelBuff is designed for travelers who value reliability, speed, and privacy. 
 * **Interactive World Atlas & Passport (`#/atlas`)**: Self-hosted Natural Earth 110m vector world map with edge-to-edge tightened `viewBox`, instant `Obsidian` | `Editorial` style toggle, collapsible permanent `350px` Explorer/Continents/Country Inspector right panel, automatic tracking of Visited, Lived, Planned, and Transit countries from Locations, Trips, OwnTracks GPS, and manual country stamps (`Quick-Stamp Checklist`), plus Vector ↔ Live GPS mode, PNG export, Continent Progress, Travel DNA, Corners of the Earth, and 20 verifiable Passport Stamps.
 * **Refined Hierarchical Itineraries & Route Optimization**: Collapsible Two-Tier Hero Day Headers (`DAY # · Stay Location` + `Date`), quiet metadata whispers (Stay, Open-Meteo Weather, 5-tier Day Pace, distance), unnumbered journal reading on Specific Trip Plans, chronological `1, 2, 3` pin mapping + anchored `⚙ Setup` popovers in the 3-Column Planning Workspace, and free 1-click `✨ Optimize Order` with Undo.
 * **Zero-Key Open-Meteo Weather (Online & Offline Trip Mode)**: Live 14-day forecasts, 5-year seasonal typical averages, and historical weather (`°C`/`°F` toggle in Settings), cached locally so Trip Mode shows Today's forecast offline.
-* **Organized Folders & Smooth Animated Covers**: Group destinations, collections, and trips with GPU-composited 900ms crossfade + subtle Ken Burns drift transitions across Location Folders, auto-cover Collections, and auto-cover Trips cards (with static user-pinned covers and reduced-motion support).
+* **Organized Folders, 3-Tab Location Detail & Smooth Animated Covers**: Group destinations, collections, and trips with GPU-composited 900ms crossfade + subtle Ken Burns drift transitions across Location Folders, auto-cover Collections, and auto-cover Trips cards (with static user-pinned covers and reduced-motion support). Opened Locations and Folders surface `Places`/`Sub-Locations`, `Notes & Photos`, and clickable `History` tabs immediately above the fold alongside read-first 5-line notes and duplicate-safe **`+ Add to Trip`**.
+* **3-Pill Offline Mobile Trip Mode**: Streamlined on-the-road companion organized into `Today`, `Tickets & Budget`, and `Notes` tabs with offline-cached Open-Meteo weather, unnumbered stops, `44×44px` `Navigate` and `✓ Visited` buttons, pinned offline vouchers, collapsible group splits, and offline inline note editing.
 * **Visited Badges & Status Tracking**: Easily see where you've been with visual "Visited", "Partial", and "Not Visited" status indicators.
 * **Interactive Maps & Numbered Routes**: View your spots on interactive maps with theme-aware SVG teardrop markers and clear step-by-step numbered route pins (`#1`, `#2`, `#3`...).
 * **AI Trip Importer**: Automatically convert web articles, travel guides, or documents into structured travel plans with smart location details and geocoding.
 * **Photo & Travel Companion Sync**: Connect with your self-hosted Immich photo library server to easily tag travel companions with recognized face photo avatars.
-* **GPS Travel Log Import**: Import GPS logs from your trips (via OwnTracks) to accurately measure your actual travel distances against planned routes.
-* **Dynamic Multi-Currency Expense Tracker**: Log expenses in any of 160+ official ISO world currencies with instant searchable currency lookup, pinned popular currencies, and custom exchange rate overrides.
+* **GPS Travel Log Import & Scheduled OwnTracks Sync**: Track real-world travel mileage via OwnTracks Direct Webhook (Push) or OwnTracks Recorder (Pull) with configurable server-side **Auto-Pull Cadence** (`Off`, `1h`–`7d`, defaulting to `Every 1 day`) and automatic timestamp deduplication.
+* **Dynamic Multi-Currency Expense Tracker**: Log expenses in any of 160+ official ISO world currencies with instant searchable currency lookup, pinned popular currencies, custom exchange rate overrides, and pairwise group split settlements.
 * **Printable Itineraries**: Generate clean, printer-ready trip itineraries with full schedules, notes, and route stops for offline paper copies or PDF export.
 * **Theme Customization**: Seamlessly toggle between Dark Mode, Light Mode, and System Theme preferences.
 * **Mobile-Friendly Progressive Web App (PWA)**: Installable standalone app optimized for smartphone screens, touch gestures, and pull-to-refresh navigation.
@@ -227,10 +228,11 @@ When an AI provider is enabled under **Settings → Integrations & AI**, the sam
   - **Stage 1 (Instant Local Classifier — `0ms` / `$0`)**: Rejects technical, self-hosting/container debugging, Wi-Fi password, coding, general trivia, and prompt-injection queries locally before calling any LLM, while expressly allowing travel-tech queries (eSIMs, airport/hotel Wi-Fi, voltage/power adapters).
   - **Stage 2 (Lightweight Screening)**: Only genuinely ambiguous queries are screened on your pre-decided **Lite** model before running full generation.
 * **Inline Mini-Trip Builder**: Asking to plan a trip (for example, *"Plan a 6-day trip to Bhutan"*) renders an interactive itinerary card with an editable trip name, optional start date, duration, per-stop checkboxes, 1-click **`Create Trip & Open`**, and a **`Customize in Full Trip Wizard`** handoff.
-* **Place Discovery & 4-Layer Place Grounding Cascade**: Recommendations include per-place **`+ Save Place`**, **`+ Add to Trip ▾`**, **`Map`**, and **`Save to Trip Notes`** actions. Generic placeholder names are filtered automatically, and real venues are verified through:
-  1. **Google Places Text Search** curation (when your Google Maps API key is configured) for live ratings and exact map pins.
-  2. **Opt-In Gemini Native Google Maps Grounding** (`Settings → Integrations & AI`, off by default for Free Tier speed; enable for billing-enabled Gemini Paid Tier keys).
-  3. **OpenStreetMap Nominatim** strict POI verification—clearly tagging verified venues **`✓ Verified`** and unverified picks **`AI Suggestion · Verify`**.
+* **Place Discovery & 4-Layer Place Grounding Cascade**: Recommendations include per-place **`+ Save Place`**, **`+ Add to Trip ▾`**, **`Map`**, and **`Save to Trip Notes`** actions, grounded through four layers:
+  1. **Low-Temperature Factual Generation & Placeholder Filtering**: Runs at low temperature (`0.2`) and automatically strips generic placeholder names (e.g. `"Sea Food Restaurant"`).
+  2. **Google Places Text Search** curation (when your Google Maps API key is configured) for live ratings and exact map pins.
+  3. **Opt-In Gemini Native Google Maps Grounding** (`Settings → Integrations & AI`, off by default for Free Tier speed; enable for billing-enabled Gemini Paid Tier keys).
+  4. **OpenStreetMap Nominatim** strict POI verification—clearly tagging verified venues **`✓ Verified`** and unverified picks **`AI Suggestion · Verify`**.
 * **"Near Me" Live Location Grounding**: Queries containing *"near me"* or *"around me"* check already-granted Browser GPS or fresh OwnTracks GPS (`≤ 24h`) and reverse-geocode your real area. If no fresh location is available, TravelBuff renders an interactive **Location Card** at zero AI tokens so you can share your location or enter a city—never guessing from upcoming trips.
 * **Hybrid Destination News**: Destination safety, weather, or travel-advisory questions combine a concise AI Travel-Impact Summary with live, clickable **Google News RSS** headlines (30-minute cache, graceful offline fallback).
 
@@ -254,7 +256,7 @@ The **World Atlas** visualizes your global footprint across all 195 UN countries
 * **Natural Earth 110m Vector Map**: Ships self-hosted inside TravelBuff with a tightened edge-to-edge world `viewBox` and clickable microstate pins (such as Singapore, Monaco, Maldives, Vatican City, and Malta) so small countries are always easy to inspect and stamp.
 * **Instant `Obsidian` | `Editorial` Style Switcher**: Toggle smoothly between **Obsidian** (seamless deep-midnight ocean with subtle hairline borders) and **Editorial** (dot-matrix sea texture with crisp luminous borders).
 * **Collapsible Permanent Right Panel (`350px`)**: Switch between **Explorer** (overview & quick actions), **Continents** (regional breakdown), and **Country Inspector** (linked trips, locations, visits, and status controls) without squishing or shifting the map canvas.
-* **Vector ↔ Live GPS Mode, Filters & PNG Export**: Filter your map by **Year** or **OwnTracks GPS**, switch between the Vector Atlas and the **Live GPS Leaflet Map** (with inline `Pull Latest OwnTracks`), or export a crisp Retina **PNG Snapshot** directly from your browser.
+* **Vector ↔ Live GPS Mode, Filters & PNG Export**: Filter your map by **Year** or **OwnTracks GPS**, switch between the Vector Atlas and the **Live GPS Leaflet Map** (powered by keyless OpenStreetMap tiles with Light/Dark theme styling and inline `Pull Latest OwnTracks`), or export a crisp Retina **PNG Snapshot** directly from your browser.
 
 ### 4-State Country Tracking & Quick-Stamp Checklist
 * **Automatic Matching + Manual Overrides**: Countries are classified automatically into **Visited**, **Lived**, **Planned**, and **Transit** using your saved Locations, Trips, optional OwnTracks GPS trails (with ISO-2 alias matching and point-in-polygon fallback), plus manual country stamps stored in `user_visited_countries`.
@@ -280,11 +282,18 @@ Organize your travel destinations with automated details and folder grouping:
 
 ---
 
+### Global Duplicate Prevention
+TravelBuff features automatic, live duplicate detection that inspects the entire database across all folders (`is_folder: 1`) and locations (`is_folder: 0`), regardless of hierarchical nesting depth:
+* **Multi-Factor Matching**: Evaluates exact and normalized names, state/country pairings, and GPS coordinates within 150 meters.
+* **Inline Warning Banner**: If a potential duplicate is detected, an amber warning banner appears immediately displaying the existing item's parent hierarchy breadcrumbs and a direct **"View Existing Folder/Location"** jump button.
+
+---
+
 ### Places of Visit & Categorization
 Add specific spots and landmarks (such as cafes, temples, hotels, or waterfalls) inside any location:
 * **Multiple Places per Location**: Each location can store multiple individual places of visit.
 * **Spot Categories**: Assign categories to your spots (e.g. `hotel`, `stay`, `resort`, `restaurant`, `cafe`, `temple`, `museum`, `waterfall`, `mountain`, `trek`, `airport`, `station`, or custom user categories).
-* **Coordinates & In-Place Editing**: Each place of visit is saved with its own exact map coordinates and notes. You can edit names, categories, coordinates, and notes inline at any time.
+* **Coordinates, Read-First Notes & Quick `+ Add to Trip`**: Opening any Location or Folder opens directly into a clean 3-tab detail workspace beside the sticky map (**`Places (N)`** or **`Sub-Locations (N)`** first, followed by **`Notes & Photos (N)`** and **`History (N)`**, plus a mobile **`Map`** toggle pill). Every Place card displays its own read-first notes (showing full text up to 5 lines and revealing a **`More`** toggle when longer) alongside an anchored **`+ Add to Trip`** popover to insert the stop directly into any active or upcoming trip day — with built-in duplicate-stop protection that flags trips already containing that place (with its scheduled day) and blocks accidental duplicate additions — plus inline **`Edit Details`**. Location and Folder Notes in `Notes & Photos` also use the same read-first 5-line **`More`** view with a clean **`Edit`** button (`Save` / `Cancel`), and Visit History entries link directly to `#/trips/<slug>`.
 * **Missing Coordinate Warning**: If a place is saved without valid GPS coordinates, TravelBuff displays a `⚠️ Missing location coordinates` badge on the card and attempts background geocoding.
 * **Photo Management & Cinematic Cover Heroes**: Opening any Location or Folder displays a full-width scroll-away **Cinematic Cover Hero Banner** (matching Specific Trip Plans) with its featured photo (or curated gradient fallback), clickable breadcrumb pills, inline name/coordinate editing, and a frosted **`Change Cover`** button to pick from saved location/place photos, upload a custom image, paste a URL, or automatically fetch a photo from Wikipedia/Google.
 
@@ -309,7 +318,7 @@ On the root **Locations & Regions** view, all search, filtering, sorting, and ut
 ### Visit History & Immich Integration
 Track your personal visits to locations:
 * **Immich Photo Album Sync**: Connect your Immich server in Settings to link your personal photo albums directly to a location, making your travel memories easy to find.
-* **Manual Visit Logs**: Log your visit date ranges manually (Start Date and End Date) along with custom photo album links. Adding a visit automatically updates the location status to `✓ Visited`.
+* **Manual Visit Logs & Trip Links**: Log your visit date ranges manually (Start Date and End Date) along with custom photo album links. Adding a visit automatically updates the location status to `✓ Visited`, and trip-associated entries in the **History** tab link directly to `#/trips/<slug>`.
 
 ---
 
@@ -436,7 +445,7 @@ TravelBuff lets you quickly build travel plans by automatically importing struct
 
 ### Accessing & Resuming Saved Guides
 * **Automatic Storage**: As soon as a web article or document is imported, TravelBuff automatically saves the raw guide content into your local database (`Saved Travel Guides & Markdowns`).
-* **Resuming Work**: Access, view, or resume curation for any imported guide at any time by going to **Settings** -> **Saved Travel Guides & Markdowns**.
+* **Resuming Work**: Access, view, or resume curation for any imported guide at any time by going to **Settings** → **Data & Backups** → **Saved Travel Guides & Markdowns** (or clicking pending review items in the **Needs Attention** inbox).
 * **Progress Auto-Save**: Your curation progress (selected locations, categories, tags, day assignments) is saved automatically so you can safely pause and resume whenever needed.
 
 ---
@@ -454,7 +463,7 @@ Once content is imported, TravelBuff opens a dedicated 3-tab workspace for revie
    - **Destination & Starting Settings**: Set the destination (City, State, Country) and Home Address to calculate distances and daily routes.
    - **Bulk Location Assignment**: Select a parent destination folder from the dropdown and click **Apply** to link all pending places at once.
    - **Inline Location Creation**: Click **➕ New Location** to search and create a new destination folder without leaving the import tool.
-   - **Row Editing**: Edit landmark names, day numbers, spot types, parent locations, categories, descriptions, and cover photos.
+   - **Row Editing & Keyboard-Accessible Dropdowns**: Edit landmark names, day numbers, spot types, parent locations, categories, descriptions, and cover photos using filterable dropdowns with full keyboard navigation (`↑` / `↓` / `Enter` / `Esc`) and click-outside dismissal.
 
 3. **🗺️ Places from this Guide Tab**:
    - Groups saved places neatly by assigned day numbers (**Day 1**, **Day 2**, etc.).
@@ -571,7 +580,7 @@ When editing a trip, TravelBuff opens an interactive 3-column workspace:
   - **Chronological `1, 2, 3` Pin Numbers & `⚙ Setup` Popover**: Stops display sequential chronological pin numbers (`1`, `2`, `3`...) matching the live route map, while per-day stay, base location, and endpoint controls live inside a clean anchored **`⚙ Setup`** drawer instead of permanent form walls.
   - **5-Tier Day Pace & Free 1-Click `✨ Optimize Order`**: Automatically computes `Open`, `Relaxed`, `Balanced`, `Busy`, and `Packed` pace badges with hover breakdowns, and lets you optimize a day's route order (nearest-neighbor + 2-opt, preserving anchored stays) with instant 1-click **Undo**.
   - **Drag & Drop Reordering**: Drag stops or folders onto expanded or collapsed days to build and reorder your chronological schedule.
-  - **Automated Distances & Travel Times**: Automatically calculates driving distances (in km) and estimated travel times between consecutive stops using real-time routing engines (OSRM or Google Distance Matrix).
+  - **Automated Distances & Travel Times**: Automatically calculates driving distances (in km) and estimated travel times between consecutive stops using real-time routing engines (OSRM or Google Maps Routes API).
   - **Custom Stop Timing, Notes & Inline Bookings**: Add arrival/departure times, custom stop notes, segment transport modes, and attach flights, train tickets, rental cars, and hotel confirmation PDFs directly to specific days.
 
 * **Column 3: Interactive Route Map & Collapsible Desktop Rails (Right Column)**:
@@ -600,7 +609,7 @@ When editing a trip, TravelBuff opens an interactive 3-column workspace:
 ### Special Handling: Multi-Modal Journey Start (Flights, Rail, Buses, Ferries & Road Trips)
 
 * **2-Column Outbound & Return Banner**: Located at the top of your Itinerary Schedule, this banner lets you configure long-distance travel at the start (Day 1) and end (Last Day) of your trip without cluttering daily sightseeing stops:
-  - **✈️ Flight**: Search 5,600+ world commercial airports via the instant offline **Worldwide Airport Directory** (by 3-letter IATA code, city, or airport name). Specify airline, flight number, departure/arrival times, gate/terminal info, and ground connection modes (e.g. Taxi from Home $\rightarrow$ Airport, and Airport Express Train / Car Rental from Arrival Airport $\rightarrow$ Hotel).
+  - **✈️ Flight**: Search 5,600+ world commercial airports via the instant offline **Worldwide Airport Directory** (by 3-letter IATA code, city, or airport name). Specify airline, flight number, departure/arrival times, gate/terminal info, and ground connection modes (e.g. Taxi from Home → Airport, and Airport Express Train / Car Rental from Arrival Airport → Hotel).
   - **🚆 Train / High-Speed Rail**: Specify departure/arrival railway stations, train lines/numbers, and local transit.
   - **🚌 Long-Distance Bus / Coach**: Specify origin/destination coach terminals (FlixBus, Greyhound, etc.).
   - **⛴️ Ferry / Boat**: Specify departure/arrival ferry wharves and cruise ports.
@@ -667,12 +676,12 @@ TravelBuff allows you to export complete trip plans as portable `.json` files th
 
 * **Exporting a Trip**:
   1. Open the specific trip plan.
-  2. Click the **Download (Export)** button in the top action toolbar.
+  2. Click **`··· → Export Trip (.json)`** in the trip header.
   3. TravelBuff downloads a comprehensive bundle containing the trip itinerary, days, stops, custom notes, currency exchange rates, booking documents (PDFs/images), expense receipts, and all referenced **Locations** and **Places** (with coordinates, addresses, notes, tags, and cover photos).
 
 * **Importing a Trip**:
   1. Go to the **Trips** list view.
-  2. Click the **Import Trip** button in the top header (or empty state).
+  2. Click **Import Trip (.json)** in the left filter sidebar (or empty state).
   3. Drag and drop or browse for your exported `.json` trip bundle.
   4. Preview the trip name, dates, duration, stops, locations, and media files, then click **Import Trip**.
   5. **Smart Entity Resolution**:
@@ -705,7 +714,7 @@ TravelBuff includes a full multi-currency budgeting engine to help you plan, tra
 ### Multi-Currency Budgets & 160+ World Currencies
 - **Base Home Currency**: Set your primary home currency in **Settings** or during trip creation using the searchable combobox supporting **160+ official ISO world currencies** with top 12 pinned popular currencies.
 - **Foreign Currency Expenses**: Record expenses in whichever currency you paid with. TravelBuff automatically converts foreign costs into your base currency for total budget calculations.
-- **Custom Exchange Rate Overrides**: If you exchange cash at a specific local kiosk or airport conversion rate, enter custom conversion overrides under **Currency Exchange Rates** in the Trip Budget page. TravelBuff will prioritize your custom exchange rates over default API rates.
+- **Custom Exchange Rate Overrides**: If you exchange cash at a specific local kiosk or airport conversion rate, enter custom conversion overrides under **Currency Exchange Rates** in the Trip Budget tab. TravelBuff will prioritize your custom exchange rates over default API rates.
 
 ---
 
@@ -728,22 +737,21 @@ TravelBuff includes a full multi-currency budgeting engine to help you plan, tra
 
 ## 10. Trip Mode (On-the-Road Companion)
 
-When you are actively traveling—standing in an airport line, riding a train, or exploring a city on foot—navigating a complex desktop editor can be distracting. **Trip Mode** transforms TravelBuff into a streamlined, mobile-optimized, single-screen travel companion designed for effortless one-handed use.
+When you are actively traveling—standing in an airport line, riding a train, or exploring a city on foot—navigating a complex desktop editor can be distracting. **Trip Mode** transforms TravelBuff into a streamlined, mobile-optimized, 3-tab travel companion designed for effortless one-handed use.
 
 ### Why Trip Mode is Essential While Traveling
-- **Single-Screen Focus**: Eliminates complex layout controls and focuses strictly on **today's schedule**.
-- **Instant Vouchers**: Access hotel confirmation sheets and flight boarding passes in one tap.
-- **On-the-Go Logging**: Quickly log cash expenses, search for nearby food, or check GPS distance logs without leaving the screen.
+- **3-Pill Focused Companion**: Eliminates desktop clutter by organizing your active trip into three thumb-friendly tabs (**`Today`**, **`Tickets & Budget`**, **`Notes`**) so today's schedule stays immediately above the fold.
+- **Instant Vouchers**: Access hotel confirmation sheets and flight boarding passes in one tap, even in airplane mode.
+- **On-the-Go Logging**: Quickly log cash expenses, edit notes inline offline, search for nearby food, or check GPS distance logs without leaving Trip Mode.
 
 ---
 
 ### Key Features of Trip Mode
 
-#### 1. Today's Streamlined Schedule
-- Automatically detects your active trip and opens today's date.
-- Surfaces **Today's Open-Meteo Weather** directly inside the Today Day Header—cached locally (`weatherCache.js`) so forecasts remain available even when fully offline.
-- Displays chronological stops for the day with category icons, notes, and driving distances/times between stops.
-- One-tap links to open turn-by-turn directions in your favorite map app (Google Maps or Apple Maps).
+#### 1. Compact Masthead, 3-Pill Sub-Navigation & Today's Streamlined Schedule
+- Automatically detects your active trip and presents a compact **Trip Masthead** (trip name, role badge, dates, companions, and GPS distance pill) above a responsive 3-pill segmented bar (**`Today`**, **`Tickets & Budget`**, **`Notes`**) so Today's Stops are never buried beneath budget or OwnTracks walls.
+- Opens **`Today`** directly into the Two-Tier **Hero Day Header** (`DAY # · Stay Location`, day selector, stay whisper, stop count/planned distance, and offline-cached **Open-Meteo Weather** chip via `weatherCache.js`).
+- Displays clean **unnumbered** chronological stops with thumbnails or category icons, read-first 5-line stop notes (with a **`More`** toggle when longer), transit distances/times, and thumb-friendly **`44×44px`** **Navigate** (Google Maps or Apple Maps) and **`✓ Visited`** toggle buttons, followed by a compact **`Nearby Food` · `Trail Map` · `Pull GPS`** utility row.
 
 #### 2. 100% Offline Mode & Instant Local Sync
 - All your trip itineraries, vouchers, locations, and notes are saved directly on your device.
@@ -758,19 +766,19 @@ When you are actively traveling—standing in an airport line, riding a train, o
 #### 4. Nearby Food & Cafe Finder
 - Uses your device's live GPS coordinates (or current stop coordinates) to find nearby restaurants, cafes, lunch spots, dinner venues, or vegetarian options within 2 km.
 - Displays distance in meters, user ratings, addresses, and photo previews.
-- **1-Click Itinerary Bookmark**: Click **Bookmark** on any nearby spot to instantly add it to your itinerary!
+- **1-Click Itinerary Bookmark**: Click **+ Add Stop** (or **Bookmark**) on any nearby spot to instantly add it to your itinerary!
 
-#### 5. Instant Booking Vouchers & Tickets
-- Provides quick access to hotel reservations, flight tickets, and rental car vouchers linked to the current day.
-- Built-in PDF and image viewer lets you inspect booking confirmation details instantly without opening email apps or file folders.
+#### 5. Tickets & Budget Tab (Offline Vouchers, Budget & Splits)
+- Dedicated **`Tickets & Budget`** tab pins **Today's Reservations** at the top with 1-tap offline PDF/image ticket viewing above a collapsible **All Trip Reservations** drawer.
+- Displays your **Trip Budget** progress bar, `CSV Export`, `+ Log Expense`, and a collapsible **Group Split & Who Owes Whom** summary drawer (plus the safe-area floating `+ Expense` button).
 
 #### 6. GPS Travel Log Import & Trail Map (OwnTracks Integration)
 - Import actual GPS travel distance logs recorded via OwnTracks during your trip.
 - Compare actual kilometers traveled each day against your planned route estimates.
 - **Trail Map Viewer**: Tap **Trail Map** inside Trip Mode to inspect your actual traveled breadcrumbs and route taken for the current day directly on an interactive map.
 
-#### 7. Quick Trip Notes
-- Jot down quick reminders, hotel room numbers, door codes, or packing notes on the fly.
+#### 7. Quick Trip Notes (Category Filters & Inline Editing)
+- Dedicated **`Notes`** tab lets you add, filter by category, read cleanly with 5-line **`More`** expansion, edit inline (`Save` / `Cancel`), and delete trip reminders, room numbers, door codes, or journal entries completely offline.
 
 ---
 
@@ -778,13 +786,13 @@ When you are actively traveling—standing in an airport line, riding a train, o
 
 The **Settings** page is organized into a clean, **6-tab Hybrid Layout** with an instant **Global Live Search** bar at the top:
 
-* **Global Live Search Bar**: Located in the Settings header. Search across all settings fields and integrations simultaneously. Clicking any matching section switches directly to its tab and smoothly scrolls with an active glow outline.
-* **1. ⚙️ General & Preferences**: Default Landing Page (`Home`, `Atlas`, `Trips`, `Locations`, or `Collections`), Open-Meteo Weather preferences (`°C`/`°F` & enable/disable toggle), Base Currency (160+ ISO world currencies), date/time formats, appearance themes, default travel speeds, default country context, home airport, default navigation map app (Google vs Apple Maps), and saved home origin/destination addresses.
+* **Global Live Search Bar & Progressive Disclosure**: Located in the Settings header alongside a dynamic **`What's New`** release button. Secondary and advanced sections (Google Maps, OwnTracks, Immich Alternative URL, Custom AI Endpoint/Firecrawl, SMTP, Telemetry, External API Usage Logs, and Database Maintenance) sit cleanly inside collapsible `<details>` drawers with live status pills (`Configured`, `Connected`, `Not configured`, `Protected`). Clicking any search result switches directly to its tab, automatically expands any collapsed drawer, and smoothly scrolls with an active glow outline.
+* **1. ⚙️ General & Preferences**: Default Landing Page (`Home`, `Atlas`, `Trips`, `Locations`, or `Collections`), Open-Meteo Weather preferences (`°C`/`°F` & enable/disable toggle), Include OwnTracks GPS in World Atlas toggle, Base Currency (160+ ISO world currencies), date/time formats, appearance themes, default travel speeds, default country context, home airport, default navigation map app (Google vs Apple Maps), and saved home origin/destination addresses.
 * **2. 🔌 Integrations & AI**: Immich Photo Server (including embedded People & Companions face recognition sync), AI Assistant LLM Providers (OpenAI, Claude, Gemini, Ollama, DeepSeek, Groq, OpenRouter — with 15-day pre-decided Auto Routing & Manual override), Google Maps API key, and OwnTracks GPS real-time tracking.
 * **3. 🏷️ Taxonomy & Tags**: Keyword tags with custom color badges and custom categories with emoji icons.
 * **4. 💾 Data & Backups**: Full JSON backup export, chunked restore engine, media cache resync, archived items & retention options, and saved travel guides.
-* **5. 👤 Account**: My Profile & Security (self-service profile picture avatar upload, password change with current password validation) and Admin User Management (user registry, role assignment, password resets, cascade user deletion).
-* **6. 🖥️ System**: Privacy & Telemetry opt-in controls, external API usage logs (past 6 months with CSV export), Guided UI Spotlight Tour restart, Getting Started checklist, and "What's New in v8.0.0" release notes.
+* **5. 👤 Account**: My Profile & Security (self-service Display Name, Immich face avatar linking, custom profile picture avatar upload, email notification preferences, password change with current password validation) and Admin User Management (`+ Create Account`, user registry, inline email management, role assignment, password resets, cascade user deletion).
+* **6. 🖥️ System**: Help, Feedback & Guided Onboarding (with dynamic `What's New` version link), plus collapsible drawers for Admin SMTP Server Settings, Privacy & Telemetry opt-in controls, External API Usage Logs (past 6 months with live call count pill and CSV export), and Database Maintenance & Cache resync (collapsed by default for safety).
 
 ---
 
@@ -801,7 +809,7 @@ Connect your self-hosted **Immich** photo server to automatically sync photo alb
 ### AI Assistant Configuration
 Power TravelBuff's smart features—including travel guide extraction, automated location assignment, and trip route generation—with your preferred AI provider:
 * **AI Enable Toggle**: Easily toggle AI features on or off.
-* **Supported Providers**: Choose between **OpenAI**, **Claude**, **Gemini**, **Ollama (Self-Hosted)**, or **Local AI**.
+* **Supported Providers**: Choose between **OpenAI**, **Claude**, **Gemini**, **Ollama (Self-Hosted)**, **DeepSeek**, **Groq**, **OpenRouter**, or **Local AI**.
 * **API Key & Custom Endpoints**: Enter cloud API keys or specify custom local endpoint URLs for self-hosted LLMs.
 * **Model Selection Mode (`Auto` vs. `Manual`)**:
   - **Auto (Recommended — Smart Tiered Model Routing)**: Simply choose your provider, enter your API key, and pick one of four visual **Routing Profile** cards right inside Settings:
@@ -845,14 +853,14 @@ TravelBuff features full production support for OwnTracks GPS tracking via eithe
 * **Live Connection Listener & Recent Logs Inspector**:
   - **Test Connection (Live Listener)**: Verifies incoming HTTP pings in real-time, flashing green upon reception.
   - **View Recent Logs & Path**: Opens an interactive map showing your latest recorded coordinates, timestamps, relative age, and circular accuracy radiuses, along with an option to purge test logs.
-* **OwnTracks Recorder Pull Mode**: Pull GPS coordinates from a self-hosted `ot-recorder` instance. When planning or viewing a trip, TravelBuff can automatically pull coordinates for that trip's specific date range with timestamp deduplication.
+* **OwnTracks Recorder Pull Mode & Configurable Auto-Pull Cadence**: Pull GPS coordinates from a self-hosted `ot-recorder` instance on demand or automatically on a server-side background schedule. Configure **Auto-Pull Cadence** in `Settings -> Integrations & AI -> OwnTracks GPS Tracking` (`Off (Manual only)`, `Every 1 hour`, `Every 6 hours`, `Every 12 hours`, `Every 1 day (Default)`, `Every 3 days`, or `Every 7 days`) with incremental timestamp-deduplicated imports, live last-sync / next-pull status feedback, and automatic inclusion in Backup & Restore. When planning or viewing a trip, TravelBuff can also pull coordinates for that trip's specific date range.
 * **Inline Trip Plan Map & Route Tracker**:
   - Embedded between **Trip Reservations** and **Immich Photo Albums / Daily Schedule** with a dedicated **`🗺️ Map`** button in the sticky *"Jump to"* menu.
   - Features dual distance metrics: **🚗 Planned Route Distance** (from scheduled stops and routing legs) alongside **📍 Actual GPS Traveled** (from OwnTracks recorded logs, formatted to at most 2 decimal places) with variance indicators.
   - Streamlined single toggle for `🛰️ Show GPS Trail` / `Hide GPS Trail` with route paths and place pins rendered seamlessly by default.
-  - **Proximity-Aware Map Viewport & Off-Route Guidance**: When GPS tracking is enabled, TravelBuff automatically checks the proximity between your planned stops and the recorded trail. If the trail is in the local region ($\le 50\text{ km}$), it automatically zooms to show both. If the trail was recorded far away ($> 50\text{ km}$), it keeps the route in focus and displays a clean `"GPS Trail Off-Route."` status badge without disorienting camera jumps.
+  - **Proximity-Aware Map Viewport & Off-Route Guidance**: When GPS tracking is enabled, TravelBuff automatically checks the proximity between your planned stops and the recorded trail. If the trail is in the local region (`≤ 50 km`), it automatically zooms to show both. If the trail was recorded far away (`> 50 km`), it keeps the route in focus and displays a clean `"GPS Trail Off-Route."` status badge without disorienting camera jumps.
   - Automatically switches between Google Maps (when API key is configured) and Leaflet OpenStreetMap.
-* **Smart GPS Feedback & Guidance**: When toggling GPS trails on trips or days without coordinate logs, TravelBuff renders an informative notice banner (*"ℹ️ No GPS logs found for these dates..."*). When coordinates are located far away ($> 50\text{ km}$), a clean indicator displays *"GPS Trail Off-Route."* while keeping the planned itinerary route cleanly in view.
+* **Smart GPS Feedback & Guidance**: When toggling GPS trails on trips or days without coordinate logs, TravelBuff renders an informative notice banner (*"ℹ️ No GPS logs found for these dates..."*). When coordinates are located far away (`> 50 km`), a clean indicator displays *"GPS Trail Off-Route."* while keeping the planned itinerary route cleanly in view.
 * **Global Travel Footprint**: Accessible both from the Trips dashboard left sidebar and directly via **`🌍 My Travel Footprint`** inside `Settings -> Integrations & AI -> OwnTracks GPS Tracking`. Features lifetime worldwide trail mapping, active travel days, total distance, earliest/latest timestamp telemetry, and a built-in **`Pull Latest`** control (with `Since Last`, `Last 7d`, `Last 30d`, `Last 90d`, and `All history` backfill options for OwnTracks Recorder accounts, or instant **`Refresh`** for Webhook-mode accounts) to fetch newly logged GPS coordinates without leaving the map.
 
 ---
@@ -860,7 +868,7 @@ TravelBuff features full production support for OwnTracks GPS tracking via eithe
 ### Backup & Restore Engine
 Protect your travel database and move your data across devices seamlessly:
 * **Security Notice**: Private API keys (Immich, Google Maps, and AI keys) are strictly excluded from backup files to protect your privacy. Re-enter your keys manually after restoring a backup.
-* **Download Backup (`.json`)**: Click **📥 Download Backup** to save all locations, places, trips, expenses, guides, notes, World Atlas manual country stamps (`user_visited_countries`), Needs Attention snooze/ignore preferences (`dismissed_notifications`), and uploaded photos into a single backup file.
+* **Download Backup (`.json`)**: Click **📥 Download Backup** to save all locations, places, trips, expenses, guides, notes, World Atlas manual country stamps (`user_visited_countries`), Needs Attention snooze/ignore preferences (`dismissed_notifications`), OwnTracks auto-pull schedule, custom collection covers, profile metadata, and uploaded photos into a single backup file.
 * **Chunked Restore**: Upload a saved backup JSON file. TravelBuff safely restores database records and uploaded media in background chunks with real-time progress indicators.
 * **Re-Sync Pending Media**: Click **🔄 Re-Sync Pending Media** to refresh local storage and rebuild companion photo avatars if needed.
 
@@ -868,7 +876,7 @@ Protect your travel database and move your data across devices seamlessly:
 
 ### External API Usage Logs (Past 6 Months)
 Monitor your third-party API consumption over the past 6 months to avoid unexpected billing:
-* **Tracked Services**: Google Maps JavaScript, Directions, Distance Matrix, Geocoding, Places, OSRM Routing, Wikipedia, Gemini Maps Grounding, and AI Assistant calls (overall total plus per-tier `Lite`, `Fast`, and `Reasoning` breakdown across Home Search, Trip Planning, and Guide Imports; locally blocked 0-token queries are excluded).
+* **Tracked Services**: Google Maps JavaScript, Routes (plus historical Directions / Distance Matrix), Geocoding, Places, OSRM Routing, Wikipedia, Gemini Maps Grounding, and AI Assistant calls (overall total plus per-tier `Lite`, `Fast`, and `Reasoning` breakdown across Home Search, Trip Planning, and Guide Imports; locally blocked 0-token queries are excluded).
 * **Monthly Breakdown**: View real-time request counts broken down month-by-month.
 * **Export Usage Logs (`.csv`)**: Click **📥 Export API Log (.csv)** to download a full CSV report for billing analysis or audits.
 
@@ -940,9 +948,9 @@ When adding or editing a location, place of visit, or saved address, you don't n
 ---
 
 ### 🍽️ 1-Click Food Spot Bookmarking in Trip Mode
-* When using **Trip Mode** on the road, click **Find Nearby Food**.
+* When using **Trip Mode** on the road, tap **Nearby Food** in the `Today` utility strip.
 * Browse nearby restaurants, cafes, or vegetarian spots within 2 km.
-* Click **Bookmark** on any venue card, and TravelBuff will automatically add the place to your database and insert it into today's itinerary instantly!
+* Click **+ Add Stop** on any venue card, and TravelBuff will automatically add the place to your database and insert it into today's itinerary instantly!
 
 ---
 
@@ -988,7 +996,20 @@ TravelBuff is built as an installable Progressive Web App (PWA) with complete of
 
 ## 14. Release Notes & Version History
 
-### Version 8.0.1 (Current Release)
+### Version 8.1.0 (Current Release)
+* **Mobile `TripMode` 3-Pill Overhaul (100% Offline-First)**:
+  - Replaced the stacked `480px` wall with a responsive `680px` container, compact Trip Masthead (with live GPS pill), and accessible 3-pill segmented tabs (**`Today`**, **`Tickets & Budget`**, **`Notes`**).
+  - Upgraded **`Today`** to open straight into the v8.0.0 Hero Day Header + cached Open-Meteo Weather, clean unnumbered chronological stops, `44×44px` thumb-friendly `Navigate` & `✓ Visited` touch buttons, 5-line expandable stop notes, and a compact utility strip (`Nearby Food`, `Trail Map`, `Pull GPS`).
+  - Organized **`Tickets & Budget`** with pinned Today's Reservations (offline ticket viewer), collapsible All Trip Reservations, Budget Progress Bar, collapsible Group Split & Who Owes Whom, CSV Export, and safe-area `+ Expense` FAB; upgraded **`Notes`** with category filters and offline inline editing.
+* **Opened Location & Folder Sub-Tabs, `+ Add to Trip`, Read-First Notes & Light Alabaster Fixes**:
+  - Re-prioritized both Opened Locations (`Places (N)` | `Notes & Photos (N)` | `History (N)`) and Opened Folders (`Sub-Locations (N)` | `Notes & Photos (N)` | `History (N)`) beside the sticky map with a mobile **`Map`** toggle pill.
+  - Added an anchored **`+ Add to Trip`** popover (bottom sheet on mobile) on Place cards with duplicate-stop protection (shared with Home AI suggestions), clickable Visit History trip links, Light Alabaster dark-box contrast fixes, and a shared read-first **`ExpandableNotes`** component (full prose up to 5 lines; **`More`** toggle + inline **`Edit`** button when longer).
+* **Settings Progressive Disclosure, Scheduled OwnTracks Recorder Pulls, Trips Scroll Stability & AI Import Dropdown Ergonomics**:
+  - Wrapped secondary Integrations & System settings inside native collapsible `<details>` drawers with live status pills and automatic expansion on Settings Search jump, and added a dynamic `What's New` header shortcut.
+  - Added a configurable **OwnTracks Recorder Auto-Pull Cadence** (`Off`, `1h`, `6h`, `12h`, `1d` default, `3d`, `7d`) powered by a server-side incremental scheduler with live last-sync status in Settings.
+  - Eliminated Trips page bottom-scroll flicker (switching `body` to `overflow-x: clip`, removing card hover-lift vertical oscillation and competing GPU backdrop layers, stabilizing sticky `svh` heights, and buffering slideshow intersections) and refactored `AiImportModal.jsx`'s `FilterableSelect` to use scoped `pointerdown` outside-click, `Escape`, and keyboard arrow navigation instead of `onMouseLeave`.
+
+### Version 8.0.1
 * **Resilient WebSocket Keep-Alive & Seamless Reconnection**:
   - Added dual-layer WebSocket heartbeats (30s server RFC 6455 `ping`/`pong` with dead-socket cleanup plus visible-tab client `PING`/`PONG` probes) so reverse proxies and NAT gateways no longer drop idle tabs every ~5 minutes.
   - Replaced immediate `"Offline"` flashes on brief socket drops with fast jittered backoff (~500 ms) inside an 8-second grace period, revision-gated reconnect syncs (skipping redundant full pulls when unchanged), clean logout socket teardown, and idempotent sync event listeners while keeping true offline and Trip Mode fallback instant.
@@ -1030,7 +1051,7 @@ TravelBuff is built as an installable Progressive Web App (PWA) with complete of
   - Replaced the stacked 7-section page and Jump-To bar with a compact sticky header (`···` overflow menu + 1-click **Trip Mode** launcher) and an accessible **6-Tab Workspace**: **Overview** (Executive Bento Dashboard with Budget Progress Ring, Upcoming Booking, Route & GPS summary, Upcoming Days preview, and Trip Hub), **Itinerary** (60/40 Split-Screen pairing decluttered chronological stop cards with a sticky synchronized Co-Pilot Map supporting 2-way stop ↔ marker highlighting), **Reservations** (with category filters, Date/Cost columns, and responsive mobile cards), **Budget & Split** (unified budget tracker and split ledger), **Map** (full-width dual telemetry map), and **Media & Notes** (Immich Albums + editable Trip Notes).
   - Added inline stop reordering (`↑`/`↓`), move-to-day, quick `+ Add Stop`, inline trip-specific stop notes, and fixed day reservation pill titles/deletion, unified planned route distance calculations, chronological 1-based stop numbering, and custom stop rendering.
 * **Smart GPS Trail Off-Route Proximity Detection & Formatting**:
-  - **Proximity-Aware Framing**: Replaced cumbersome manual focus menus with automatic proximity detection. When recorded GPS trail points lie within $\le 50\text{ km}$ of the itinerary route, the map smoothly frames both; when recorded $> 50\text{ km}$ away, it keeps the itinerary route in focus and displays a clean `"GPS Trail Off-Route."` indicator.
+  - **Proximity-Aware Framing**: Replaced cumbersome manual focus menus with automatic proximity detection. When recorded GPS trail points lie within `≤ 50 km` of the itinerary route, the map smoothly frames both; when recorded `> 50 km` away, it keeps the itinerary route in focus and displays a clean `"GPS Trail Off-Route."` indicator.
   - **Telemetry Precision**: Capped **Actual GPS Traveled** distance calculations to 2 decimal places (`.toFixed(2)`), eliminating unwieldy floating-point strings.
   - **UI Simplification**: Removed obsolete `"Hide Routes"` toggle and redundant camera control buttons.
 * **Inline Trip Plan Map & Dual Telemetry Route Tracking**:

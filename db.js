@@ -92,6 +92,9 @@ export async function initDatabase() {
       owntracks_recorder_auth_type TEXT DEFAULT 'none',
       owntracks_recorder_username TEXT,
       owntracks_recorder_password TEXT,
+      owntracks_recorder_pull_cadence TEXT DEFAULT '1d',
+      owntracks_recorder_last_auto_sync TEXT,
+      owntracks_recorder_last_sync_status TEXT,
       owntracks_base_url TEXT,
       date_format TEXT DEFAULT 'YYYY-MM-DD',
       time_format TEXT DEFAULT '24h',
@@ -444,6 +447,9 @@ export async function initDatabase() {
   await db.run("ALTER TABLE user_configs ADD COLUMN owntracks_recorder_auth_type TEXT DEFAULT 'none'").catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_username TEXT').catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_password TEXT').catch(() => {});
+  await db.run("ALTER TABLE user_configs ADD COLUMN owntracks_recorder_pull_cadence TEXT DEFAULT '1d'").catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_last_auto_sync TEXT').catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_recorder_last_sync_status TEXT').catch(() => {});
   await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_base_url TEXT').catch(() => {});
   await db.run("ALTER TABLE user_configs ADD COLUMN date_format TEXT DEFAULT 'YYYY-MM-DD'").catch(() => {});
   await db.run("ALTER TABLE user_configs ADD COLUMN time_format TEXT DEFAULT '24h'").catch(() => {});

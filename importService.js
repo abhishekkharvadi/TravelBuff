@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import https from 'https';
 import http from 'http';
-import * as cheerio from 'cheerio';
+import { parse as parseHtml } from 'parse5';
 import axios from 'axios';
 
 import { chromium } from 'playwright';
@@ -97,31 +97,57 @@ function fetchMarkdownJina(url) {
   });
 }
 
-// HTML string to Markdown parsing helper using Cheerio
+const SKIP_HTML_TAGS = new Set(['script', 'style', 'iframe', 'noscript']);
+const HEADING_LEVELS = { h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 };
+
+function extractNodeText(node) {
+  if (!node) return '';
+  if (node.nodeName === '#text') return node.value || '';
+  if (SKIP_HTML_TAGS.has(node.nodeName)) return '';
+  if (!Array.isArray(node.childNodes)) return '';
+  let out = '';
+  for (const child of node.childNodes) {
+    out += extractNodeText(child);
+  }
+  return out;
+}
+
+// HTML string to Markdown parsing helper using WHATWG-compliant parse5
 function parseHtmlToMarkdown(html) {
-  const $ = cheerio.load(html);
-  $('script, style, iframe, noscript').remove();
-  
+  const document = parseHtml(String(html || ''));
   let markdown = '';
-  const elements = $('h1, h2, h3, h4, h5, h6, p, img');
-  
-  elements.each((_, el) => {
-    const tagName = el.tagName.toLowerCase();
-    const text = $(el).text().trim();
-    
-    if (tagName.startsWith('h') && text) {
-      const level = tagName[1];
-      markdown += `\n${'#'.repeat(level)} ${text}\n`;
-    } else if (tagName === 'p' && text) {
-      markdown += `\n${text}\n`;
+
+  const walk = (node) => {
+    if (!node) return;
+    const tagName = typeof node.nodeName === 'string' ? node.nodeName.toLowerCase() : '';
+    if (SKIP_HTML_TAGS.has(tagName)) return;
+
+    if (HEADING_LEVELS[tagName]) {
+      const text = extractNodeText(node).trim();
+      if (text) {
+        markdown += `\n${'#'.repeat(HEADING_LEVELS[tagName])} ${text}\n`;
+      }
+    } else if (tagName === 'p') {
+      const text = extractNodeText(node).trim();
+      if (text) {
+        markdown += `\n${text}\n`;
+      }
     } else if (tagName === 'img') {
-      const src = $(el).attr('src');
+      const srcAttr = Array.isArray(node.attrs) ? node.attrs.find((a) => a.name === 'src') : null;
+      const src = srcAttr?.value;
       if (src && src.startsWith('http')) {
         markdown += `\n![](${src})\n`;
       }
     }
-  });
-  
+
+    if (Array.isArray(node.childNodes)) {
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(document);
   return markdown;
 }
 
