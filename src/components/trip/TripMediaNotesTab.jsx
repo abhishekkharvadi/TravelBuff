@@ -7,6 +7,10 @@ import {
   Plus,
   Trash2
 } from 'lucide-react';
+import ChecklistRenderer, { ChecklistTemplatePicker } from '../common/ChecklistRenderer.jsx';
+import ExpandableNotes from '../common/ExpandableNotes.jsx';
+import { hasChecklistItems, sortNotesChecklistsFirst } from '../../utils/checklistUtils.js';
+import { formatNoteDateBadge, resolveNoteMatchedDays } from '../../utils/noteDateUtils.js';
 
 /**
  * Tab 6: Media & Notes (Immich Photo Albums + Trip Notes & Travel Journal with Edit Note).
@@ -16,6 +20,7 @@ export default function TripMediaNotesTab({
   tripImmichAlbums = [],
   locations = [],
   notesList = [],
+  itineraryDays = [],
   isReadOnlyTrip = false,
   printOptNotes = true,
   onOpenLinkAlbum,
@@ -23,13 +28,35 @@ export default function TripMediaNotesTab({
   onUnlinkAlbum,
   onOpenAddNote,
   onStartEditNote,
-  onDeleteNote
+  onDeleteNote,
+  onQuickCreateChecklist,
+  onAppendToChecklist,
+  onUpdateNoteContent
 }) {
   const [noteCategoryFilter, setNoteCategoryFilter] = useState('All');
+  const [checklistFeedback, setChecklistFeedback] = useState('');
 
   const currentNotes = useMemo(() => {
-    return (notesList || []).filter(n => selectedTrip && String(n.trip_id) === String(selectedTrip.id));
+    const tripScoped = (notesList || []).filter(n => selectedTrip && String(n.trip_id) === String(selectedTrip.id));
+    return sortNotesChecklistsFirst(tripScoped);
   }, [notesList, selectedTrip]);
+
+  const existingChecklists = useMemo(() => {
+    return currentNotes.filter(n => hasChecklistItems(n.content));
+  }, [currentNotes]);
+
+  const handleAppendChecklist = async (targetNote, result) => {
+    if (!onAppendToChecklist) return;
+    await onAppendToChecklist(targetNote, result);
+    const label = targetNote?.title || 'Packing Checklist';
+    const msg = result.addedCount > 0
+      ? `Added ${result.addedCount} item${result.addedCount === 1 ? '' : 's'} to "${label}"${result.skippedCount > 0 ? ` (${result.skippedCount} duplicate${result.skippedCount === 1 ? '' : 's'} skipped)` : ''}`
+      : `All items from "${result.templateTitle || 'template'}" are already in "${label}"`;
+    setChecklistFeedback(msg);
+    setTimeout(() => {
+      setChecklistFeedback((prev) => (prev === msg ? '' : prev));
+    }, 4000);
+  };
 
   const noteCategories = useMemo(() => {
     const cats = Array.from(new Set(currentNotes.map(n => n.category || 'General')));
@@ -40,6 +67,89 @@ export default function TripMediaNotesTab({
     if (noteCategoryFilter === 'All') return currentNotes;
     return currentNotes.filter(n => (n.category || 'General') === noteCategoryFilter);
   }, [currentNotes, noteCategoryFilter]);
+
+  const filteredChecklists = useMemo(() => {
+    return filteredNotes.filter(n => hasChecklistItems(n.content));
+  }, [filteredNotes]);
+
+  const filteredRegularNotes = useMemo(() => {
+    return filteredNotes.filter(n => !hasChecklistItems(n.content));
+  }, [filteredNotes]);
+
+  const renderNoteCard = (note, isChecklistCard) => {
+    const badge = formatNoteDateBadge(resolveNoteMatchedDays(note, itineraryDays));
+    return (
+      <article
+        key={note.id}
+        className={`tb-trip-note-card${isChecklistCard ? ' is-checklist' : ''}`}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+          <strong style={{ fontSize: '0.92rem', color: 'var(--text-primary)' }}>
+            {note.title || 'Trip Note'}
+          </strong>
+          {!isReadOnlyTrip && (
+            <div className="no-print" style={{ display: 'inline-flex', gap: '4px', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="photo-action-btn"
+                onClick={() => onStartEditNote(note)}
+                title="Edit Note"
+                aria-label={`Edit note ${note.title || 'Trip Note'}`}
+              >
+                <Edit size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="photo-action-btn"
+                onClick={() => onDeleteNote(note.id)}
+                title="Delete Note"
+                aria-label={`Delete note ${note.title || 'Trip Note'}`}
+              >
+                <Trash2 size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="tb-note-card-badges">
+          <span style={{
+            fontSize: '0.68rem',
+            backgroundColor: 'rgba(139, 92, 246, 0.14)',
+            color: 'var(--accent-primary)',
+            padding: '2px 7px',
+            borderRadius: '999px',
+            textTransform: 'uppercase',
+            fontWeight: 700
+          }}>
+            {note.category || 'General'}
+          </span>
+          {badge && (
+            <span
+              className={`tb-note-date-badge ${badge.source === 'explicit' ? 'is-explicit' : 'is-auto'}`}
+              title={badge.source === 'explicit' ? 'Pinned to this trip day (shown in Trip Mode Today)' : 'Auto-detected from note text (shown in Trip Mode Today)'}
+            >
+              {badge.source === 'explicit' ? '📅' : '✨'} {badge.label}
+            </span>
+          )}
+        </div>
+        {isChecklistCard ? (
+          <ChecklistRenderer
+            note={note}
+            content={note.content}
+            readOnly={isReadOnlyTrip}
+            layout="grid"
+            onChangeContent={(nextContent) => onUpdateNoteContent?.(note, nextContent)}
+          />
+        ) : (
+          <ExpandableNotes
+            value={note.content}
+            maxLines={5}
+            surface="inline"
+            ariaContext={note.title || 'trip note'}
+          />
+        )}
+      </article>
+    );
+  };
 
   return (
     <div className="trip-tab-panel-inner" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -313,16 +423,32 @@ export default function TripMediaNotesTab({
           </div>
 
           {!isReadOnlyTrip && (
-            <button
-              type="button"
-              className="btn btn-primary no-print"
-              style={{ width: 'auto', padding: '6px 13px', fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              onClick={onOpenAddNote}
-            >
-              <Plus size={14} aria-hidden="true" /> Add Note
-            </button>
+            <div className="no-print" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {onQuickCreateChecklist && (
+                <ChecklistTemplatePicker
+                  buttonLabel="Packing Checklist"
+                  existingChecklists={existingChecklists}
+                  onCreateFromTemplate={onQuickCreateChecklist}
+                  onAppendToChecklist={onAppendToChecklist ? handleAppendChecklist : undefined}
+                />
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ width: 'auto', padding: '6px 13px', fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                onClick={onOpenAddNote}
+              >
+                <Plus size={14} aria-hidden="true" /> Add Note
+              </button>
+            </div>
           )}
         </div>
+
+        {checklistFeedback && (
+          <div className="tb-checklist-merge-toast no-print" role="status" aria-live="polite">
+            {checklistFeedback}
+          </div>
+        )}
 
         {filteredNotes.length === 0 ? (
           <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', fontStyle: 'italic', margin: 0 }}>
@@ -331,64 +457,17 @@ export default function TripMediaNotesTab({
               : 'No notes added yet. Click "+ Add Note" to jot down flight details, hotel instructions, packing reminders, or daily reflections!'}
           </p>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
-            {filteredNotes.map(note => (
-              <article
-                key={note.id}
-                style={{
-                  background: 'var(--bg-surface)',
-                  border: '1px solid var(--border-glass)',
-                  borderRadius: '10px',
-                  padding: '14px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '6px'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                  <strong style={{ fontSize: '0.92rem', color: 'var(--text-primary)' }}>
-                    {note.title || 'Trip Note'}
-                  </strong>
-                  {!isReadOnlyTrip && (
-                    <div className="no-print" style={{ display: 'inline-flex', gap: '4px', flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="photo-action-btn"
-                        onClick={() => onStartEditNote(note)}
-                        title="Edit Note"
-                        aria-label={`Edit note ${note.title || 'Trip Note'}`}
-                      >
-                        <Edit size={13} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="photo-action-btn"
-                        onClick={() => onDeleteNote(note.id)}
-                        title="Delete Note"
-                        aria-label={`Delete note ${note.title || 'Trip Note'}`}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-                <span style={{
-                  fontSize: '0.68rem',
-                  backgroundColor: 'rgba(139, 92, 246, 0.14)',
-                  color: 'var(--accent-primary)',
-                  padding: '2px 7px',
-                  borderRadius: '999px',
-                  textTransform: 'uppercase',
-                  fontWeight: 700,
-                  alignSelf: 'flex-start'
-                }}>
-                  {note.category || 'General'}
-                </span>
-                <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', margin: '2px 0 0 0', lineHeight: 1.5 }}>
-                  {note.content}
-                </p>
-              </article>
-            ))}
+          <div className="tb-trip-notes-sections">
+            {filteredChecklists.length > 0 && (
+              <div className="tb-trip-checklists-band">
+                {filteredChecklists.map(note => renderNoteCard(note, true))}
+              </div>
+            )}
+            {filteredRegularNotes.length > 0 && (
+              <div className="tb-trip-notes-grid">
+                {filteredRegularNotes.map(note => renderNoteCard(note, false))}
+              </div>
+            )}
           </div>
         )}
       </section>

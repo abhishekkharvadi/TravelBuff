@@ -9,12 +9,25 @@ import {
   ChevronDown, Ticket, Wallet
 } from 'lucide-react';
 import ExpandableNotes from './common/ExpandableNotes.jsx';
+import ChecklistRenderer, { ChecklistTemplatePicker } from './common/ChecklistRenderer.jsx';
+import { hasChecklistItems, sortNotesChecklistsFirst } from '../utils/checklistUtils.js';
+import {
+  buildNoteDateOptions,
+  doesNoteMatchDay,
+  formatNoteDateBadge,
+  resolveNoteMatchedDays
+} from '../utils/noteDateUtils.js';
 import { performSync } from '../sync.js';
 import { getDayColor } from '../utils/dayColors.js';
 import JourneyTransitBanner from './JourneyTransitBanner.jsx';
 import { getFeaturedPhotoUrl } from '../utils/photoResolver.js';
 import MapView from './MapView.jsx';
 import { formatAppDate, onDateFormatChange } from '../utils/dateFormatter.js';
+import {
+  ATTENTION_PREFS_EVENT,
+  ignoreAttentionItem,
+  readAttentionDismissals
+} from '../utils/homeActionService.js';
 import {
   formatCachedAgeShort,
   formatTempRange,
@@ -55,7 +68,7 @@ const safeParseNotes = (val) => {
   return {};
 };
 
-export default function TripMode({ token }) {
+export default function TripMode({ token, userId = null }) {
   // Consolidate live queries to eliminate PWA rendering flicker on sync updates
   const syncData = useLiveQuery(async () => {
     return {
@@ -166,23 +179,41 @@ export default function TripMode({ token }) {
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
+  const [noteDate, setNoteDate] = useState('');
   const [noteCategoryFilter, setNoteCategoryFilter] = useState('All');
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [editNoteTitle, setEditNoteTitle] = useState('');
   const [editNoteCategory, setEditNoteCategory] = useState('General');
   const [editNoteContent, setEditNoteContent] = useState('');
+  const [editNoteDate, setEditNoteDate] = useState('');
+  const [todayNotesExpanded, setTodayNotesExpanded] = useState(true);
 
   // 3-Pill Sub-Navigation State (v8.1.0)
   const [activeTripModeTab, setActiveTripModeTab] = useState('today');
   const tabButtonRefs = useRef({});
   
-  // OwnTracks distance & trail
+  // OwnTracks distance, trail & auto-check-in candidates (v8.2.0)
   const [ownTracksLoading, setOwnTracksLoading] = useState(false);
   const [ownTracksDistance, setOwnTracksDistance] = useState(null);
   const [distanceByDay, setDistanceByDay] = useState({});
   const [showDayTrailModal, setShowDayTrailModal] = useState(false);
   const [dayTrailPoints, setDayTrailPoints] = useState([]);
   const [loadingDayTrail, setLoadingDayTrail] = useState(false);
+  const [checkinCandidates, setCheckinCandidates] = useState([]);
+  const [dismissedCheckinTick, setDismissedCheckinTick] = useState(0);
+  const [markingCheckinId, setMarkingCheckinId] = useState(null);
+  const [attentionDismissals, setAttentionDismissals] = useState(() => readAttentionDismissals(userId));
+  const lastCheckinWsPollRef = useRef(0);
+
+  useEffect(() => {
+    setAttentionDismissals(readAttentionDismissals(userId));
+    const onPrefsChanged = (e) => {
+      const next = e?.detail?.map || readAttentionDismissals(userId);
+      setAttentionDismissals(next);
+    };
+    window.addEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
+  }, [userId]);
   const [toastMessage, setToastMessage] = useState(null);
 
   const showToast = (msg) => {
@@ -375,6 +406,26 @@ export default function TripMode({ token }) {
         setOwnTracksDistance(data.totalKm);
         setDistanceByDay(data.distanceByDay);
       }
+      // Refresh OwnTracks auto-check-in candidates right after pulling latest GPS pings
+      const activeIsSharedWithMe = Boolean(activeTrip.shared_permission && activeTrip.shared_permission !== 'owner');
+      if (!activeIsSharedWithMe && /^\d{4}-\d{2}-\d{2}$/.test(displayDayStr || '')) {
+        try {
+          const tzOffset = new Date().getTimezoneOffset();
+          const cRes = await fetch(
+            `/api/owntracks/checkin-candidates/${activeTrip.id}?date=${encodeURIComponent(displayDayStr)}&tzOffsetMinutes=${tzOffset}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (cRes.ok) {
+            const cData = await cRes.json();
+            setCheckinCandidates(Array.isArray(cData?.candidates) ? cData.candidates : []);
+          }
+        } catch (_) {}
+      }
+      window.dispatchEvent(
+        new CustomEvent('owntracks_logs_updated', {
+          detail: { force: true, source: 'tripmode_pull' }
+        })
+      );
     } catch (err) {
       console.error('OwnTracks fetch error:', err);
     } finally {
@@ -479,6 +530,7 @@ export default function TripMode({ token }) {
       title: noteTitle.trim() || 'Trip Note',
       content: noteContent.trim(),
       category: noteCategory,
+      note_date: noteDate ? String(noteDate).trim() : null,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     };
@@ -487,6 +539,7 @@ export default function TripMode({ token }) {
     setNoteTitle('');
     setNoteContent('');
     setNoteCategory('General');
+    setNoteDate('');
     setShowTripNoteModal(false);
     showToast('Trip note saved');
   };
@@ -506,6 +559,7 @@ export default function TripMode({ token }) {
     setEditNoteTitle(note.title || '');
     setEditNoteCategory(note.category || 'General');
     setEditNoteContent(note.content || '');
+    setEditNoteDate(note.note_date || '');
   };
 
   const handleSaveEditTripNote = async (note) => {
@@ -515,11 +569,55 @@ export default function TripMode({ token }) {
       title: editNoteTitle.trim() || 'Trip Note',
       category: editNoteCategory || 'General',
       content: editNoteContent.trim(),
+      note_date: editNoteDate ? String(editNoteDate).trim() : null,
       updated_at: new Date().toISOString()
     };
     await queueSyncAction('trip_notes', 'update', updatedNote);
     setEditingNoteId(null);
     showToast('Trip note updated');
+  };
+
+  const handleQuickCreateChecklist = async ({ title, content, category = 'Packing' }) => {
+    if (isReadOnlyTrip || !currentTrip || !content) return;
+    const newNote = {
+      id: generateUUID(),
+      trip_id: currentTrip.id,
+      title: (title || 'Packing Checklist').trim(),
+      content,
+      category: category || 'Packing',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'insert', newNote);
+    showToast(`Checklist "${newNote.title}" created`);
+  };
+
+  const handleAppendToChecklist = async (targetNote, { content, addedCount, skippedCount, templateTitle }) => {
+    if (isReadOnlyTrip || !targetNote) return;
+    const label = targetNote.title || 'Packing Checklist';
+    if (!addedCount) {
+      showToast(`All items from "${templateTitle || 'template'}" already in "${label}"`);
+      return;
+    }
+    const updatedNote = {
+      ...targetNote,
+      content,
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'update', updatedNote);
+    showToast(
+      `Added ${addedCount} item${addedCount === 1 ? '' : 's'} to "${label}"${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}`
+    );
+  };
+
+  const handleQuickUpdateNoteContent = async (note, nextContent) => {
+    if (isReadOnlyTrip || !note) return;
+    const updatedNote = {
+      ...note,
+      content: nextContent,
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'update', updatedNote);
   };
 
   const handleFindNearbyFood = async (categoryFilter = 'all') => {
@@ -1210,6 +1308,103 @@ export default function TripMode({ token }) {
 
   const isReadOnlyTrip = Boolean(currentTrip && currentTrip.shared_permission === 'view');
 
+  // Fetch OwnTracks auto-check-in candidates on day load (owner trips, online-only, zero overhead if unconfigured)
+  const isSharedWithMeTrip = Boolean(currentTrip?.shared_permission && currentTrip.shared_permission !== 'owner');
+
+  useEffect(() => {
+    let cancelled = false;
+    const isIsoDay = /^\d{4}-\d{2}-\d{2}$/.test(displayDayStr || '');
+    if (!token || !currentTrip?.id || isSharedWithMeTrip || !isIsoDay) {
+      setCheckinCandidates([]);
+      return undefined;
+    }
+
+    const fetchCandidates = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const tzOffset = new Date().getTimezoneOffset();
+        const res = await fetch(
+          `/api/owntracks/checkin-candidates/${currentTrip.id}?date=${encodeURIComponent(displayDayStr)}&tzOffsetMinutes=${tzOffset}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled) {
+          setCheckinCandidates(Array.isArray(data?.candidates) ? data.candidates : []);
+        }
+      } catch (_) {
+        // Offline or network error: fail silently without disrupting Trip Mode
+      }
+    };
+
+    fetchCandidates();
+
+    const onOnline = () => {
+      fetchCandidates();
+    };
+    const onOwnTracksUpdate = (e) => {
+      const force = Boolean(e?.detail?.force);
+      const now = Date.now();
+      if (!force && now - lastCheckinWsPollRef.current < 120000) return;
+      lastCheckinWsPollRef.current = now;
+      fetchCandidates();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('owntracks_ping_received', onOwnTracksUpdate);
+    window.addEventListener('owntracks_logs_updated', onOwnTracksUpdate);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('owntracks_ping_received', onOwnTracksUpdate);
+      window.removeEventListener('owntracks_logs_updated', onOwnTracksUpdate);
+    };
+  }, [currentTrip?.id, isSharedWithMeTrip, displayDayStr, token]);
+
+  const visibleCheckinCandidates = useMemo(() => {
+    if (!currentTrip?.id || !displayDayStr || checkinCandidates.length === 0) return [];
+    const nowMs = Date.now();
+    return checkinCandidates.filter((cand) => {
+      const attentionId = `ot_checkin_${currentTrip.id}_${cand.placeId}_${displayDayStr}`;
+      const dismissal = attentionDismissals?.[attentionId];
+      if (dismissal?.status === 'ignored') return false;
+      if (dismissal?.status === 'snoozed' && dismissal.until) {
+        const untilMs = new Date(dismissal.until).getTime();
+        if (Number.isFinite(untilMs) && untilMs > nowMs) return false;
+      }
+      const localPlace = places.find((p) => String(p.id) === String(cand.placeId));
+      if (localPlace && Number(localPlace.visited) === 1) return false;
+      return true;
+    });
+  }, [checkinCandidates, currentTrip?.id, displayDayStr, places, dismissedCheckinTick, attentionDismissals]);
+
+  const leadCheckinCandidate = visibleCheckinCandidates[0] || null;
+
+  const handleConfirmCheckinCandidate = async (cand) => {
+    if (!cand || isReadOnlyTrip || markingCheckinId) return;
+    setMarkingCheckinId(cand.placeId);
+    try {
+      const targetPlace = places.find((p) => String(p.id) === String(cand.placeId));
+      if (targetPlace) {
+        await queueSyncAction('places', 'update', { ...targetPlace, visited: 1 });
+        const parentLoc = locations.find((l) => String(l.id) === String(targetPlace.location_id));
+        if (parentLoc && Number(parentLoc.visited) !== 1) {
+          await queueSyncAction('locations', 'update', { ...parentLoc, visited: 1 });
+        }
+      }
+      setCheckinCandidates((prev) => prev.filter((c) => String(c.placeId) !== String(cand.placeId)));
+      showToast(`Marked "${cand.placeName}" visited ✓`);
+    } finally {
+      setMarkingCheckinId(null);
+    }
+  };
+
+  const handleDismissCheckinCandidate = (cand) => {
+    if (!cand || !currentTrip?.id || !displayDayStr) return;
+    const attentionId = `ot_checkin_${currentTrip.id}_${cand.placeId}_${displayDayStr}`;
+    ignoreAttentionItem(attentionId, { userId, token });
+    setDismissedCheckinTick((t) => t + 1);
+  };
+
   const getMemberName = (memberId) => {
     if (!memberId || memberId === 'self') {
       if (currentTrip && currentTrip.shared_permission) {
@@ -1785,8 +1980,35 @@ export default function TripMode({ token }) {
 
   const currentTripNotesList = useMemo(() => {
     if (!currentTrip) return [];
-    return tripNotes.filter(n => String(n.trip_id) === String(currentTrip.id));
+    const scoped = tripNotes.filter(n => String(n.trip_id) === String(currentTrip.id));
+    return sortNotesChecklistsFirst(scoped);
   }, [tripNotes, currentTrip]);
+
+  const existingTripChecklists = useMemo(() => {
+    return currentTripNotesList.filter(n => hasChecklistItems(n.content));
+  }, [currentTripNotesList]);
+
+  // Date-aware Trip Notes matching the active Trip Mode day (100% offline-first)
+  const todayMatchedNotes = useMemo(() => {
+    if (!currentTrip || !displayDayStr || currentTripNotesList.length === 0) return [];
+    const results = [];
+    for (const note of currentTripNotesList) {
+      const matchInfo = doesNoteMatchDay(note, displayDayStr, itineraryDays);
+      if (matchInfo.matches) {
+        results.push({ note, source: matchInfo.source });
+      }
+    }
+    return results;
+  }, [currentTrip, displayDayStr, currentTripNotesList, itineraryDays]);
+
+  useEffect(() => {
+    setTodayNotesExpanded(todayMatchedNotes.length <= 2);
+  }, [displayDayStr, todayMatchedNotes.length]);
+
+  const noteDateSelectOptions = useMemo(
+    () => buildNoteDateOptions(itineraryDays),
+    [itineraryDays]
+  );
 
   const todayPlannedKm = useMemo(() => {
     const sum = (distancesList || []).reduce((acc, d) => {
@@ -2100,6 +2322,104 @@ export default function TripMode({ token }) {
                     }}
                   />
                 </div>
+              )}
+
+              {/* OwnTracks Auto-Check-In Suggestion Pill (v8.2.0 — at most 1 calm hint at a time) */}
+              {leadCheckinCandidate && !isReadOnlyTrip && (
+                <div className="tb-tm-checkin-banner" role="status" aria-live="polite">
+                  <div className="tb-tm-checkin-info">
+                    <span className="tb-tm-checkin-pin" aria-hidden="true">
+                      <MapPin size={16} />
+                    </span>
+                    <div className="tb-tm-checkin-copy">
+                      <div className="tb-tm-checkin-title">
+                        Spent ~{leadCheckinCandidate.dwellMinutes} min near <strong>{leadCheckinCandidate.placeName}</strong>
+                        {visibleCheckinCandidates.length > 1 && (
+                          <span className="tb-tm-checkin-more">1 of {visibleCheckinCandidates.length}</span>
+                        )}
+                      </div>
+                      <div className="tb-tm-checkin-sub">
+                        OwnTracks GPS dwell · Updates World Atlas &amp; Passport
+                      </div>
+                    </div>
+                  </div>
+                  <div className="tb-tm-checkin-actions">
+                    <button
+                      type="button"
+                      className="tb-tm-checkin-confirm"
+                      disabled={markingCheckinId === leadCheckinCandidate.placeId}
+                      onClick={() => handleConfirmCheckinCandidate(leadCheckinCandidate)}
+                    >
+                      <Check size={14} aria-hidden="true" />
+                      <span>{markingCheckinId === leadCheckinCandidate.placeId ? 'Saving...' : 'Mark Visited'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-tm-checkin-dismiss"
+                      onClick={() => handleDismissCheckinCandidate(leadCheckinCandidate)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Date-Aware Notes Highlight for Today (100% Offline-First) */}
+              {todayMatchedNotes.length > 0 && (
+                <details
+                  className="tb-tm-today-notes-card"
+                  open={todayNotesExpanded}
+                  onToggle={(e) => setTodayNotesExpanded(e.currentTarget.open)}
+                >
+                  <summary className="tb-tm-today-notes-summary">
+                    <span className="tb-tm-today-notes-heading">
+                      <span aria-hidden="true">📌</span>
+                      <strong>Notes for Today</strong>
+                      <span className="tb-tm-today-notes-count">{todayMatchedNotes.length}</span>
+                    </span>
+                    <ChevronDown size={15} className="tb-tm-today-notes-chevron" aria-hidden="true" />
+                  </summary>
+                  <div className="tb-tm-today-notes-body">
+                    {todayMatchedNotes.map(({ note, source }) => (
+                      <div key={note.id} className="tb-tm-today-note-item">
+                        <div className="tb-tm-today-note-head">
+                          <strong className="tb-tm-today-note-title">{note.title || 'Trip Note'}</strong>
+                          <div className="tb-note-card-badges">
+                            <span className="tb-tm-today-note-cat">{note.category || 'General'}</span>
+                            <span className={`tb-note-date-badge ${source === 'explicit' ? 'is-explicit' : 'is-auto'}`}>
+                              {source === 'explicit' ? '📅 Pinned' : '✨ Auto'}
+                            </span>
+                          </div>
+                        </div>
+                        {hasChecklistItems(note.content) ? (
+                          <ChecklistRenderer
+                            note={note}
+                            content={note.content}
+                            readOnly={isReadOnlyTrip}
+                            compact
+                            onChangeContent={(nextContent) => handleQuickUpdateNoteContent(note, nextContent)}
+                          />
+                        ) : (
+                          <ExpandableNotes
+                            value={note.content}
+                            maxLines={4}
+                            surface="inline"
+                            ariaContext={note.title || 'today trip note'}
+                          />
+                        )}
+                      </div>
+                    ))}
+                    <div className="tb-tm-today-notes-footer">
+                      <button
+                        type="button"
+                        className="tb-tm-today-notes-jump"
+                        onClick={() => setActiveTripModeTab('notes')}
+                      >
+                        View all in Notes →
+                      </button>
+                    </div>
+                  </div>
+                </details>
               )}
 
               {/* Clean Unnumbered Chronological Stops */}
@@ -2587,14 +2907,23 @@ export default function TripMode({ token }) {
                     Trip Notes & Journal
                   </h3>
                   {!isReadOnlyTrip && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem', display: 'inline-flex', alignItems: 'center', gap: '4px', minHeight: '34px' }}
-                      onClick={() => setShowTripNoteModal(true)}
-                    >
-                      <Plus size={13} aria-hidden="true" /> Add Note
-                    </button>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <ChecklistTemplatePicker
+                        buttonLabel="Checklist"
+                        compact
+                        existingChecklists={existingTripChecklists}
+                        onCreateFromTemplate={handleQuickCreateChecklist}
+                        onAppendToChecklist={handleAppendToChecklist}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem', display: 'inline-flex', alignItems: 'center', gap: '4px', minHeight: '34px' }}
+                        onClick={() => setShowTripNoteModal(true)}
+                      >
+                        <Plus size={13} aria-hidden="true" /> Add Note
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -2672,6 +3001,21 @@ export default function TripMode({ token }) {
                                         <option value="Journal">Journal</option>
                                       </select>
                                     </div>
+                                    {noteDateSelectOptions.length > 2 && (
+                                      <select
+                                        className="form-control"
+                                        value={editNoteDate}
+                                        onChange={(e) => setEditNoteDate(e.target.value)}
+                                        aria-label="Edit note linked day"
+                                        style={{ fontSize: '0.78rem' }}
+                                      >
+                                        {noteDateSelectOptions.map((opt) => (
+                                          <option key={opt.value || 'auto'} value={opt.value}>
+                                            {opt.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
                                     <textarea
                                       className="form-control"
                                       rows="4"
@@ -2731,15 +3075,39 @@ export default function TripMode({ token }) {
                                         </div>
                                       )}
                                     </div>
-                                    <span style={{ fontSize: '0.68rem', backgroundColor: 'rgba(139, 92, 246, 0.14)', color: 'var(--accent-primary-hover)', padding: '2px 7px', borderRadius: '999px', textTransform: 'uppercase', fontWeight: 600, display: 'inline-block', marginBottom: '4px' }}>
-                                      {note.category || 'General'}
-                                    </span>
-                                    <ExpandableNotes
-                                      value={note.content}
-                                      maxLines={5}
-                                      surface="inline"
-                                      ariaContext={note.title || 'trip note'}
-                                    />
+                                    <div className="tb-note-card-badges" style={{ marginBottom: '4px' }}>
+                                      <span style={{ fontSize: '0.68rem', backgroundColor: 'rgba(139, 92, 246, 0.14)', color: 'var(--accent-primary-hover)', padding: '2px 7px', borderRadius: '999px', textTransform: 'uppercase', fontWeight: 600 }}>
+                                        {note.category || 'General'}
+                                      </span>
+                                      {(() => {
+                                        const badge = formatNoteDateBadge(resolveNoteMatchedDays(note, itineraryDays));
+                                        if (!badge) return null;
+                                        return (
+                                          <span
+                                            className={`tb-note-date-badge ${badge.source === 'explicit' ? 'is-explicit' : 'is-auto'}`}
+                                            title={badge.source === 'explicit' ? 'Pinned to this trip day (shown on Today tab)' : 'Auto-detected from note text (shown on Today tab)'}
+                                          >
+                                            {badge.source === 'explicit' ? '📅' : '✨'} {badge.label}
+                                          </span>
+                                        );
+                                      })()}
+                                    </div>
+                                    {hasChecklistItems(note.content) ? (
+                                      <ChecklistRenderer
+                                        note={note}
+                                        content={note.content}
+                                        readOnly={isReadOnlyTrip}
+                                        compact
+                                        onChangeContent={(nextContent) => handleQuickUpdateNoteContent(note, nextContent)}
+                                      />
+                                    ) : (
+                                      <ExpandableNotes
+                                        value={note.content}
+                                        maxLines={5}
+                                        surface="inline"
+                                        ariaContext={note.title || 'trip note'}
+                                      />
+                                    )}
                                   </>
                                 )}
                               </div>
@@ -3092,6 +3460,26 @@ export default function TripMode({ token }) {
                   <option value="Journal">📖 Travel Journal</option>
                 </select>
               </div>
+
+              {noteDateSelectOptions.length > 2 && (
+                <div className="form-group">
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Day / Date <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(highlights on Today)</span>
+                  </label>
+                  <select
+                    className="form-control"
+                    value={noteDate}
+                    onChange={(e) => setNoteDate(e.target.value)}
+                    aria-label="Link note to a trip day or auto-detect"
+                  >
+                    {noteDateSelectOptions.map((opt) => (
+                      <option key={opt.value || 'auto'} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="form-group">
                 <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>

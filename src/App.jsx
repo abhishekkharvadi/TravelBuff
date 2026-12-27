@@ -1,26 +1,45 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Cloud, CloudLightning, RefreshCw, LogOut, MapPin, ClipboardList, Settings, Compass, Moon, Edit, Map, Sparkles, User, X, Archive, MessageSquarePlus, Home, Globe, ArrowLeft, Bell, Check, CheckCircle2, Clock, EyeOff, RotateCcw, ChevronDown } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense, lazy } from 'react';
+import { Cloud, CloudLightning, RefreshCw, LogOut, MapPin, ClipboardList, Settings, Compass, Moon, Edit, Map, Sparkles, User, X, Archive, MessageSquarePlus, Home, Globe, ArrowLeft, Bell, Check, CheckCircle2, Clock, EyeOff, RotateCcw, ChevronDown, Search } from 'lucide-react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from './clientDb.js';
-import HomePage from './components/HomePage.jsx';
-import AtlasView from './components/AtlasView.jsx';
-import AiImportModal from './components/AiImportModal.jsx';
-import AiReviewQueue from './components/AiReviewQueue.jsx';
-import AccountModal from './components/AccountModal.jsx';
 import ReauthModal from './components/ReauthModal.jsx';
-import FeedbackModal from './components/FeedbackModal.jsx';
 import Login from './components/Login.jsx';
-import Locations from './components/Locations.jsx';
-import Collections from './components/Collections.jsx';
-import TripPlanning from './components/TripPlanning.jsx';
-import SettingsTab from './components/Settings.jsx';
-import TripMode from './components/TripMode.jsx';
-import ArchivedItems from './components/ArchivedItems.jsx';
-import OnboardingTour from './components/OnboardingTour.jsx';
 import OnboardingChecklist from './components/OnboardingChecklist.jsx';
-import ImmichImportProgressModal from './components/ImmichImportProgressModal.jsx';
-import WhatsNewModal from './components/WhatsNewModal.jsx';
+import ChunkErrorBoundary, { RouteSkeleton } from './components/common/ChunkErrorBoundary.jsx';
 import { immichImportQueue } from './services/immichImportQueue.js';
+
+// Route & modal dynamic loaders (v8.2.0 code-splitting with hover/focus prefetch)
+const loadHomePage = () => import('./components/HomePage.jsx');
+const loadAtlasView = () => import('./components/AtlasView.jsx');
+const loadLocations = () => import('./components/Locations.jsx');
+const loadCollections = () => import('./components/Collections.jsx');
+const loadTripPlanning = () => import('./components/TripPlanning.jsx');
+const loadSettingsTab = () => import('./components/Settings.jsx');
+const loadTripMode = () => import('./components/TripMode.jsx');
+const loadArchivedItems = () => import('./components/ArchivedItems.jsx');
+const loadAiImportModal = () => import('./components/AiImportModal.jsx');
+const loadAiReviewQueue = () => import('./components/AiReviewQueue.jsx');
+const loadAccountModal = () => import('./components/AccountModal.jsx');
+const loadFeedbackModal = () => import('./components/FeedbackModal.jsx');
+const loadOnboardingTour = () => import('./components/OnboardingTour.jsx');
+const loadImmichImportProgressModal = () => import('./components/ImmichImportProgressModal.jsx');
+const loadWhatsNewModal = () => import('./components/WhatsNewModal.jsx');
+
+const HomePage = lazy(loadHomePage);
+const AtlasView = lazy(loadAtlasView);
+const Locations = lazy(loadLocations);
+const Collections = lazy(loadCollections);
+const TripPlanning = lazy(loadTripPlanning);
+const SettingsTab = lazy(loadSettingsTab);
+const TripMode = lazy(loadTripMode);
+const ArchivedItems = lazy(loadArchivedItems);
+const AiImportModal = lazy(loadAiImportModal);
+const AiReviewQueue = lazy(loadAiReviewQueue);
+const AccountModal = lazy(loadAccountModal);
+const FeedbackModal = lazy(loadFeedbackModal);
+const OnboardingTour = lazy(loadOnboardingTour);
+const ImmichImportProgressModal = lazy(loadImmichImportProgressModal);
+const WhatsNewModal = lazy(loadWhatsNewModal);
 import { initSyncManager, registerSyncStatusListener, disconnectWebSocket, performSync } from './sync.js';
 import { populateLocalDb, clearLocalDb } from './clientDb.js';
 import { reconcileMissingFolderCovers } from './utils/photoReconciler.js';
@@ -33,6 +52,7 @@ import {
   SNOOZE_PRESETS,
   computeClientAttentionItems,
   ignoreAttentionItem,
+  markPlaceVisitedFromInbox,
   markTripCompletedFromInbox,
   partitionAttentionItems,
   readAttentionDismissals,
@@ -41,6 +61,32 @@ import {
   snoozeAttentionItem,
   syncAttentionDismissalsFromServer
 } from './utils/homeActionService.js';
+
+const loadCommandPalette = () => import('./components/common/CommandPalette.jsx');
+const CommandPalette = lazy(loadCommandPalette);
+
+const isMacOs = () => {
+  if (typeof navigator === 'undefined') return true;
+  const plat = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '';
+  return /mac|iphone|ipad|ipod/i.test(plat);
+};
+
+const checkAiSettingsConfigured = (raw) => {
+  if (!raw) return false;
+  try {
+    const ai = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!ai || typeof ai !== 'object') return false;
+    const provider = String(ai.provider || '').toLowerCase();
+    const hasKey = Boolean(ai.apiKey && String(ai.apiKey).trim());
+    const hasEndpoint = Boolean(ai.endpointUrl && String(ai.endpointUrl).trim());
+    if (provider.includes('ollama') || provider.includes('local') || provider.includes('custom')) {
+      return hasEndpoint || hasKey;
+    }
+    return hasKey;
+  } catch {
+    return false;
+  }
+};
 
 const isSignificantUpdate = (lastSeen, current) => {
   if (!current) return false;
@@ -67,7 +113,8 @@ const isSignificantUpdate = (lastSeen, current) => {
 const EMPTY_NAV_ATTENTION_DATA = Object.freeze({
   trips: [],
   itineraries: [],
-  reservations: []
+  reservations: [],
+  places: []
 });
 
 export default function App() {
@@ -100,11 +147,23 @@ export default function App() {
   const [initialTripSubTab, setInitialTripSubTab] = useState(null);
   const [initialTripWizardReq, setInitialTripWizardReq] = useState(null);
   const [launchNewTripSignal, setLaunchNewTripSignal] = useState(0);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [aiConfigured, setAiConfigured] = useState(() => {
+    try {
+      return localStorage.getItem('tb_ai_configured') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [initialHomeAiQuery, setInitialHomeAiQuery] = useState(null);
   const [attentionBellOpen, setAttentionBellOpen] = useState(false);
   const [bellCompletingId, setBellCompletingId] = useState(null);
+  const [bellMarkingCheckinId, setBellMarkingCheckinId] = useState(null);
   const [bellSnoozeOpenId, setBellSnoozeOpenId] = useState(null);
   const [bellShowHidden, setBellShowHidden] = useState(false);
   const [attentionDismissals, setAttentionDismissals] = useState(() => readAttentionDismissals(user?.userId));
+  const [ownTracksCheckinItems, setOwnTracksCheckinItems] = useState([]);
+  const lastOwnTracksNotifFetchRef = useRef(0);
   const attentionBellRef = useRef(null);
 
   useEffect(() => {
@@ -117,12 +176,59 @@ export default function App() {
     return () => window.removeEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
   }, [user?.userId]);
 
+  // Fetch OwnTracks auto-check-in notifications (online-only; <1ms fast-path if no recent pings)
+  useEffect(() => {
+    if (!user?.token) {
+      setOwnTracksCheckinItems([]);
+      return undefined;
+    }
+    let cancelled = false;
+    const fetchCheckinNotifications = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        const tzOffset = new Date().getTimezoneOffset();
+        const res = await fetch(
+          `/api/owntracks/checkin-notifications?tzOffsetMinutes=${tzOffset}`,
+          { headers: { Authorization: `Bearer ${user.token}` } }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled) {
+          setOwnTracksCheckinItems(Array.isArray(data?.items) ? data.items : []);
+        }
+      } catch (_) {
+        // Offline or network issue: silently keep prior state
+      }
+    };
+
+    fetchCheckinNotifications();
+
+    const onOnline = () => fetchCheckinNotifications();
+    const onOwnTracksUpdate = (e) => {
+      const force = Boolean(e?.detail?.force);
+      const now = Date.now();
+      if (!force && now - lastOwnTracksNotifFetchRef.current < 120000) return;
+      lastOwnTracksNotifFetchRef.current = now;
+      fetchCheckinNotifications();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('owntracks_ping_received', onOwnTracksUpdate);
+    window.addEventListener('owntracks_logs_updated', onOwnTracksUpdate);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('owntracks_ping_received', onOwnTracksUpdate);
+      window.removeEventListener('owntracks_logs_updated', onOwnTracksUpdate);
+    };
+  }, [user?.token]);
+
   // Consolidated live Dexie feed for global Needs Attention Bell popover (single subscription prevents back-to-back App re-renders)
   const navAttentionData = useLiveQuery(
     async () => ({
       trips: await db.trips.toArray(),
       itineraries: await db.itinerary_items.toArray(),
-      reservations: await db.reservations.toArray()
+      reservations: await db.reservations.toArray(),
+      places: await db.places.toArray()
     }),
     [],
     EMPTY_NAV_ATTENTION_DATA
@@ -131,10 +237,12 @@ export default function App() {
     const raw = computeClientAttentionItems({
       trips: navAttentionData.trips,
       itineraries: navAttentionData.itineraries,
-      reservations: navAttentionData.reservations
+      reservations: navAttentionData.reservations,
+      places: navAttentionData.places,
+      ownTracksCheckinItems
     });
     return partitionAttentionItems(raw, attentionDismissals);
-  }, [navAttentionData, attentionDismissals]);
+  }, [navAttentionData, ownTracksCheckinItems, attentionDismissals]);
 
   // Memoize accountOwner so unrelated App renders never cascade into TripPlanning/TripsDashboardView
   const tripAccountOwner = useMemo(() => {
@@ -216,6 +324,7 @@ export default function App() {
 
   // Signal open full-screen modals cleanly (pauses background GPU slideshows without mutating root scrollbars)
   const isAnyModalOpen = Boolean(
+    showCommandPalette ||
     showWhatsNewModal ||
     showAiImport ||
     showAiReview ||
@@ -341,11 +450,19 @@ export default function App() {
 
   const [selectedTripId, setSelectedTripId] = useState(null);
 
+  const activeModeRef = useRef(activeMode);
   const activeTabRef = useRef(activeTab);
   const currentFolderIdRef = useRef(currentFolderId);
   const selectedLocationRef = useRef(selectedLocation);
   const selectedTripIdRef = useRef(selectedTripId);
   const selectedColRef = useRef(selectedCol);
+
+  useEffect(() => {
+    activeModeRef.current = activeMode;
+    if (activeMode === 'trip') {
+      setShowCommandPalette(false);
+    }
+  }, [activeMode]);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -557,6 +674,82 @@ export default function App() {
     setSelectedTripId(null);
     handleTabSelect('trips');
   };
+
+  const handleAskAiFromPalette = (query, mode = 'auto') => {
+    setInitialHomeAiQuery({ query, mode, ts: Date.now() });
+    setActiveMode('planning');
+    handleTabSelect('home');
+  };
+
+  const handleLogExpenseFromPalette = () => {
+    const tripsList = navAttentionData?.trips || [];
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const activePinned = tripsList.find((t) => {
+      if (!t || t.visited === 1) return false;
+      try {
+        const parsed = typeof t.notes === 'string' ? JSON.parse(t.notes) : t.notes;
+        return parsed?.isActive === true;
+      } catch {
+        return false;
+      }
+    });
+    const ongoing = tripsList.find((t) => t && t.visited !== 1 && t.start_date && t.start_date <= todayIso && (t.end_date || t.start_date) >= todayIso);
+    const upcoming = tripsList
+      .filter((t) => t && t.visited !== 1 && t.start_date && t.start_date > todayIso)
+      .sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
+    const targetTrip = activePinned || ongoing || upcoming || tripsList[0] || null;
+    if (targetTrip) {
+      handleOpenTripTabFromHome(targetTrip.id, 'budget');
+    } else {
+      handleTabSelect('trips');
+    }
+  };
+
+  // Centralized global Cmd+K / Ctrl+K shortcut in Planning Mode (disabled inside Trip Mode)
+  useEffect(() => {
+    if (!user) return undefined;
+    const onGlobalKeyDown = (e) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
+      if (activeModeRef.current === 'trip') return;
+      e.preventDefault();
+      if (showCommandPalette) {
+        setShowCommandPalette(false);
+        return;
+      }
+      if (
+        showWhatsNewModal ||
+        showAiImport ||
+        showAiReview ||
+        showAccountModal ||
+        showFeedbackModal ||
+        showReauthModal ||
+        showImmichProgressModal
+      ) {
+        return;
+      }
+      if (
+        activeModeRef.current === 'planning' &&
+        activeTabRef.current === 'home' &&
+        document.querySelector('.tb-home-search-input')
+      ) {
+        window.dispatchEvent(new CustomEvent('tb_focus_home_search'));
+        return;
+      }
+      setShowCommandPalette(true);
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [
+    user,
+    showCommandPalette,
+    showWhatsNewModal,
+    showAiImport,
+    showAiReview,
+    showAccountModal,
+    showFeedbackModal,
+    showReauthModal,
+    showImmichProgressModal
+  ]);
 
   const handleOpenLocationFromHome = async (locId, isFolder = false) => {
     setActiveMode('planning');
@@ -823,14 +1016,21 @@ export default function App() {
                 setHasUpdateNotification(false);
               }
             }
-            if (data.config.ai_settings) {
+            if (data.config.ai_settings !== undefined) {
+              const configured = checkAiSettingsConfigured(data.config.ai_settings);
+              setAiConfigured(configured);
               try {
-                const aiOpts = JSON.parse(data.config.ai_settings);
-                if (aiOpts.activeMode && aiOpts.activeMode !== activeMode) {
-                  setActiveMode(aiOpts.activeMode);
+                localStorage.setItem('tb_ai_configured', configured ? '1' : '0');
+              } catch (_) {}
+              if (data.config.ai_settings) {
+                try {
+                  const aiOpts = JSON.parse(data.config.ai_settings);
+                  if (aiOpts.activeMode && aiOpts.activeMode !== activeMode) {
+                    setActiveMode(aiOpts.activeMode);
+                  }
+                } catch (e) {
+                  console.error('Failed to parse ai_settings in App.jsx:', e);
                 }
-              } catch (e) {
-                console.error('Failed to parse ai_settings in App.jsx:', e);
               }
             }
           }
@@ -1052,6 +1252,7 @@ export default function App() {
   // Pull-to-refresh event handlers
   const handleTouchStart = (e) => {
     if (
+      showCommandPalette ||
       showWhatsNewModal ||
       showFeedbackModal ||
       showAccountModal ||
@@ -1177,6 +1378,8 @@ export default function App() {
               type="button"
               className={`nav-link ${activeTab === 'home' ? 'active' : ''}`}
               aria-current={activeTab === 'home' ? 'page' : undefined}
+              onPointerEnter={loadHomePage}
+              onFocus={loadHomePage}
               onClick={() => handleTabSelect('home')}
             >
               <Home size={18} aria-hidden="true" />
@@ -1187,6 +1390,8 @@ export default function App() {
               type="button"
               className={`nav-link ${activeTab === 'atlas' ? 'active' : ''}`}
               aria-current={activeTab === 'atlas' ? 'page' : undefined}
+              onPointerEnter={loadAtlasView}
+              onFocus={loadAtlasView}
               onClick={() => handleTabSelect('atlas')}
             >
               <Globe size={18} aria-hidden="true" />
@@ -1197,6 +1402,8 @@ export default function App() {
               type="button"
               className={`nav-link ${activeTab === 'trips' ? 'active' : ''}`}
               aria-current={activeTab === 'trips' ? 'page' : undefined}
+              onPointerEnter={loadTripPlanning}
+              onFocus={loadTripPlanning}
               onClick={() => handleTabSelect('trips')}
             >
               <ClipboardList size={18} aria-hidden="true" />
@@ -1207,6 +1414,8 @@ export default function App() {
               type="button"
               className={`nav-link ${activeTab === 'locations' ? 'active' : ''}`}
               aria-current={activeTab === 'locations' ? 'page' : undefined}
+              onPointerEnter={loadLocations}
+              onFocus={loadLocations}
               onClick={() => { handleTabSelect('locations'); setSelectedLocation(null); setCurrentFolderId(null); }}
             >
               <MapPin size={18} aria-hidden="true" />
@@ -1217,6 +1426,8 @@ export default function App() {
               type="button"
               className={`nav-link ${activeTab === 'collections' ? 'active' : ''}`}
               aria-current={activeTab === 'collections' ? 'page' : undefined}
+              onPointerEnter={loadCollections}
+              onFocus={loadCollections}
               onClick={() => { handleTabSelect('collections'); setSelectedCol(null); }}
             >
               <Compass size={18} aria-hidden="true" />
@@ -1226,6 +1437,32 @@ export default function App() {
         )}
 
         <div className="header-controls">
+          {/* Planning-Mode Global Cmd+K / Ctrl+K Command Palette Trigger (hidden in Trip Mode) */}
+          {activeMode === 'planning' && (
+            <button
+              type="button"
+              className="tb-cmdk-trigger no-print"
+              onPointerEnter={loadCommandPalette}
+              onFocus={loadCommandPalette}
+              onClick={() => {
+                if (
+                  activeTab === 'home' &&
+                  document.querySelector('.tb-home-search-input')
+                ) {
+                  window.dispatchEvent(new CustomEvent('tb_focus_home_search'));
+                } else {
+                  setShowCommandPalette(true);
+                }
+              }}
+              aria-label={`Search or run command (${isMacOs() ? 'Command+K' : 'Ctrl+K'})`}
+              title={`Search or run command (${isMacOs() ? '⌘K' : 'Ctrl+K'})`}
+            >
+              <Search size={15} aria-hidden="true" />
+              <span className="tb-cmdk-trigger-label">Search</span>
+              <kbd className="tb-cmdk-trigger-kbd" aria-hidden="true">{isMacOs() ? '⌘K' : 'Ctrl K'}</kbd>
+            </button>
+          )}
+
           {/* Immich Task Queue Header Indicator */}
           {immichQueueState.status !== 'idle' && (
             <div 
@@ -1347,7 +1584,27 @@ export default function App() {
                                 {item.subtitle && <span>{item.subtitle}</span>}
                               </div>
                               <div className="tb-attention-actions">
-                                {item.kind === 'overdue_trip' ? (
+                                {item.kind === 'owntracks_checkin' ? (
+                                  <button
+                                    type="button"
+                                    className="tb-attention-cta is-emerald"
+                                    disabled={bellMarkingCheckinId === item.placeId}
+                                    onClick={async () => {
+                                      setBellMarkingCheckinId(item.placeId);
+                                      try {
+                                        await markPlaceVisitedFromInbox(item.placeId, item.locationId);
+                                        setOwnTracksCheckinItems((prev) =>
+                                          prev.filter((c) => String(c.placeId) !== String(item.placeId))
+                                        );
+                                      } finally {
+                                        setBellMarkingCheckinId(null);
+                                      }
+                                    }}
+                                  >
+                                    <Check size={11} aria-hidden="true" />
+                                    <span>{bellMarkingCheckinId === item.placeId ? '...' : 'Mark Visited'}</span>
+                                  </button>
+                                ) : item.kind === 'overdue_trip' ? (
                                   <button
                                     type="button"
                                     className="tb-attention-cta is-emerald"
@@ -1500,6 +1757,8 @@ export default function App() {
             id="tour-nav-trip-mode"
             type="button"
             className={`tb-trip-mode-pill ${activeMode === 'trip' ? 'is-active' : ''}`}
+            onPointerEnter={loadTripMode}
+            onFocus={loadTripMode}
             onClick={() => handleToggleMode(activeMode === 'trip' ? 'planning' : 'trip')}
             title={activeMode === 'trip' ? 'Return to Planning Workspace' : 'Switch to Offline-First Trip Mode'}
           >
@@ -1794,7 +2053,7 @@ export default function App() {
         {syncStatus === 'error' && (
           <div className="sync-error-banner no-print">
             <span>Sync encountered an issue. Local changes are saved and will retry automatically.</span>
-            <button onClick={() => triggerSync()} className="btn-retry">Retry Now</button>
+            <button onClick={() => performSync(user?.token)} className="btn-retry">Retry Now</button>
           </div>
         )}
 
@@ -1806,37 +2065,107 @@ export default function App() {
           </div>
         )}
 
-          {showWhatsNewModal && (
-            <WhatsNewModal
-              isOpen={showWhatsNewModal}
-              onClose={handleCloseWhatsNew}
-              onNavigateTab={handleTabSelect}
-            />
+          {activeMode === 'planning' && showCommandPalette && (
+            <Suspense fallback={null}>
+              <CommandPalette
+                isOpen={showCommandPalette}
+                onClose={() => setShowCommandPalette(false)}
+                token={user.token}
+                syncStatus={syncStatus}
+                aiConfigured={aiConfigured}
+                attentionCount={globalAttentionItems.length}
+                resolvedIsLightTheme={
+                  theme === 'light' ||
+                  (theme === 'system' &&
+                    typeof window !== 'undefined' &&
+                    window.matchMedia &&
+                    window.matchMedia('(prefers-color-scheme: light)').matches)
+                }
+                onNavigateTab={(tab) => {
+                  setActiveMode('planning');
+                  handleTabSelect(tab);
+                }}
+                onOpenTrip={handleOpenTripFromHome}
+                onOpenTripTab={handleOpenTripTabFromHome}
+                onOpenLocation={handleOpenLocationFromHome}
+                onOpenCollection={handleOpenCollectionFromHome}
+                onOpenAtlasCountry={handleOpenAtlasCountryFromHome}
+                onToggleTripMode={() => handleToggleMode('trip')}
+                onLaunchNewTrip={handleLaunchNewTripFromHome}
+                onLogExpense={handleLogExpenseFromPalette}
+                onOpenImport={(mode) => {
+                  setImportMode(mode || 'url');
+                  setShowAiImport(true);
+                }}
+                onOpenNotifications={() => {
+                  setActiveMode('planning');
+                  requestAnimationFrame(() => setAttentionBellOpen(true));
+                }}
+                onOpenAccount={() => setShowAccountModal(true)}
+                onOpenFeedback={() => setShowFeedbackModal(true)}
+                onToggleTheme={() => {
+                  const isLight =
+                    theme === 'light' ||
+                    (theme === 'system' &&
+                      typeof window !== 'undefined' &&
+                      window.matchMedia &&
+                      window.matchMedia('(prefers-color-scheme: light)').matches);
+                  setTheme(isLight ? 'dark' : 'light');
+                }}
+                onOpenSavedGuide={(md) => {
+                  setResumeMarkdown(md);
+                  setShowAiImport(true);
+                }}
+                onAskAiOnHome={handleAskAiFromPalette}
+              />
+            </Suspense>
           )}
-          {showAiImport && <AiImportModal token={user.token} initialMode={importMode} resumeMarkdown={resumeMarkdown} onClose={() => { setShowAiImport(false); setResumeMarkdown(null); }} />}
-          {showAiReview && <AiReviewQueue items={pendingImports || []} onClose={() => setShowAiReview(false)} />}
+
+          {showWhatsNewModal && (
+            <Suspense fallback={null}>
+              <WhatsNewModal
+                isOpen={showWhatsNewModal}
+                onClose={handleCloseWhatsNew}
+                onNavigateTab={handleTabSelect}
+              />
+            </Suspense>
+          )}
+          {showAiImport && (
+            <Suspense fallback={null}>
+              <AiImportModal token={user.token} initialMode={importMode} resumeMarkdown={resumeMarkdown} onClose={() => { setShowAiImport(false); setResumeMarkdown(null); }} />
+            </Suspense>
+          )}
+          {showAiReview && (
+            <Suspense fallback={null}>
+              <AiReviewQueue items={pendingImports || []} onClose={() => setShowAiReview(false)} />
+            </Suspense>
+          )}
           {showAccountModal && (
-            <AccountModal
-              token={user.token}
-              profilePicture={user.profilePicture}
-              username={user.username}
-              email={user.email}
-              emailNotificationsEnabled={user.emailNotificationsEnabled}
-              tripReminderDays={user.tripReminderDays}
-              smtpEnabled={user.smtpEnabled}
-              onClose={() => setShowAccountModal(false)}
-              onProfileUpdated={handleProfileUpdated}
-            />
+            <Suspense fallback={null}>
+              <AccountModal
+                token={user.token}
+                profilePicture={user.profilePicture}
+                username={user.username}
+                email={user.email}
+                emailNotificationsEnabled={user.emailNotificationsEnabled}
+                tripReminderDays={user.tripReminderDays}
+                smtpEnabled={user.smtpEnabled}
+                onClose={() => setShowAccountModal(false)}
+                onProfileUpdated={handleProfileUpdated}
+              />
+            </Suspense>
           )}
           {showFeedbackModal && (
-            <FeedbackModal
-              isOpen={showFeedbackModal}
-              onClose={() => setShowFeedbackModal(false)}
-              token={user.token}
-              userEmail={user.email}
-              activeTab={activeTab}
-              syncStatus={syncStatus}
-            />
+            <Suspense fallback={null}>
+              <FeedbackModal
+                isOpen={showFeedbackModal}
+                onClose={() => setShowFeedbackModal(false)}
+                token={user.token}
+                userEmail={user.email}
+                activeTab={activeTab}
+                syncStatus={syncStatus}
+              />
+            </Suspense>
           )}
           {showReauthModal && user && (
             <ReauthModal
@@ -1869,18 +2198,30 @@ export default function App() {
             </div>
           )}
 
-          {/* Main Pages Switcher */}
+          {/* Main Pages Switcher (Code-Split via React.lazy + ChunkErrorBoundary + RouteSkeleton) */}
           <main style={{ flexGrow: 1 }}>
-            {activeMode === 'trip' ? (
-              <TripMode token={user.token} />
-            ) : (
-              <>
-                {activeTab === 'home' && (
+            <ChunkErrorBoundary
+              resetKey={`${activeMode}:${activeTab}`}
+              onOpenTripMode={() => handleToggleMode('trip')}
+            >
+              <Suspense fallback={<RouteSkeleton />}>
+                {activeMode === 'trip' ? (
+                  <TripMode token={user.token} userId={user.userId} />
+                ) : (
+                  <>
+                    {activeTab === 'home' && (
                   <HomePage
                     token={user.token}
                     userId={user.userId}
                     userDisplayName={user.displayName || user.username}
                     syncStatus={syncStatus}
+                    aiConfiguredHint={aiConfigured}
+                    ownTracksCheckinItems={ownTracksCheckinItems}
+                    onConsumeOwnTracksCheckin={(placeId) =>
+                      setOwnTracksCheckinItems((prev) => prev.filter((c) => String(c.placeId) !== String(placeId)))
+                    }
+                    initialAiQuery={initialHomeAiQuery}
+                    onClearInitialAiQuery={() => setInitialHomeAiQuery(null)}
                     onNavigateTab={handleTabSelect}
                     onOpenTrip={handleOpenTripFromHome}
                     onOpenTripTab={handleOpenTripTabFromHome}
@@ -1984,8 +2325,10 @@ export default function App() {
                     onNavigate={handleTabSelect}
                   />
                 )}
-              </>
-            )}
+                  </>
+                )}
+              </Suspense>
+            </ChunkErrorBoundary>
           </main>
 
       {/* Mobile Bottom Navigation Bar (5 crisp tabs: Home, Atlas, Trips, Locations, Profile) */}
@@ -2140,21 +2483,25 @@ export default function App() {
         </nav>
       )}
 
-      {/* Interactive UI Spotlight Tour */}
-      <OnboardingTour
-        isOpen={showOnboardingTour}
-        userId={user?.userId}
-        onClose={() => setShowOnboardingTour(false)}
-        onNavigateTab={(tab) => {
-          handleTabSelect(tab);
-          if (tab === 'locations') {
-            setSelectedLocation(null);
-            setCurrentFolderId(null);
-          } else if (tab === 'collections') {
-            setSelectedCol(null);
-          }
-        }}
-      />
+      {/* Interactive UI Spotlight Tour (lazy-loaded only when active) */}
+      {showOnboardingTour && (
+        <Suspense fallback={null}>
+          <OnboardingTour
+            isOpen={showOnboardingTour}
+            userId={user?.userId}
+            onClose={() => setShowOnboardingTour(false)}
+            onNavigateTab={(tab) => {
+              handleTabSelect(tab);
+              if (tab === 'locations') {
+                setSelectedLocation(null);
+                setCurrentFolderId(null);
+              } else if (tab === 'collections') {
+                setSelectedCol(null);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Getting Started Progress Checklist */}
       <OnboardingChecklist
@@ -2183,11 +2530,15 @@ export default function App() {
         }}
       />
 
-      {/* Immich Import Progress / Background Task Modal */}
-      <ImmichImportProgressModal
-        isOpen={showImmichProgressModal}
-        onClose={() => setShowImmichProgressModal(false)}
-      />
+      {/* Immich Import Progress / Background Task Modal (lazy-loaded only when open) */}
+      {showImmichProgressModal && (
+        <Suspense fallback={null}>
+          <ImmichImportProgressModal
+            isOpen={showImmichProgressModal}
+            onClose={() => setShowImmichProgressModal(false)}
+          />
+        </Suspense>
+      )}
       </div>
     </div>
   );

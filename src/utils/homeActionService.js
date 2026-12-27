@@ -499,6 +499,34 @@ export async function markTripCompletedFromInbox(tripId) {
 }
 
 /**
+ * 1-click "Mark Visited" from Needs Attention Inbox / Global Bell (OwnTracks Auto-Check-In):
+ * Marks the place visited = 1 and cascades visited = 1 to its parent location so World Atlas updates immediately.
+ */
+export async function markPlaceVisitedFromInbox(placeId, locationId = null) {
+  if (!placeId) return false;
+  let place = await db.places.get(placeId);
+  if (!place) {
+    const allPlaces = await db.places.toArray();
+    place = allPlaces.find((p) => String(p.id) === String(placeId));
+  }
+  if (place && Number(place.visited) !== 1) {
+    await queueSyncAction('places', 'update', { ...place, visited: 1 });
+  }
+  const targetLocId = place?.location_id || locationId;
+  if (targetLocId) {
+    let parentLoc = await db.locations.get(targetLocId);
+    if (!parentLoc) {
+      const allLocs = await db.locations.toArray();
+      parentLoc = allLocs.find((l) => String(l.id) === String(targetLocId));
+    }
+    if (parentLoc && Number(parentLoc.visited) !== 1) {
+      await queueSyncAction('locations', 'update', { ...parentLoc, visited: 1 });
+    }
+  }
+  return true;
+}
+
+/**
  * Deterministic client-side "Needs Attention" task generator from live Dexie tables.
  * Powers both the global Top Navbar Bell Popover and Home Page Needs Attention card reactively.
  */
@@ -506,12 +534,21 @@ export function computeClientAttentionItems({
   trips = [],
   itineraries = [],
   reservations = [],
+  places = [],
+  ownTracksCheckinItems = [],
   pendingAiImportsCount = 0,
   pendingGuidesCount = 0
 }) {
   const todayIso = new Date().toISOString().slice(0, 10);
   const stopsByTrip = new Map();
   const resByTrip = new Map();
+  const visitedPlaceIds = new Set();
+
+  for (const p of places || []) {
+    if (p && Number(p.visited) === 1 && p.id != null) {
+      visitedPlaceIds.add(String(p.id));
+    }
+  }
 
   for (const it of itineraries || []) {
     const k = String(it.trip_id || '');
@@ -523,6 +560,19 @@ export function computeClientAttentionItems({
   }
 
   const items = [];
+
+  // OwnTracks Auto-Check-In hints (automatically cleared as soon as the place is marked visited in Dexie)
+  for (const otItem of Array.isArray(ownTracksCheckinItems) ? ownTracksCheckinItems : []) {
+    if (!otItem || !otItem.id || !otItem.placeId) continue;
+    if (visitedPlaceIds.has(String(otItem.placeId))) continue;
+    items.push({
+      ...otItem,
+      priority: 1,
+      tone: 'emerald',
+      kind: 'owntracks_checkin',
+      actionLabel: otItem.actionLabel || 'Mark Visited'
+    });
+  }
   for (const t of trips || []) {
     if (!t || t.visited === 1) continue;
     const tNotes = safeParseNotes(t.notes);

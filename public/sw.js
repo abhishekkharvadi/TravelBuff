@@ -1,4 +1,4 @@
-const CACHE_NAME = 'travelbuff-v8.1.0';
+const CACHE_NAME = 'travelbuff-v8.2.0';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -33,6 +33,32 @@ async function cacheAssetsFromHtml(cache, htmlText) {
   );
 }
 
+// Helper to pre-cache critical entry + offline Trip Mode lazy chunks from build manifest
+async function cacheAssetsFromPrecacheManifest(cache) {
+  try {
+    const manifestRes = await fetch('/precache-manifest.json', { cache: 'no-store' });
+    if (!manifestRes || manifestRes.status !== 200) return;
+    const manifest = await manifestRes.json();
+    const assetUrls = Array.isArray(manifest?.assets) ? manifest.assets : [];
+    await Promise.allSettled(
+      assetUrls.map(async (assetUrl) => {
+        try {
+          const existing = await cache.match(assetUrl);
+          if (existing) return;
+          const res = await fetch(assetUrl);
+          if (res && res.status === 200) {
+            await cache.put(assetUrl, res);
+          }
+        } catch (err) {
+          console.warn('[Service Worker] Precache manifest skip for:', assetUrl);
+        }
+      })
+    );
+  } catch (err) {
+    console.warn('[Service Worker] Precache manifest unavailable (dev or offline):', err?.message || err);
+  }
+}
+
 // Install Event - Pre-cache core app shell & bundled JS/CSS with resilient error handling
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -59,6 +85,7 @@ self.addEventListener('install', (event) => {
         if (indexHtmlText) {
           await cacheAssetsFromHtml(cache, indexHtmlText);
         }
+        await cacheAssetsFromPrecacheManifest(cache);
       })
       .then(() => self.skipWaiting())
   );
@@ -84,16 +111,18 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const requestUrl = new URL(event.request.url);
 
-  // Exclude API requests, uploads, WebSockets, dev tooling/modules, and non-GET methods from SW interception
+  // Exclude API requests, uploads, WebSockets, precache manifest, dev tooling/modules, and non-GET methods from SW interception
   if (
     requestUrl.pathname.startsWith('/api') || 
     requestUrl.pathname.startsWith('/uploads') || 
     requestUrl.pathname.startsWith('/src/') ||
     requestUrl.pathname.startsWith('/@') ||
+    requestUrl.pathname === '/precache-manifest.json' ||
     requestUrl.pathname.includes('/node_modules/') ||
     requestUrl.search.includes('v=') ||
     requestUrl.search.includes('t=') ||
-    event.request.url.includes('ws') ||
+    requestUrl.protocol === 'ws:' ||
+    requestUrl.protocol === 'wss:' ||
     event.request.method !== 'GET'
   ) {
     return; // Let browser handle natively
@@ -115,7 +144,8 @@ self.addEventListener('fetch', (event) => {
               cache.put('/', cloneForRoot);
               try {
                 const text = await cloneForText.text();
-                cacheAssetsFromHtml(cache, text);
+                await cacheAssetsFromHtml(cache, text);
+                await cacheAssetsFromPrecacheManifest(cache);
               } catch (_) {}
             });
           }

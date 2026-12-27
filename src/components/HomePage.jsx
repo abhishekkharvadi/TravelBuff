@@ -40,7 +40,13 @@ import {
   X
 } from 'lucide-react';
 import { db } from '../clientDb.js';
-import { ALL_ATLAS_COUNTRIES, WORLD_ATLAS_GEO, iso2ToFlagEmoji } from '../utils/countryMatcher.js';
+import { WORLD_ATLAS_GEO } from '../utils/countryMatcher.js';
+import {
+  guessClientIntentLabel,
+  isMacPlatform,
+  pushRecentSearch,
+  useUniversalSearch
+} from '../hooks/useUniversalSearch.js';
 import { formatAppDate } from '../utils/dateFormatter.js';
 import {
   ATTENTION_PREFS_EVENT,
@@ -49,6 +55,7 @@ import {
   computeClientAttentionItems,
   createDraftTripFromAiPlan,
   ignoreAttentionItem,
+  markPlaceVisitedFromInbox,
   markTripCompletedFromInbox,
   partitionAttentionItems,
   readAttentionDismissals,
@@ -75,8 +82,6 @@ import {
 } from '../utils/travelGuardrail.js';
 import { trackAiTierCall, trackApiCall } from '../utils/apiTracker.js';
 
-const RECENT_SEARCHES_KEY = 'tb_home_recent_searches';
-
 function getTimeGreeting() {
   const hr = new Date().getHours();
   if (hr < 12) return 'Good morning';
@@ -92,36 +97,6 @@ function normalizePhotoUrl(raw) {
     return trimmed;
   }
   return `/${trimmed}`;
-}
-
-function readRecentSearches() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(RECENT_SEARCHES_KEY) || '[]');
-    return Array.isArray(raw) ? raw.filter((s) => typeof s === 'string' && s.trim()).slice(0, 5) : [];
-  } catch {
-    return [];
-  }
-}
-
-function pushRecentSearch(query) {
-  const clean = String(query || '').trim();
-  if (clean.length < 2) return readRecentSearches();
-  const next = [clean, ...readRecentSearches().filter((s) => s.toLowerCase() !== clean.toLowerCase())].slice(0, 5);
-  try {
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
-  } catch (_) {}
-  return next;
-}
-
-function guessClientIntentLabel(q) {
-  const text = String(q || '').trim();
-  if (/\b(news|headlines|advisory|strike|protest|closure|earthquake|typhoon|wildfire|safety|happening)\b/i.test(text)) {
-    return { mode: 'destination_news', icon: '📰', label: `Get travel news & summary for "${text}"` };
-  }
-  if (/\b(plan|build|create|itinerary|weekend|day\s+trip|\d+[- ]?days?)\b/i.test(text)) {
-    return { mode: 'trip_plan', icon: '✈️', label: `Build an actionable trip plan for "${text}"` };
-  }
-  return { mode: 'auto', icon: '✨', label: `Ask Travel AI about "${text}"` };
 }
 
 function buildTripDayOptions(trip) {
@@ -159,6 +134,11 @@ export default function HomePage({
   userId,
   userDisplayName,
   syncStatus,
+  aiConfiguredHint = false,
+  ownTracksCheckinItems = [],
+  onConsumeOwnTracksCheckin,
+  initialAiQuery = null,
+  onClearInitialAiQuery,
   onNavigateTab,
   onOpenTrip,
   onOpenTripTab,
@@ -189,7 +169,8 @@ export default function HomePage({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [highlightedIdx, setHighlightedIdx] = useState(-1);
-  const [recentSearches, setRecentSearches] = useState(() => readRecentSearches());
+  const recordRecentRef = useRef(null);
+  const lastHandledInitialAiTsRef = useRef(0);
 
   const [aiResponse, setAiResponse] = useState(null);
   const [aiLoading, setAiLoading] = useState(false);
@@ -202,6 +183,7 @@ export default function HomePage({
   const [showChangeCityInput, setShowChangeCityInput] = useState(false);
   const lastAiRequestRef = useRef({ query: '', mode: 'auto' });
   const aiAbortRef = useRef(null);
+  const handleAskAiRef = useRef(null);
 
   // Actionable Inline Mini-Trip Builder state
   const [draftTripName, setDraftTripName] = useState('');
@@ -223,6 +205,7 @@ export default function HomePage({
   const [noteSavedMsg, setNoteSavedMsg] = useState('');
   const [actionBanner, setActionBanner] = useState('');
   const [completingTripId, setCompletingTripId] = useState(null);
+  const [markingCheckinId, setMarkingCheckinId] = useState(null);
   const [attentionDismissals, setAttentionDismissals] = useState(() => readAttentionDismissals(userId));
   const [homeSnoozeOpenId, setHomeSnoozeOpenId] = useState(null);
   const [homeShowHidden, setHomeShowHidden] = useState(false);
@@ -290,21 +273,25 @@ export default function HomePage({
     return () => document.removeEventListener('mousedown', onDocDown);
   }, []);
 
-  // Cmd+K / Ctrl+K focuses centerpiece search input on Home
+  // Focus centerpiece search when App.jsx dispatches Cmd+K / Ctrl+K on online Home
   useEffect(() => {
+    const onFocusHomeSearch = () => {
+      searchInputRef.current?.focus();
+      setSearchFocused(true);
+    };
     const onKeyDown = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        setSearchFocused(true);
-      } else if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
+      if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
         setSearchFocused(false);
         setHighlightedIdx(-1);
         searchInputRef.current?.blur();
       }
     };
+    window.addEventListener('tb_focus_home_search', onFocusHomeSearch);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('tb_focus_home_search', onFocusHomeSearch);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const hasLoadedSummaryRef = useRef(false);
@@ -481,20 +468,22 @@ export default function HomePage({
     };
   }, [dexieTrips]);
 
-  // Reactive Needs Attention items (merges live Dexie trip tasks + server pending AI imports, partitioned by snooze/ignore)
+  // Reactive Needs Attention items (merges live Dexie trip tasks, OwnTracks check-ins, and server pending AI imports)
   const { activeItems: attentionItems, hiddenItems: hiddenAttentionItems } = useMemo(() => {
     const computed = computeClientAttentionItems({
       trips: dexieTrips,
       itineraries: dexieItineraries,
       reservations: dexieReservations,
+      places: dexiePlaces,
+      ownTracksCheckinItems,
       pendingAiImportsCount: summary?.quickInbox?.pendingAiImportsCount || 0,
       pendingGuidesCount: summary?.quickInbox?.pendingGuidesCount || 0
     });
     const rawList = computed.length > 0 ? computed : (Array.isArray(summary?.attentionItems) ? summary.attentionItems : []);
     return partitionAttentionItems(rawList, attentionDismissals);
-  }, [dexieTrips, dexieItineraries, dexieReservations, summary, attentionDismissals]);
+  }, [dexieTrips, dexieItineraries, dexieReservations, dexiePlaces, ownTracksCheckinItems, summary, attentionDismissals]);
 
-  const aiConfigured = Boolean(summary?.aiConfigured);
+  const aiConfigured = Boolean(summary ? summary.aiConfigured : aiConfiguredHint);
   const weatherEnabled = weatherPrefs.enabled && (summary ? summary.weatherEnabled !== false : true);
   const tempUnit = weatherPrefs.unit || summary?.tempUnit || 'C';
   const greetingName = summary?.userDisplayName || userDisplayName || 'Traveler';
@@ -625,126 +614,6 @@ export default function HomePage({
     [onLaunchNewTrip, onNavigateTab, onOpenTripMode, onOpenImport, onOpenAccount, onOpenFeedback, onOpenNotifications, attentionItems.length]
   );
 
-  // Expanded Instant Local Search (Trips, Locations, Places, Collections, Countries, Reservations, Notes, Tags, Commands)
-  const localSearchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return null;
-
-    const tripNameById = new Map(dexieTrips.map((t) => [String(t.id), t.name]));
-    const locNameById = new Map(dexieLocations.map((l) => [String(l.id), l.name]));
-
-    const trips = dexieTrips
-      .filter((t) => String(t.name || '').toLowerCase().includes(q))
-      .slice(0, 4);
-
-    const locations = dexieLocations
-      .filter(
-        (l) =>
-          !l.is_archived &&
-          (String(l.name || '').toLowerCase().includes(q) ||
-            String(l.country || '').toLowerCase().includes(q) ||
-            String(l.state || '').toLowerCase().includes(q))
-      )
-      .slice(0, 5);
-
-    const places = dexiePlaces
-      .filter(
-        (p) =>
-          !p.is_archived &&
-          (String(p.name || '').toLowerCase().includes(q) ||
-            String(p.category || '').toLowerCase().includes(q) ||
-            String(p.notes || '').toLowerCase().includes(q))
-      )
-      .slice(0, 5)
-      .map((p) => ({ ...p, parentName: locNameById.get(String(p.location_id)) || '' }));
-
-    const collections = dexieCollections
-      .filter((c) => String(c.name || '').toLowerCase().includes(q))
-      .slice(0, 3);
-
-    // Countries (World Atlas deep-link)
-    const countries = ALL_ATLAS_COUNTRIES.filter(
-      (c) => c.name.toLowerCase().includes(q) || c.iso2.toLowerCase() === q
-    ).slice(0, 3);
-
-    // Reservations (airlines, hotels, PNRs, confirmation numbers)
-    const reservations = dexieReservations
-      .filter((r) => {
-        const hay = `${r.title || ''} ${r.type || ''} ${typeof r.details === 'string' ? r.details : JSON.stringify(r.details || '')}`.toLowerCase();
-        return hay.includes(q);
-      })
-      .slice(0, 3)
-      .map((r) => ({ ...r, tripName: tripNameById.get(String(r.trip_id)) || 'Trip' }));
-
-    // Trip Notes
-    const notes = dexieTripNotes
-      .filter((n) => `${n.title || ''} ${n.content || ''} ${n.category || ''}`.toLowerCase().includes(q))
-      .slice(0, 3)
-      .map((n) => ({ ...n, tripName: tripNameById.get(String(n.trip_id)) || 'Trip' }));
-
-    // Tags matching query -> surface tagged locations/places
-    const cleanTagQ = q.replace(/^#/, '');
-    const matchingTagIds = new Set(
-      dexieTags.filter((t) => String(t.name || '').toLowerCase().includes(cleanTagQ)).map((t) => String(t.id))
-    );
-    const taggedMatches = [];
-    if (matchingTagIds.size > 0) {
-      const seenTagged = new Set();
-      for (const et of dexieEntityTags) {
-        if (!matchingTagIds.has(String(et.tag_id))) continue;
-        const eid = String(et.entity_id);
-        if (seenTagged.has(eid)) continue;
-        const tagObj = dexieTags.find((t) => String(t.id) === String(et.tag_id));
-        const loc = dexieLocations.find((l) => String(l.id) === eid && !l.is_archived);
-        if (loc) {
-          seenTagged.add(eid);
-          taggedMatches.push({ id: loc.id, name: loc.name, entityType: 'location', locationId: loc.id, isFolder: loc.is_folder === 1, tagName: tagObj?.name || '' });
-        } else {
-          const pl = dexiePlaces.find((p) => String(p.id) === eid && !p.is_archived);
-          if (pl) {
-            seenTagged.add(eid);
-            taggedMatches.push({ id: pl.id, name: pl.name, entityType: 'place', locationId: pl.location_id, isFolder: false, tagName: tagObj?.name || '' });
-          }
-        }
-        if (taggedMatches.length >= 3) break;
-      }
-    }
-
-    // Matching Quick Commands (supports both direct substring and multi-word token matching)
-    const queryTokens = q.split(/\s+/).filter(Boolean);
-    const commands = quickCommands
-      .filter((cmd) => {
-        const haystack = `${cmd.label} ${cmd.meta || ''} ${cmd.keywords || ''}`.toLowerCase();
-        if (haystack.includes(q)) return true;
-        return queryTokens.length > 1 && queryTokens.every((tok) => haystack.includes(tok));
-      })
-      .slice(0, 5);
-
-    const total =
-      trips.length +
-      locations.length +
-      places.length +
-      collections.length +
-      countries.length +
-      reservations.length +
-      notes.length +
-      taggedMatches.length +
-      commands.length;
-
-    return { trips, locations, places, collections, countries, reservations, notes, taggedMatches, commands, total };
-  }, [
-    searchQuery,
-    dexieTrips,
-    dexieLocations,
-    dexiePlaces,
-    dexieCollections,
-    dexieReservations,
-    dexieTripNotes,
-    dexieTags,
-    dexieEntityTags,
-    quickCommands
-  ]);
-
   // Elapsed seconds ticker while an AI query is in-flight + abort cleanup on unmount
   useEffect(() => {
     if (!aiLoading) {
@@ -764,6 +633,7 @@ export default function HomePage({
         try { aiAbortRef.current.abort('unmount'); } catch (_) {}
         aiAbortRef.current = null;
       }
+      setAiLoading(false);
     };
   }, []);
 
@@ -804,7 +674,8 @@ export default function HomePage({
       try { aiAbortRef.current.abort('superseded'); } catch (_) {}
       aiAbortRef.current = null;
     }
-    setRecentSearches(pushRecentSearch(q));
+    if (recordRecentRef.current) recordRecentRef.current(q);
+    else pushRecentSearch(q);
     lastAiRequestRef.current = { query: q, mode };
     setAiError('');
     setAiErrorMeta(null);
@@ -912,12 +783,15 @@ export default function HomePage({
       }
     } finally {
       clearTimeout(clientTimer);
-      if (aiAbortRef.current === ctrl) {
-        aiAbortRef.current = null;
+      if (aiAbortRef.current === ctrl || aiAbortRef.current === null) {
+        if (aiAbortRef.current === ctrl) {
+          aiAbortRef.current = null;
+        }
         setAiLoading(false);
       }
     }
   };
+  handleAskAiRef.current = handleAskAi;
 
   const handleUseBrowserLocation = () => {
     setLocationPromptNote('');
@@ -957,220 +831,57 @@ export default function HomePage({
     handleAskAi(rewritten, origMode === 'rejected' ? 'auto' : origMode);
   };
 
-  // Build flat keyboard-navigable dropdown entries (supports ↑ / ↓ / Enter seamlessly!)
-  const dropdownNavItems = useMemo(() => {
-    const items = [];
-    const q = searchQuery.trim();
+  // Handle Travel AI handoff dispatched from global Cmd+K Command Palette (StrictMode-safe)
+  useEffect(() => {
+    if (!initialAiQuery?.query || !aiConfigured || !token) return undefined;
+    if (initialAiQuery.ts && initialAiQuery.ts === lastHandledInitialAiTsRef.current) return undefined;
+    let cancelled = false;
+    const targetQuery = initialAiQuery.query;
+    const targetMode = initialAiQuery.mode || 'auto';
+    const targetTs = initialAiQuery.ts || Date.now();
+    // Defer by a macrotask so React StrictMode's simulated unmount cancels before mutating refs,
+    // starting the fetch, or clearing initialAiQuery.
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      if (targetTs && targetTs === lastHandledInitialAiTsRef.current) return;
+      lastHandledInitialAiTsRef.current = targetTs;
+      setSearchQuery(targetQuery);
+      handleAskAiRef.current?.(targetQuery, targetMode);
+      onClearInitialAiQuery?.();
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [initialAiQuery, aiConfigured, token]);
 
-    if (!q) {
-      recentSearches.forEach((rec, i) => {
-        items.push({
-          key: `recent-${i}`,
-          group: 'Recent Searches',
-          icon: 'clock',
-          main: rec,
-          meta: 'Search again',
-          onSelect: () => {
-            setSearchQuery(rec);
-            setSearchFocused(true);
-            setHighlightedIdx(0);
-          }
-        });
-      });
-      quickCommands
-        .filter((cmd) => cmd.showOnEmpty)
-        .forEach((cmd) => {
-          items.push({
-            key: cmd.id,
-            group: 'Quick Commands',
-            icon: cmd.icon,
-            main: cmd.label,
-            meta: cmd.meta,
-            onSelect: () => {
-              setSearchFocused(false);
-              cmd.run();
-            }
-          });
-        });
-      return items;
-    }
-
-    if (localSearchResults) {
-      localSearchResults.trips.forEach((t) => {
-        items.push({
-          key: `trip-${t.id}`,
-          group: 'Trips',
-          icon: 'plane',
-          main: t.name,
-          meta: t.start_date ? formatAppDate(t.start_date) : `${t.length || 1}d`,
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(t.name));
-            setSearchQuery('');
-            setSearchFocused(false);
-            onOpenTrip?.(t.id);
-          }
-        });
-      });
-
-      localSearchResults.locations.forEach((l) => {
-        items.push({
-          key: `loc-${l.id}`,
-          group: 'Locations & Folders',
-          icon: l.is_folder === 1 ? 'folder' : 'mappin',
-          main: l.name,
-          meta: [l.state, l.country].filter(Boolean).join(', ') || (l.is_folder === 1 ? 'Folder' : 'Location'),
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(l.name));
-            setSearchQuery('');
-            setSearchFocused(false);
-            onOpenLocation?.(l.id, l.is_folder === 1);
-          }
-        });
-      });
-
-      localSearchResults.places.forEach((p) => {
-        items.push({
-          key: `place-${p.id}`,
-          group: 'Places of Visit',
-          icon: 'compass',
-          main: p.name,
-          meta: [p.category, p.parentName].filter(Boolean).join(' · '),
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(p.name));
-            setSearchQuery('');
-            setSearchFocused(false);
-            if (p.location_id) onOpenLocation?.(p.location_id, false);
-          }
-        });
-      });
-
-      localSearchResults.reservations.forEach((r) => {
-        items.push({
-          key: `res-${r.id}`,
-          group: 'Reservations & Bookings',
-          icon: 'ticket',
-          main: r.title || r.type || 'Booking',
-          meta: `${r.tripName} · Reservations`,
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(q));
-            setSearchQuery('');
-            setSearchFocused(false);
-            if (onOpenTripTab) onOpenTripTab(r.trip_id, 'reservations');
-            else onOpenTrip?.(r.trip_id);
-          }
-        });
-      });
-
-      localSearchResults.notes.forEach((n) => {
-        items.push({
-          key: `note-${n.id}`,
-          group: 'Trip Notes',
-          icon: 'filetext',
-          main: n.title || n.category || 'Trip Note',
-          meta: `${n.tripName} · Notes`,
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(q));
-            setSearchQuery('');
-            setSearchFocused(false);
-            if (onOpenTripTab) onOpenTripTab(n.trip_id, 'media');
-            else onOpenTrip?.(n.trip_id);
-          }
-        });
-      });
-
-      localSearchResults.collections.forEach((c) => {
-        items.push({
-          key: `col-${c.id}`,
-          group: 'Collections',
-          icon: 'globe',
-          main: c.name,
-          meta: 'Collection',
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(c.name));
-            setSearchQuery('');
-            setSearchFocused(false);
-            onOpenCollection?.(c);
-          }
-        });
-      });
-
-      localSearchResults.countries.forEach((c) => {
-        items.push({
-          key: `country-${c.iso2}`,
-          group: 'World Atlas Countries',
-          icon: 'flag',
-          flag: iso2ToFlagEmoji(c.iso2),
-          main: c.name,
-          meta: `${c.continent} · Open in Atlas`,
-          onSelect: () => {
-            setRecentSearches(pushRecentSearch(c.name));
-            setSearchQuery('');
-            setSearchFocused(false);
-            if (onOpenAtlasCountry) onOpenAtlasCountry(c.iso2);
-            else onNavigateTab?.('atlas');
-          }
-        });
-      });
-
-      localSearchResults.taggedMatches.forEach((tm) => {
-        items.push({
-          key: `tag-${tm.entityType}-${tm.id}`,
-          group: 'Tagged Items',
-          icon: 'tag',
-          main: tm.name,
-          meta: `#${tm.tagName}`,
-          onSelect: () => {
-            setSearchQuery('');
-            setSearchFocused(false);
-            if (tm.locationId) onOpenLocation?.(tm.locationId, tm.isFolder);
-          }
-        });
-      });
-
-      localSearchResults.commands.forEach((cmd) => {
-        items.push({
-          key: `qcmd-${cmd.id}`,
-          group: 'Commands',
-          icon: cmd.icon,
-          main: cmd.label,
-          meta: cmd.meta,
-          onSelect: () => {
-            setSearchQuery('');
-            setSearchFocused(false);
-            cmd.run();
-          }
-        });
-      });
-    }
-
-    // Add Smart Travel AI Action Row at the bottom when AI is configured
-    if (aiConfigured) {
-      const intentMeta = guessClientIntentLabel(q);
-      items.push({
-        key: 'ai-ask-row',
-        group: localSearchResults?.total > 0 ? 'Travel AI' : 'Travel AI Concierge',
-        icon: 'sparkles',
-        isAiRow: true,
-        main: intentMeta.label,
-        meta: 'Enter ↵',
-        onSelect: () => handleAskAi(q, intentMeta.mode)
-      });
-    }
-
-    return items;
-  }, [
-    searchQuery,
-    recentSearches,
-    quickCommands,
+  // Shared Universal Search engine (keeps Home centerpiece bar 100% consistent with global Cmd+K Command Palette)
+  const isHomeOnline = !offlineFallback && syncStatus !== 'offline' && (typeof navigator === 'undefined' || navigator.onLine !== false);
+  const {
+    recordRecent,
     localSearchResults,
+    navItems: dropdownNavItems,
+    groupedNavItems: groupedDropdown
+  } = useUniversalSearch({
+    query: searchQuery,
+    setQuery: setSearchQuery,
+    dexieData: homeDexieData,
+    quickCommands,
     aiConfigured,
+    isOnline: isHomeOnline,
     onOpenTrip,
     onOpenTripTab,
     onOpenLocation,
     onOpenCollection,
     onOpenAtlasCountry,
-    onNavigateTab
-  ]);
+    onNavigateTab,
+    onAskAi: (q, mode) => handleAskAi(q, mode),
+    onAfterSelect: () => {
+      setSearchFocused(false);
+      setHighlightedIdx(-1);
+    }
+  });
+  recordRecentRef.current = recordRecent;
 
   // Reset highlight index when list shrinks
   useEffect(() => {
@@ -1191,20 +902,6 @@ export default function HomePage({
   // STRICT SINGLE-CARD RULE: never show local dropdown while AI is loading, showing a response, or showing an error
   const showSearchDropdown = Boolean(searchFocused && !aiLoading && !aiResponse && !aiError && (dropdownNavItems.length > 0 || searchQuery.trim()));
 
-  // Grouped view of dropdownNavItems while preserving exact flat index for ↑ / ↓ navigation
-  const groupedDropdown = useMemo(() => {
-    const groups = [];
-    let current = null;
-    dropdownNavItems.forEach((item, flatIndex) => {
-      if (!current || current.title !== item.group) {
-        current = { title: item.group, items: [] };
-        groups.push(current);
-      }
-      current.items.push({ ...item, flatIndex });
-    });
-    return groups;
-  }, [dropdownNavItems]);
-
   const handleSearchKeyDown = (e) => {
     if (e.key === 'ArrowDown') {
       if (!showSearchDropdown) {
@@ -1224,7 +921,13 @@ export default function HomePage({
     } else if (e.key === 'Enter') {
       if (showSearchDropdown && highlightedIdx >= 0 && dropdownNavItems[highlightedIdx]) {
         e.preventDefault();
-        dropdownNavItems[highlightedIdx].onSelect();
+        const chosen = dropdownNavItems[highlightedIdx];
+        chosen.onSelect();
+        if (chosen.keepOpen) {
+          setSearchFocused(true);
+          setHighlightedIdx(0);
+          searchInputRef.current?.focus();
+        }
       } else if (searchQuery.trim() && aiConfigured && (!localSearchResults || localSearchResults.total === 0)) {
         e.preventDefault();
         const intentMeta = guessClientIntentLabel(searchQuery);
@@ -1381,6 +1084,19 @@ export default function HomePage({
       setSummaryRefreshTick((t) => t + 1);
     } finally {
       setCompletingTripId(null);
+    }
+  };
+
+  const handleMarkCheckinVisitedAction = async (item) => {
+    if (!item?.placeId || markingCheckinId) return;
+    setMarkingCheckinId(item.placeId);
+    try {
+      await markPlaceVisitedFromInbox(item.placeId, item.locationId);
+      onConsumeOwnTracksCheckin?.(item.placeId);
+      setActionBanner(`Marked "${item.placeName || 'stop'}" visited ✓ · World Atlas updated!`);
+      setSummaryRefreshTick((t) => t + 1);
+    } finally {
+      setMarkingCheckinId(null);
     }
   };
 
@@ -1611,7 +1327,7 @@ export default function HomePage({
                 <span>{aiLoading ? 'Thinking...' : 'Ask AI'}</span>
               </button>
             ) : (
-              <kbd className="tb-home-search-kbd" aria-hidden="true">⌘K</kbd>
+              <kbd className="tb-home-search-kbd" aria-hidden="true">{isMacPlatform() ? '⌘K' : 'Ctrl K'}</kbd>
             )}
           </form>
 
@@ -1741,7 +1457,14 @@ export default function HomePage({
                             className={`tb-search-row ${isActive ? 'is-highlighted' : ''} ${item.isAiRow ? 'is-ai-action' : ''}`}
                             onMouseEnter={() => setHighlightedIdx(item.flatIndex)}
                             onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => item.onSelect()}
+                            onClick={() => {
+                              item.onSelect();
+                              if (item.keepOpen) {
+                                setSearchFocused(true);
+                                setHighlightedIdx(0);
+                                searchInputRef.current?.focus();
+                              }
+                            }}
                           >
                             {renderDropdownIcon(item)}
                             <span className="tb-search-row-main">{item.main}</span>
@@ -2873,7 +2596,17 @@ export default function HomePage({
                           {item.subtitle && <span>{item.subtitle}</span>}
                         </div>
                         <div className="tb-attention-actions">
-                          {item.kind === 'overdue_trip' ? (
+                          {item.kind === 'owntracks_checkin' ? (
+                            <button
+                              type="button"
+                              className="tb-attention-cta is-emerald"
+                              disabled={markingCheckinId === item.placeId}
+                              onClick={() => handleMarkCheckinVisitedAction(item)}
+                            >
+                              <Check size={12} aria-hidden="true" />
+                              <span>{markingCheckinId === item.placeId ? 'Saving...' : 'Mark Visited'}</span>
+                            </button>
+                          ) : item.kind === 'overdue_trip' ? (
                             <button
                               type="button"
                               className="tb-attention-cta is-emerald"

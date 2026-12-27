@@ -1320,6 +1320,8 @@ export default function SettingsComponent({ token, userId, username, displayName
   const [owntracksRecorderLastAutoSync, setOwnTracksRecorderLastAutoSync] = useState(null);
   const [owntracksRecorderLastSyncStatus, setOwnTracksRecorderLastSyncStatus] = useState(null);
   const [recorderCadenceSaved, setRecorderCadenceSaved] = useState(false);
+  const [owntracksCheckinLibraryPlaces, setOwnTracksCheckinLibraryPlaces] = useState(true);
+  const [checkinLibrarySaved, setCheckinLibrarySaved] = useState(false);
   const [recorderTestStatus, setRecorderTestStatus] = useState(null); // 'testing' | 'success' | 'error' | null
   const [recorderTestMsg, setRecorderTestMsg] = useState('');
   const [recorderSyncStatus, setRecorderSyncStatus] = useState(null); // 'syncing' | 'success' | 'error' | null
@@ -2148,6 +2150,12 @@ export default function SettingsComponent({ token, userId, username, displayName
           setOwnTracksRecorderPassword(data.config.owntracks_recorder_password || '');
           setOwnTracksRecorderPullCadence(data.config.owntracks_recorder_pull_cadence || '1d');
           setOwnTracksRecorderLastAutoSync(data.config.owntracks_recorder_last_auto_sync || null);
+          setOwnTracksCheckinLibraryPlaces(
+            data.config.owntracks_checkin_library_places === undefined ||
+            data.config.owntracks_checkin_library_places === null
+              ? true
+              : Boolean(Number(data.config.owntracks_checkin_library_places))
+          );
           if (data.config.owntracks_recorder_last_sync_status) {
             try {
               setOwnTracksRecorderLastSyncStatus(JSON.parse(data.config.owntracks_recorder_last_sync_status));
@@ -2337,6 +2345,7 @@ export default function SettingsComponent({ token, userId, username, displayName
         time_format: fieldsToUpdate.time_format !== undefined ? fieldsToUpdate.time_format : current.time_format || '24h',
         default_landing_page: fieldsToUpdate.default_landing_page !== undefined ? fieldsToUpdate.default_landing_page : current.default_landing_page || 'home',
         atlas_include_owntracks: fieldsToUpdate.atlas_include_owntracks !== undefined ? (fieldsToUpdate.atlas_include_owntracks ? 1 : 0) : (current.atlas_include_owntracks ?? 0),
+        owntracks_checkin_library_places: fieldsToUpdate.owntracks_checkin_library_places !== undefined ? (fieldsToUpdate.owntracks_checkin_library_places ? 1 : 0) : (current.owntracks_checkin_library_places ?? 1),
         weather_enabled: fieldsToUpdate.weather_enabled !== undefined ? (fieldsToUpdate.weather_enabled ? 1 : 0) : (current.weather_enabled ?? 1),
         temp_unit: fieldsToUpdate.temp_unit !== undefined ? fieldsToUpdate.temp_unit : (current.temp_unit || 'C'),
         ai_settings: current.ai_settings || '{}'
@@ -2514,6 +2523,16 @@ export default function SettingsComponent({ token, userId, username, displayName
         if (Array.isArray(data.points)) {
           setRecorderSyncedPoints(data.points);
         }
+        // Immediately refresh global Bell & Home Needs Attention check-in hints without requiring a reload
+        window.dispatchEvent(
+          new CustomEvent('owntracks_logs_updated', {
+            detail: {
+              force: true,
+              source: 'recorder_manual',
+              insertedCount: Number(data.insertedCount) || 0
+            }
+          })
+        );
       } else {
         setRecorderSyncStatus('error');
         setRecorderSyncMsg(data.error || 'Failed to sync from OwnTracks Recorder.');
@@ -5058,6 +5077,57 @@ export default function SettingsComponent({ token, userId, username, displayName
                 )}
               </div>
             )}
+
+            {/* Auto-Check-In Scope Setting (applies to both Webhook and Recorder modes) */}
+            <div style={{
+              marginTop: '14px',
+              paddingTop: '12px',
+              borderTop: '1px solid var(--border-glass)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px'
+            }}>
+              <label style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                cursor: 'pointer',
+                fontSize: '0.84rem',
+                color: 'var(--text-primary)'
+              }}>
+                <input
+                  id="owntracks-checkin-library-toggle"
+                  type="checkbox"
+                  checked={owntracksCheckinLibraryPlaces}
+                  onChange={async (e) => {
+                    const nextVal = e.target.checked;
+                    setOwnTracksCheckinLibraryPlaces(nextVal);
+                    const ok = await saveFieldConfig({ owntracks_checkin_library_places: nextVal ? 1 : 0 });
+                    if (ok) {
+                      setCheckinLibrarySaved(true);
+                      setTimeout(() => setCheckinLibrarySaved(false), 2000);
+                      window.dispatchEvent(
+                        new CustomEvent('owntracks_logs_updated', {
+                          detail: { force: true, source: 'config_toggle' }
+                        })
+                      );
+                    }
+                  }}
+                  style={{ width: '16px', height: '16px', marginTop: '2px', accentColor: 'var(--accent-primary)', flexShrink: 0 }}
+                />
+                <span style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                  <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                    Suggest check-ins for unvisited Library Places (spontaneous day trips)
+                    {checkinLibrarySaved && (
+                      <span style={{ fontSize: '0.72rem', color: '#10b981', fontWeight: 600 }}>✓ Saved</span>
+                    )}
+                  </span>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                    Detect stays near unvisited saved Places in your Locations library even outside an active trip (past 7 days). Saved Home/Work addresses within 150m are automatically excluded.
+                  </span>
+                </span>
+              </label>
+            </div>
             </div>
           </details>
 

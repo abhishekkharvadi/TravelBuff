@@ -1,5 +1,24 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import airportsData from '../data/airports.json';
+
+// Lazy-loaded 646 KB airport index so TripPlanning and TripMode stay lightweight until airport search is opened
+let cachedAirportsData = null;
+let airportsLoadPromise = null;
+
+function loadAirportsDataset() {
+  if (cachedAirportsData) return Promise.resolve(cachedAirportsData);
+  if (!airportsLoadPromise) {
+    airportsLoadPromise = import('../data/airports.json')
+      .then((mod) => {
+        cachedAirportsData = Array.isArray(mod?.default) ? mod.default : [];
+        return cachedAirportsData;
+      })
+      .catch(() => {
+        airportsLoadPromise = null;
+        return [];
+      });
+  }
+  return airportsLoadPromise;
+}
 
 /**
  * AirportPicker component
@@ -15,7 +34,21 @@ export default function AirportPicker({
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [airportsData, setAirportsData] = useState(() => cachedAirportsData || []);
+  const [loadingAirports, setLoadingAirports] = useState(false);
   const containerRef = useRef(null);
+
+  const ensureAirportsLoaded = () => {
+    if (cachedAirportsData) {
+      if (airportsData.length === 0) setAirportsData(cachedAirportsData);
+      return;
+    }
+    setLoadingAirports(true);
+    loadAirportsDataset().then((list) => {
+      setAirportsData(list);
+      setLoadingAirports(false);
+    });
+  };
 
   // Sync display text from incoming value
   useEffect(() => {
@@ -44,7 +77,7 @@ export default function AirportPicker({
   // Fast offline filtering (capped at 15 matches for speed)
   const matches = useMemo(() => {
     const q = query.trim().toUpperCase();
-    if (!q || q.length < 2) return [];
+    if (!q || q.length < 2 || !airportsData.length) return [];
 
     // Exact IATA match priority
     const exactIata = airportsData.filter(a => a.code === q);
@@ -61,7 +94,7 @@ export default function AirportPicker({
     });
 
     return [...exactIata, ...startIata, ...otherMatches].slice(0, 15);
-  }, [query]);
+  }, [query, airportsData]);
 
   const handleSelect = (airport) => {
     setQuery(`${airport.code} - ${airport.name} (${airport.city || airport.country})`);
@@ -104,11 +137,13 @@ export default function AirportPicker({
           placeholder={placeholder}
           value={query}
           onChange={(e) => {
+            ensureAirportsLoaded();
             setQuery(e.target.value);
             setIsOpen(true);
             setHighlightIdx(0);
           }}
           onFocus={() => {
+            ensureAirportsLoaded();
             if (query.trim().length >= 2) setIsOpen(true);
           }}
           onKeyDown={handleKeyDown}
@@ -146,6 +181,24 @@ export default function AirportPicker({
           </button>
         )}
       </div>
+
+      {isOpen && loadingAirports && matches.length === 0 && (
+        <div style={{
+          position: 'absolute',
+          top: 'calc(100% + 4px)',
+          left: 0,
+          right: 0,
+          padding: '10px 12px',
+          background: 'var(--bg-surface-elevated, #1e1e2e)',
+          border: '1px solid var(--border-glass)',
+          borderRadius: '6px',
+          color: 'var(--text-secondary)',
+          fontSize: '0.78rem',
+          zIndex: 9999
+        }}>
+          Loading airports directory...
+        </div>
+      )}
 
       {isOpen && matches.length > 0 && (
         <div style={{

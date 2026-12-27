@@ -1609,6 +1609,7 @@ export const buildTripDateChangePatch = ({
   tripItineraries = [],
   tripReservations = [],
   tripExpenses = [],
+  tripNotes = [],
   shiftBookingsAndExpenses = true,
   currentSelectedDayDate = null
 } = {}) => {
@@ -1823,6 +1824,30 @@ export const buildTripDateChangePatch = ({
     });
   }
 
+  // 3b. Propagate explicit date-pinned trip_notes (clamp trimmed days onto new final day, never touch null/'none')
+  const scopedTripNotes = (tripNotes || []).filter(n => String(n.trip_id) === tripIdStr);
+  const updatedTripNotes = [];
+
+  if (isScheduleChanged && scopedTripNotes.length > 0 && newDays.length > 0) {
+    const lastNewDate = newDays[newDays.length - 1].date;
+    scopedTripNotes.forEach((note) => {
+      const rawNoteDate = typeof note.note_date === 'string' ? note.note_date.trim() : '';
+      if (!rawNoteDate || rawNoteDate.toLowerCase() === 'none') return;
+      const oldIdx = resolveOldDayIndex(rawNoteDate);
+      if (oldIdx >= 0) {
+        const targetDate = oldIdx < newDays.length ? newDays[oldIdx].date : lastNewDate;
+        if (note.note_date !== targetDate) {
+          updatedTripNotes.push({ ...note, note_date: targetDate, updated_at: new Date().toISOString() });
+        }
+      } else if (deltaDays !== null && deltaDays !== 0 && oldStartIso && oldEndIso && isIsoInRange(rawNoteDate, oldStartIso, oldEndIso)) {
+        const shiftedDate = addDaysToIso(rawNoteDate, deltaDays);
+        if (note.note_date !== shiftedDate) {
+          updatedTripNotes.push({ ...note, note_date: shiftedDate, updated_at: new Date().toISOString() });
+        }
+      }
+    });
+  }
+
   // 4. Compute remapped selected itinerary day for seamless UI focus
   let nextSelectedDayDate = newDays[0]?.date || null;
   if (currentSelectedDayDate) {
@@ -1840,6 +1865,7 @@ export const buildTripDateChangePatch = ({
     updatedItineraryItems,
     updatedReservations,
     updatedExpenses,
+    updatedTripNotes,
     nextSelectedDayDate,
     summary: {
       isDateChanged,
@@ -1849,6 +1875,7 @@ export const buildTripDateChangePatch = ({
       movedStopsCount,
       clampedStopsCount,
       remappedNotesMapsCount,
+      shiftedNotesCount: updatedTripNotes.length,
       inRangeReservationsCount,
       inRangeExpensesCount,
       inRangeTotalCount: inRangeReservationsCount + inRangeExpensesCount,
@@ -1867,7 +1894,8 @@ export const previewTripDateChangeImpact = ({
   newLength,
   tripItineraries = [],
   tripReservations = [],
-  tripExpenses = []
+  tripExpenses = [],
+  tripNotes = []
 } = {}) => {
   const patch = buildTripDateChangePatch({
     oldTrip,
@@ -1876,6 +1904,7 @@ export const previewTripDateChangeImpact = ({
     tripItineraries,
     tripReservations,
     tripExpenses,
+    tripNotes,
     shiftBookingsAndExpenses: true
   });
   if (!patch) return null;

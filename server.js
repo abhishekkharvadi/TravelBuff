@@ -34,6 +34,13 @@ import {
 } from './emailService.js';
 import { processMarkdownImport, geocode } from './importService.js';
 import {
+  detectCheckinCandidates,
+  filterPlacesAwayFromAddresses,
+  matchItineraryDateToTarget,
+  resolveLocalDayUnixBounds,
+  resolveTripDayNumber
+} from './utils/owntracksCheckin.js';
+import {
   isNonScenicWikiImage,
   isFlagOrEmblemImage,
   scoreScenicCandidate,
@@ -1130,6 +1137,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
     last_seen_version,
     default_landing_page,
     atlas_include_owntracks,
+    owntracks_checkin_library_places,
     weather_enabled,
     temp_unit,
     dismissed_notifications
@@ -1193,6 +1201,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         last_seen_version = COALESCE(?, last_seen_version),
         default_landing_page = COALESCE(?, default_landing_page, 'home'),
         atlas_include_owntracks = COALESCE(?, atlas_include_owntracks, 0),
+        owntracks_checkin_library_places = COALESCE(?, owntracks_checkin_library_places, 1),
         weather_enabled = COALESCE(?, weather_enabled, 1),
         temp_unit = COALESCE(?, temp_unit, 'C'),
         dismissed_notifications = COALESCE(?, dismissed_notifications, '{}')
@@ -1217,6 +1226,7 @@ app.post('/api/config', authenticateToken, async (req, res) => {
         last_seen_version !== undefined ? last_seen_version : null,
         default_landing_page !== undefined ? default_landing_page : null,
         atlas_include_owntracks !== undefined ? (atlas_include_owntracks ? 1 : 0) : null,
+        owntracks_checkin_library_places !== undefined ? (owntracks_checkin_library_places ? 1 : 0) : null,
         weather_enabled !== undefined ? (weather_enabled ? 1 : 0) : null,
         temp_unit !== undefined ? (temp_unit === 'F' ? 'F' : 'C') : null,
         effectiveDismissedNotifsStr,
@@ -1858,6 +1868,11 @@ async function syncOwnTracksRecorderForUser(
 
     if (insertedCount > 0) {
       notifyUserClients(userId);
+      notifyOwnTracksPing(userId, {
+        source: source === 'auto' ? 'recorder_auto' : 'recorder_manual',
+        insertedCount,
+        force: true
+      });
     }
 
     return {
@@ -2338,6 +2353,395 @@ app.get('/api/trips/:tripId/gps-tracks', authenticateToken, async (req, res) => 
       rawCount: logs.length,
       newPointsPulled,
       points
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// OwnTracks Auto-Check-In Dwell Candidates (v8.2.0)
+// Detects unvisited owned planned stops where user's OwnTracks GPS pings dwelled >= 15 min within 150m.
+app.get('/api/owntracks/checkin-candidates/:tripId', authenticateToken, async (req, res) => {
+  const { tripId } = req.params;
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+  try {
+    const trip = await db.get(
+      'SELECT id, user_id, name, start_date, end_date, length FROM trips WHERE id = ? AND user_id = ?',
+      [tripId, req.user.id]
+    );
+    if (!trip) {
+      const access = await getTripAccess(tripId, req.user.id);
+      if (access?.trip) {
+        // Shared trip collaborators cannot write to another owner's places rows; return empty cleanly
+        return res.json({ configured: false, candidates: [], reason: 'shared_trip' });
+      }
+      return res.status(404).json({ error: 'Trip not found' });
+    }
+
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const targetDate = isoDateRe.test(rawDate) ? rawDate : new Date().toISOString().slice(0, 10);
+    const tzOffsetMinutes = req.query.tzOffsetMinutes !== undefined ? Number(req.query.tzOffsetMinutes) : 0;
+    const bounds = resolveLocalDayUnixBounds(targetDate, tzOffsetMinutes);
+    if (!bounds) {
+      return res.status(400).json({ error: 'Valid YYYY-MM-DD date is required' });
+    }
+
+    // Fast-path exit: zero overhead for users without OwnTracks pings on this date
+    // Include +4h lookahead after endUnix so Significant-Changes stays crossing midnight resolve cleanly
+    const gpsLogs = await db.all(
+      `SELECT latitude, longitude, timestamp, accuracy, velocity
+       FROM gps_logs
+       WHERE user_id = ? AND timestamp >= ? AND timestamp <= ?
+       ORDER BY timestamp ASC`,
+      [req.user.id, bounds.startUnix, bounds.endUnix + 4 * 3600]
+    );
+
+    const hasDayPing = (gpsLogs || []).some(
+      (pt) => pt.timestamp >= bounds.startUnix && pt.timestamp <= bounds.endUnix
+    );
+    if (!hasDayPing) {
+      return res.json({ configured: false, date: targetDate, candidates: [] });
+    }
+
+    const allTripStops = await db.all(
+      `SELECT ii.id AS itinerary_id, ii.date, ii.place_id, ii.sequence_order,
+              p.name AS place_name, p.location_id, p.latitude, p.longitude, p.visited,
+              l.name AS location_name
+       FROM itinerary_items ii
+       INNER JOIN places p ON p.id = ii.place_id
+       LEFT JOIN locations l ON l.id = p.location_id
+       WHERE ii.trip_id = ?
+         AND p.user_id = ?
+         AND COALESCE(p.visited, 0) = 0
+         AND COALESCE(p.is_archived, 0) = 0
+         AND p.latitude IS NOT NULL
+         AND p.longitude IS NOT NULL
+       ORDER BY ii.sequence_order ASC`,
+      [tripId, req.user.id]
+    );
+
+    const dayNumber = resolveTripDayNumber(trip.start_date, targetDate);
+    const dayStops = (allTripStops || []).filter((row) =>
+      matchItineraryDateToTarget(row.date, targetDate, dayNumber)
+    );
+
+    const safeOffsetMin = Number.isFinite(tzOffsetMinutes) ? tzOffsetMinutes : 0;
+    const travelerTodayIso = new Date(Date.now() - safeOffsetMin * 60000).toISOString().slice(0, 10);
+    const nowUnix = targetDate === travelerTodayIso ? Math.floor(Date.now() / 1000) : null;
+
+    const candidates = detectCheckinCandidates({
+      stops: dayStops,
+      gpsLogs,
+      windowStartUnix: bounds.startUnix,
+      windowEndUnix: bounds.endUnix,
+      nowUnix
+    });
+
+    res.json({
+      configured: true,
+      date: targetDate,
+      candidates
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// OwnTracks Multi-Trip & Spontaneous Library Auto-Check-In Notifications (v8.2.0)
+// Surfaces recent (past 7 local days) high-confidence dwell check-ins across owned active/ongoing trips
+// AND (when enabled, default ON) unvisited saved Library Places for the global Bell and Home Needs Attention inbox.
+app.get('/api/owntracks/checkin-notifications', authenticateToken, async (req, res) => {
+  try {
+    const parsedOffset = req.query.tzOffsetMinutes !== undefined ? Number(req.query.tzOffsetMinutes) : 0;
+    const tzOffsetMinutes = Number.isFinite(parsedOffset) ? parsedOffset : 0;
+
+    // Compute the last 7 local dates [today .. 6 days ago] in the traveler's timezone
+    const nowMs = Date.now();
+    const nowUnixSec = Math.floor(nowMs / 1000);
+    const nowLocalMs = nowMs - tzOffsetMinutes * 60000;
+    const recentDates = [0, -1, -2, -3, -4, -5, -6].map((delta) =>
+      new Date(nowLocalMs + delta * 86400000).toISOString().slice(0, 10)
+    );
+    const latestDate = recentDates[0];
+    const earliestDate = recentDates[recentDates.length - 1];
+
+    const earliestBounds = resolveLocalDayUnixBounds(earliestDate, tzOffsetMinutes);
+    const latestBounds = resolveLocalDayUnixBounds(latestDate, tzOffsetMinutes);
+    if (!earliestBounds || !latestBounds) {
+      return res.json({ configured: false, items: [] });
+    }
+
+    // Fast-path exit (<1 ms): zero overhead for users without recent OwnTracks pings
+    const hasRecentPing = await db.get(
+      `SELECT 1 AS ok FROM gps_logs
+       WHERE user_id = ? AND timestamp >= ? AND timestamp <= ?
+       LIMIT 1`,
+      [req.user.id, earliestBounds.startUnix, latestBounds.endUnix]
+    );
+    if (!hasRecentPing) {
+      return res.json({ configured: false, items: [] });
+    }
+
+    const [recentGpsLogs, ownedTrips, userCfg] = await Promise.all([
+      db.all(
+        `SELECT latitude, longitude, timestamp, accuracy, velocity
+         FROM gps_logs
+         WHERE user_id = ? AND timestamp >= ? AND timestamp <= ?
+         ORDER BY timestamp ASC`,
+        [req.user.id, earliestBounds.startUnix, latestBounds.endUnix]
+      ),
+      db.all(
+        `SELECT id, name, start_date, end_date, length, notes
+         FROM trips
+         WHERE user_id = ? AND COALESCE(visited, 0) = 0`,
+        [req.user.id]
+      ),
+      db.get(
+        'SELECT owntracks_checkin_library_places FROM user_configs WHERE user_id = ?',
+        [req.user.id]
+      )
+    ]);
+
+    const includeLibraryPlaces =
+      userCfg?.owntracks_checkin_library_places === undefined ||
+      userCfg?.owntracks_checkin_library_places === null
+        ? true
+        : Boolean(Number(userCfg.owntracks_checkin_library_places));
+
+    const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const formatShortIso = (isoStr) => {
+      const m = String(isoStr || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (!m) return isoStr || '';
+      return `${SHORT_MONTHS[Number(m[2]) - 1]} ${Number(m[3])}`;
+    };
+
+    const addIsoDays = (isoStr, delta) => {
+      const m = String(isoStr || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (!m) return null;
+      return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + delta))
+        .toISOString()
+        .slice(0, 10);
+    };
+
+    const candidateTrips = [];
+    for (const trip of ownedTrips || []) {
+      let isPinnedActive = false;
+      try {
+        const parsed = typeof trip.notes === 'string' ? JSON.parse(trip.notes) : trip.notes;
+        isPinnedActive = parsed?.isActive === true;
+      } catch (_) {}
+
+      const startIso = trip.start_date && /^\d{4}-\d{2}-\d{2}/.test(trip.start_date)
+        ? trip.start_date.slice(0, 10)
+        : null;
+      const len = Math.max(1, Number(trip.length) || 1);
+      const endIso = trip.end_date && /^\d{4}-\d{2}-\d{2}/.test(trip.end_date)
+        ? trip.end_date.slice(0, 10)
+        : (startIso ? addIsoDays(startIso, len - 1) : null);
+
+      const overlapsRecent = Boolean(startIso && endIso && startIso <= latestDate && endIso >= earliestDate);
+      if (isPinnedActive || overlapsRecent) {
+        candidateTrips.push({ ...trip, startIso, endIso, isPinnedActive });
+      }
+    }
+
+    // Track which local days actually have GPS pings + precompute day bounds once
+    const activeDayBounds = new Map();
+    for (const iso of recentDates) {
+      const bounds = resolveLocalDayUnixBounds(iso, tzOffsetMinutes);
+      if (!bounds) continue;
+      const hasPing = (recentGpsLogs || []).some(
+        (pt) => pt.timestamp >= bounds.startUnix && pt.timestamp <= bounds.endUnix
+      );
+      if (hasPing) {
+        activeDayBounds.set(iso, bounds);
+      }
+    }
+
+    const bestByPlaceId = new Map();
+
+    // Pass 1: Active & ongoing trip itinerary stops (always take priority over Library matches)
+    for (const trip of candidateTrips) {
+      const allTripStops = await db.all(
+        `SELECT ii.id AS itinerary_id, ii.date, ii.place_id, ii.sequence_order,
+                p.name AS place_name, p.location_id, p.latitude, p.longitude, p.visited,
+                l.name AS location_name
+         FROM itinerary_items ii
+         INNER JOIN places p ON p.id = ii.place_id
+         LEFT JOIN locations l ON l.id = p.location_id
+         WHERE ii.trip_id = ?
+           AND p.user_id = ?
+           AND COALESCE(p.visited, 0) = 0
+           AND COALESCE(p.is_archived, 0) = 0
+           AND p.latitude IS NOT NULL
+           AND p.longitude IS NOT NULL
+         ORDER BY ii.sequence_order ASC`,
+        [trip.id, req.user.id]
+      );
+      if (!allTripStops || allTripStops.length === 0) continue;
+
+      for (const [targetDate, bounds] of activeDayBounds.entries()) {
+        if (trip.startIso && trip.endIso && (targetDate < trip.startIso || targetDate > trip.endIso)) {
+          continue;
+        }
+
+        const dayNumber = resolveTripDayNumber(trip.startIso, targetDate);
+        const dayStops = allTripStops.filter((row) =>
+          matchItineraryDateToTarget(row.date, targetDate, dayNumber)
+        );
+        if (dayStops.length === 0) continue;
+
+        // Pass full recentGpsLogs stream so cross-midnight departure pings resolve accurately
+        const candidates = detectCheckinCandidates({
+          stops: dayStops,
+          gpsLogs: recentGpsLogs,
+          windowStartUnix: bounds.startUnix,
+          windowEndUnix: bounds.endUnix,
+          nowUnix: targetDate === latestDate ? nowUnixSec : null
+        });
+
+        for (const cand of candidates) {
+          const placeKey = String(cand.placeId);
+          const nextItem = {
+            id: `ot_checkin_${trip.id}_${cand.placeId}_${targetDate}`,
+            priority: 1,
+            tone: 'emerald',
+            kind: 'owntracks_checkin',
+            source: 'trip',
+            tripId: trip.id,
+            tripName: trip.name || 'Active Trip',
+            placeId: cand.placeId,
+            locationId: cand.locationId || null,
+            placeName: cand.placeName,
+            locationName: cand.locationName || '',
+            date: targetDate,
+            dwellMinutes: cand.dwellMinutes,
+            closestMeters: cand.closestMeters,
+            detectionMethod: cand.detectionMethod,
+            title: `Visited ${cand.placeName}?`,
+            subtitle: `Spent ~${cand.dwellMinutes} min nearby · ${trip.name || 'Active Trip'}`,
+            actionLabel: 'Mark Visited'
+          };
+          const prev = bestByPlaceId.get(placeKey);
+          if (
+            !prev ||
+            nextItem.date > prev.date ||
+            (nextItem.date === prev.date && nextItem.dwellMinutes > prev.dwellMinutes)
+          ) {
+            bestByPlaceId.set(placeKey, nextItem);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Unvisited saved Library Places (spontaneous day trips outside active itineraries)
+    if (includeLibraryPlaces && activeDayBounds.size > 0 && recentGpsLogs.length > 0) {
+      let minLat = Infinity;
+      let maxLat = -Infinity;
+      let minLon = Infinity;
+      let maxLon = -Infinity;
+      for (const pt of recentGpsLogs) {
+        const lat = Number(pt.latitude);
+        const lon = Number(pt.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+      }
+
+      if (Number.isFinite(minLat) && Number.isFinite(minLon)) {
+        const PAD = 0.005; // ~550m coarse SQL bounding-box pad
+        const [rawLibraryPlaces, userAddresses] = await Promise.all([
+          db.all(
+            `SELECT p.id AS place_id, p.name AS place_name, p.location_id,
+                    p.latitude, p.longitude, p.visited,
+                    l.name AS location_name
+             FROM places p
+             LEFT JOIN locations l ON l.id = p.location_id
+             WHERE p.user_id = ?
+               AND COALESCE(p.visited, 0) = 0
+               AND COALESCE(p.is_archived, 0) = 0
+               AND COALESCE(l.is_archived, 0) = 0
+               AND p.latitude IS NOT NULL
+               AND p.longitude IS NOT NULL
+               AND p.latitude BETWEEN ? AND ?
+               AND p.longitude BETWEEN ? AND ?`,
+            [req.user.id, minLat - PAD, maxLat + PAD, minLon - PAD, maxLon + PAD]
+          ),
+          db.all(
+            `SELECT latitude, longitude
+             FROM user_addresses
+             WHERE user_id = ? AND latitude IS NOT NULL AND longitude IS NOT NULL`,
+            [req.user.id]
+          )
+        ]);
+
+        // Exclude Home/Work personal addresses (150m) and places already matched by an active trip
+        const candidateLibPlaces = filterPlacesAwayFromAddresses(rawLibraryPlaces || [], userAddresses || [])
+          .filter((p) => !bestByPlaceId.has(String(p.place_id)));
+
+        if (candidateLibPlaces.length > 0) {
+          for (const [targetDate, bounds] of activeDayBounds.entries()) {
+            const libCandidates = detectCheckinCandidates({
+              stops: candidateLibPlaces,
+              gpsLogs: recentGpsLogs,
+              windowStartUnix: bounds.startUnix,
+              windowEndUnix: bounds.endUnix,
+              nowUnix: targetDate === latestDate ? nowUnixSec : null
+            });
+
+            for (const cand of libCandidates) {
+              const placeKey = String(cand.placeId);
+              if (bestByPlaceId.get(placeKey)?.source === 'trip') continue;
+
+              const locLabel = cand.locationName || 'Saved Library Place';
+              const nextItem = {
+                id: `ot_checkin_lib_${cand.placeId}_${targetDate}`,
+                priority: 1,
+                tone: 'emerald',
+                kind: 'owntracks_checkin',
+                source: 'library',
+                tripId: null,
+                tripName: null,
+                placeId: cand.placeId,
+                locationId: cand.locationId || null,
+                placeName: cand.placeName,
+                locationName: cand.locationName || '',
+                date: targetDate,
+                dwellMinutes: cand.dwellMinutes,
+                closestMeters: cand.closestMeters,
+                detectionMethod: cand.detectionMethod,
+                title: `Visited ${cand.placeName}?`,
+                subtitle: `Spent ~${cand.dwellMinutes} min nearby · ${locLabel} · ${formatShortIso(targetDate)}`,
+                actionLabel: 'Mark Visited'
+              };
+              const prev = bestByPlaceId.get(placeKey);
+              if (
+                !prev ||
+                nextItem.date > prev.date ||
+                (nextItem.date === prev.date && nextItem.dwellMinutes > prev.dwellMinutes)
+              ) {
+                bestByPlaceId.set(placeKey, nextItem);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const items = Array.from(bestByPlaceId.values())
+      .sort((a, b) => {
+        if (a.date !== b.date) return b.date.localeCompare(a.date);
+        if (a.source !== b.source) return a.source === 'trip' ? -1 : 1;
+        return (b.dwellMinutes || 0) - (a.dwellMinutes || 0);
+      })
+      .slice(0, 5);
+
+    res.json({
+      configured: true,
+      includeLibraryPlaces,
+      items
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -6682,8 +7086,8 @@ app.post('/api/trips/:id/clone', authenticateToken, async (req, res) => {
 
     for (const nt of srcNotes) {
       await db.run(
-        'INSERT INTO trip_notes (id, trip_id, title, content, category) VALUES (?, ?, ?, ?, ?)',
-        [crypto.randomUUID(), newTripId, nt.title || '', nt.content || '', nt.category || 'General']
+        'INSERT INTO trip_notes (id, trip_id, title, content, category, note_date) VALUES (?, ?, ?, ?, ?, ?)',
+        [crypto.randomUUID(), newTripId, nt.title || '', nt.content || '', nt.category || 'General', nt.note_date || null]
       );
     }
 
@@ -7532,14 +7936,15 @@ app.post('/api/trips/import', authenticateToken, async (req, res) => {
       const tripNotes = bundle.data.trip_notes || [];
       for (const n of tripNotes) {
         await db.run(
-          `INSERT INTO trip_notes (id, trip_id, title, content, category, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO trip_notes (id, trip_id, title, content, category, note_date, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             `tnote_${crypto.randomUUID()}`,
             newTripId,
             n.title || null,
             n.content || '',
             n.category || 'General',
+            n.note_date || null,
             n.created_at || new Date().toISOString(),
             n.updated_at || new Date().toISOString()
           ]
@@ -9152,7 +9557,11 @@ app.post('/api/backup/restore', async (req, res) => {
 // ==========================================
 app.use(express.static(join(__dirname, 'dist'), {
   setHeaders: (res, filePath) => {
-    if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+    if (
+      filePath.endsWith('sw.js') ||
+      filePath.endsWith('index.html') ||
+      filePath.endsWith('precache-manifest.json')
+    ) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
   }

@@ -17,6 +17,7 @@ import TripImmichAlbumModal from './TripImmichAlbumModal.jsx';
 import JourneyTransitBanner, { JourneyTransitManagerModal } from './JourneyTransitBanner.jsx';
 import { getFeaturedPhotoUrl } from '../utils/photoResolver.js';
 import { formatAppDate, formatAppDateTime, onDateFormatChange } from '../utils/dateFormatter.js';
+import { buildNoteDateOptions } from '../utils/noteDateUtils.js';
 import { calculateGpsOffRouteStatus } from '../utils/geoUtils.js';
 import { getVisits, appendVisitWithoutDuplicates, removeVisitByIdOrLink } from '../utils/immichUtils.js';
 import TripHeader from './trip/TripHeader.jsx';
@@ -554,12 +555,14 @@ export default function TripPlanning({
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
+  const [noteDate, setNoteDate] = useState('');
 
   const handleOpenAddTripNote = () => {
     setEditingTripNoteId(null);
     setNoteTitle('');
     setNoteContent('');
     setNoteCategory('General');
+    setNoteDate('');
     setShowTripNoteModal(true);
   };
 
@@ -569,12 +572,15 @@ export default function TripPlanning({
     setNoteTitle(note.title || '');
     setNoteContent(note.content || '');
     setNoteCategory(note.category || 'General');
+    setNoteDate(note.note_date || '');
     setShowTripNoteModal(true);
   };
 
   const handleAddTripNote = async (e) => {
     e.preventDefault();
     if (!noteContent.trim() || !selectedTrip) return;
+
+    const normalizedNoteDate = noteDate ? String(noteDate).trim() : null;
 
     if (editingTripNoteId) {
       const existing = notesList.find(n => String(n.id) === String(editingTripNoteId));
@@ -583,6 +589,7 @@ export default function TripPlanning({
         title: noteTitle.trim() || 'Trip Note',
         content: noteContent.trim(),
         category: noteCategory,
+        note_date: normalizedNoteDate,
         updated_at: new Date().toISOString()
       };
       await queueSyncAction('trip_notes', 'update', updatedNote);
@@ -593,6 +600,7 @@ export default function TripPlanning({
         title: noteTitle.trim() || 'Trip Note',
         content: noteContent.trim(),
         category: noteCategory,
+        note_date: normalizedNoteDate,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
@@ -603,11 +611,46 @@ export default function TripPlanning({
     setNoteTitle('');
     setNoteContent('');
     setNoteCategory('General');
+    setNoteDate('');
     setShowTripNoteModal(false);
   };
 
   const handleDeleteTripNote = async (id) => {
     await queueSyncAction('trip_notes', 'delete', { id });
+  };
+
+  const handleQuickCreateChecklist = async ({ title, content, category = 'Packing' }) => {
+    if (!selectedTrip || isReadOnlyTrip || !content) return;
+    const newNote = {
+      id: generateUUID(),
+      trip_id: selectedTrip.id,
+      title: (title || 'Packing Checklist').trim(),
+      content,
+      category: category || 'Packing',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'insert', newNote);
+  };
+
+  const handleAppendToChecklist = async (targetNote, { content, addedCount }) => {
+    if (!targetNote || isReadOnlyTrip || !addedCount) return;
+    const updatedNote = {
+      ...targetNote,
+      content,
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'update', updatedNote);
+  };
+
+  const handleQuickUpdateTripNoteContent = async (note, nextContent) => {
+    if (!note || isReadOnlyTrip) return;
+    const updatedNote = {
+      ...note,
+      content: nextContent,
+      updated_at: new Date().toISOString()
+    };
+    await queueSyncAction('trip_notes', 'update', updatedNote);
   };
   
   useEffect(() => {
@@ -832,9 +875,10 @@ export default function TripPlanning({
       newLength: Math.max(1, parseInt(editTripLength, 10) || 1),
       tripItineraries: itineraries,
       tripReservations: reservations,
-      tripExpenses: expenses
+      tripExpenses: expenses,
+      tripNotes: notesList
     });
-  }, [isEditingTripMeta, currentTrip, editTripStartDate, editTripLength, itineraries, reservations, expenses]);
+  }, [isEditingTripMeta, currentTrip, editTripStartDate, editTripLength, itineraries, reservations, expenses, notesList]);
   const [showTravelersModal, setShowTravelersModal] = useState(false);
   const [travelerModalMode, setTravelerModalMode] = useState('split'); // 'split' | 'travelers'
   const [travelerSearch, setTravelerSearch] = useState('');
@@ -7302,6 +7346,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   tripItineraries: itineraries,
                   tripReservations: reservations,
                   tripExpenses: expenses,
+                  tripNotes: notesList,
                   shiftBookingsAndExpenses: shiftBookingsOnDateChange,
                   currentSelectedDayDate: selectedItineraryDay
                 });
@@ -7316,6 +7361,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                 }
                 for (const exp of patch.updatedExpenses) {
                   await queueSyncAction('expenses', 'update', exp);
+                }
+                for (const note of (patch.updatedTripNotes || [])) {
+                  await queueSyncAction('trip_notes', 'update', note);
                 }
 
                 setSelectedTrip(patch.updatedTrip);
@@ -8710,6 +8758,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     tripImmichAlbums={tripImmichAlbums}
                     locations={locations}
                     notesList={notesList}
+                    itineraryDays={itineraryDays}
                     isReadOnlyTrip={isReadOnlyTrip}
                     printOptNotes={printOptNotes}
                     onOpenLinkAlbum={() => {
@@ -8724,6 +8773,9 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     onOpenAddNote={handleOpenAddTripNote}
                     onStartEditNote={handleStartEditTripNote}
                     onDeleteNote={handleDeleteTripNote}
+                    onQuickCreateChecklist={handleQuickCreateChecklist}
+                    onAppendToChecklist={handleAppendToChecklist}
+                    onUpdateNoteContent={handleQuickUpdateTripNoteContent}
                   />
                 </div>
               </TripTabPanel>
@@ -8774,6 +8826,26 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   <option value="Journal">📖 Travel Journal</option>
                 </select>
               </div>
+
+              {itineraryDays.length > 0 && (
+                <div className="form-group">
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Day / Date <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(surfaces on Trip Mode Today)</span>
+                  </label>
+                  <select
+                    className="form-control"
+                    value={noteDate}
+                    onChange={(e) => setNoteDate(e.target.value)}
+                    aria-label="Link note to a trip day or auto-detect"
+                  >
+                    {buildNoteDateOptions(itineraryDays).map((opt) => (
+                      <option key={opt.value || 'auto'} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="form-group">
                 <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>

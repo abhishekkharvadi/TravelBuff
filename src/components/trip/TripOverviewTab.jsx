@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { getDayColor } from '../../utils/dayColors.js';
 import { formatAppDate } from '../../utils/dateFormatter.js';
+import { parseChecklist, sortNotesChecklistsFirst } from '../../utils/checklistUtils.js';
 import {
   buildDayElements,
   computeTripSpotlightStatus,
@@ -977,27 +978,55 @@ export default function TripOverviewTab({
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {tripNotes.slice(0, 3).map(note => (
-                  <div
-                    key={note.id}
-                    style={{
-                      padding: '7px 10px',
-                      borderRadius: '8px',
-                      background: 'var(--bg-surface)',
-                      border: '1px solid var(--border-glass)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                      <strong style={{ fontSize: '0.8rem', color: 'var(--text-primary)' }}>{note.title || 'Trip Note'}</strong>
-                      <span style={{ fontSize: '0.66rem', color: 'var(--accent-primary)', fontWeight: 700, textTransform: 'uppercase' }}>
-                        {note.category || 'General'}
-                      </span>
+                {sortNotesChecklistsFirst(tripNotes).slice(0, 3).map(note => {
+                  const checklistStats = parseChecklist(note.content);
+                  const isPacking = String(note.category || '').toLowerCase() === 'packing';
+                  return (
+                    <div
+                      key={note.id}
+                      onClick={() => onNavigateTab?.('media')}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onNavigateTab?.('media');
+                        }
+                      }}
+                      style={{
+                        padding: '7px 10px',
+                        borderRadius: '8px',
+                        background: 'var(--bg-surface)',
+                        border: '1px solid var(--border-glass)',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                        <strong style={{ fontSize: '0.8rem', color: 'var(--text-primary)' }}>{note.title || 'Trip Note'}</strong>
+                        <span style={{ fontSize: '0.66rem', color: 'var(--accent-primary)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          {note.category || 'General'}
+                        </span>
+                      </div>
+                      {checklistStats.hasChecklist ? (
+                        <div className="tb-overview-checklist-preview">
+                          <span className="tb-overview-checklist-meta">
+                            ✓ {checklistStats.checkedCount}/{checklistStats.totalCount} {isPacking ? 'packed' : 'done'} ({checklistStats.percent}%)
+                          </span>
+                          <progress
+                            className={`tb-checklist-progress is-mini${checklistStats.percent === 100 ? ' is-done' : ''}`}
+                            value={checklistStats.checkedCount}
+                            max={Math.max(1, checklistStats.totalCount)}
+                            aria-hidden="true"
+                          />
+                        </div>
+                      ) : (
+                        <p className="trip-line-clamp-2" style={{ margin: '2px 0 0 0', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                          {note.content}
+                        </p>
+                      )}
                     </div>
-                    <p className="trip-line-clamp-2" style={{ margin: '2px 0 0 0', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                      {note.content}
-                    </p>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

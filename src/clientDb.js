@@ -78,6 +78,10 @@ db.version(13).stores({
   people: 'id, user_id, name, relation, immich_person_id, is_shared_external'
 });
 
+db.version(14).stores({
+  trip_notes: 'id, trip_id, category, note_date, created_at'
+});
+
 // Safe UUID generator supporting non-secure contexts
 export function generateUUID() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {

@@ -101,6 +101,7 @@ export async function initDatabase() {
       base_currency TEXT DEFAULT 'USD',
       default_landing_page TEXT DEFAULT 'home',
       atlas_include_owntracks INTEGER DEFAULT 0,
+      owntracks_checkin_library_places INTEGER DEFAULT 1,
       weather_enabled INTEGER DEFAULT 1,
       temp_unit TEXT DEFAULT 'C',
       dismissed_notifications TEXT DEFAULT '{}',
@@ -218,6 +219,7 @@ export async function initDatabase() {
       title TEXT,
       content TEXT NOT NULL,
       category TEXT DEFAULT 'General',
+      note_date TEXT DEFAULT NULL,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (trip_id) REFERENCES trips(id) ON DELETE CASCADE
@@ -462,6 +464,9 @@ export async function initDatabase() {
   await db.run('ALTER TABLE user_configs ADD COLUMN weather_enabled INTEGER DEFAULT 1').catch(() => {});
   await db.run("ALTER TABLE user_configs ADD COLUMN temp_unit TEXT DEFAULT 'C'").catch(() => {});
   await db.run("ALTER TABLE user_configs ADD COLUMN dismissed_notifications TEXT DEFAULT '{}'").catch(() => {});
+  await db.run('ALTER TABLE trip_notes ADD COLUMN note_date TEXT DEFAULT NULL').catch(() => {});
+  await db.run('ALTER TABLE user_configs ADD COLUMN owntracks_checkin_library_places INTEGER DEFAULT 1').catch(() => {});
+  await db.run('CREATE INDEX IF NOT EXISTS idx_gps_logs_user_ts ON gps_logs(user_id, timestamp)').catch(() => {});
 
   // Auto-promote earliest registered user to Admin if no admin exists yet
   try {

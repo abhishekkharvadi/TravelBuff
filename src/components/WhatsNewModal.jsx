@@ -1,8 +1,36 @@
 import React, { useEffect } from 'react';
-import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass, Home, Globe, Sun, Layers } from 'lucide-react';
+import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass, Home, Globe, Sun, Layers, Search, CheckSquare, Zap } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
+  {
+    icon: <Search size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Global ⌘K / Ctrl+K Command Palette (Planning Mode)',
+    badge: 'v8.2.0',
+    badgeColor: '#7c3aed',
+    desc: 'Press ⌘K (or Ctrl+K) or tap the compact top-bar Search pill from any Planning Mode page — Trips, World Atlas, Locations, Collections, or Settings — to jump instantly across Trips, Locations, Places, Reservations, Notes, Saved Guides, World Atlas Countries, Quick Actions (Switch to Trip Mode, Log Expense, Toggle Light/Dark Theme, Import), or hand off a Travel AI / Destination News query directly to Home. Pressing ⌘K on Home focuses the centerpiece bar directly.'
+  },
+  {
+    icon: <CheckSquare size={22} style={{ color: '#10b981' }} />,
+    title: 'Always-on-Top Offline Checklists & Date-Aware Trip Notes',
+    badge: 'v8.2.0',
+    badgeColor: '#059669',
+    desc: 'Interactive markdown checklists (- [ ] / - [x]) stay pinned at the top of Trip Notes, Trip Overview, and offline Trip Mode with live progress bars, 44px touch checkboxes, All / Remaining filters, Reset, inline "+ Add item", and 5 starter templates that smartly merge deduplicated items into your existing checklist by default (with an optional toggle for separate lists like Pre-Trip Tasks, Kids\' Bag, or Souvenirs). Plus, link any Trip Note to a specific day—or let TravelBuff auto-detect day/date mentions—so relevant reminders appear automatically in a collapsible "Notes for Today" card on Trip Mode\'s Today tab offline.'
+  },
+  {
+    icon: <Navigation size={22} style={{ color: '#06b6d4' }} />,
+    title: 'OwnTracks Auto-Check-In Hints (Trips, Library Day Trips & 🔔 Notifications)',
+    badge: 'v8.2.0',
+    badgeColor: '#0891b2',
+    desc: 'When OwnTracks detects a 15+ minute stay within 150m of an unvisited planned stop or saved Library Place (supporting both multi-ping tracks and battery-friendly Significant-Changes stationary gaps with velocity and departure-speed drive-by filtering, excluding saved Home/Work addresses), TravelBuff surfaces a calm 1-tap "Mark Visited ✓" suggestion in Trip Mode\'s Today tab and in your global 🔔 Bell & Home Needs Attention inbox (7-day lookback, refreshed instantly after Recorder pulls)—with unified Snooze, Ignore, and Restore that immediately lights up your World Atlas and Passport Stamps.'
+  },
+  {
+    icon: <Zap size={22} style={{ color: '#f59e0b' }} />,
+    title: 'Route-Level Code Splitting & Cold-Start Offline Trip Mode Pre-Cache',
+    badge: 'v8.2.0',
+    badgeColor: '#d97706',
+    desc: 'Split the monolithic 2.8 MB bundle into lean lazy-loaded route chunks, decoupled the 646 KB airports directory and 345 KB atlas geometry from initial startup (reducing initial JS boot by >80%), added calm route loading skeletons and smart offline fallback recovery, and introduced a build-time precache manifest so Trip Mode stays 100% offline-ready from first install.'
+  },
   {
     icon: <Smartphone size={22} style={{ color: '#8b5cf6' }} />,
     title: 'Redesigned 3-Tab Mobile Trip Mode & Thumb-Friendly Actions',
