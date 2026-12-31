@@ -30,6 +30,7 @@ import {
   getAuthTokenFallback
 } from './TravelerAvatar.jsx';
 import AnimatedCoverSlideshow from '../common/AnimatedCoverSlideshow.jsx';
+import { rankByRelevance, scoreWeightedFields } from '../../utils/searchRanking.js';
 
 const safeParseArray = (val) => {
   if (!val) return [];
@@ -153,18 +154,8 @@ export default function TripsDashboardView({
   }, [trips]);
 
   const filteredEntries = useMemo(() => {
-    const q = (tripSearchQuery || '').trim().toLowerCase();
-    return enrichedTrips.filter(({ trip, destinations, year, isInternational, notesDescription }) => {
-      if (q) {
-        const hayName = (trip.name || '').toLowerCase();
-        const hayNotes = (notesDescription || '').toLowerCase();
-        const hayDest = destinations.join(' ').toLowerCase();
-        const hayOwner = (trip.owner_display_name || trip.owner_username || '').toLowerCase();
-        if (!hayName.includes(q) && !hayNotes.includes(q) && !hayDest.includes(q) && !hayOwner.includes(q)) {
-          return false;
-        }
-      }
-
+    const rawQ = (tripSearchQuery || '').trim();
+    const baseFiltered = enrichedTrips.filter(({ trip, year, isInternational }) => {
       if (tripFilterStatus === 'completed' && trip.visited !== 1) return false;
       if (tripFilterStatus === 'planned' && trip.visited === 1) return false;
       if (tripFilterStatus === 'shared' && !isTripSharedAny(trip)) return false;
@@ -176,6 +167,20 @@ export default function TripsDashboardView({
 
       return true;
     });
+
+    if (!rawQ) return baseFiltered;
+
+    return rankByRelevance(baseFiltered, ({ trip, destinations, notesDescription }) =>
+      scoreWeightedFields(
+        [
+          { key: 'name', values: trip.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+          { key: 'destinations', values: destinations, weight: 0.62 },
+          { key: 'notes', values: notesDescription, weight: 0.32 },
+          { key: 'owner', values: [trip.owner_display_name, trip.owner_username], weight: 0.28 }
+        ],
+        rawQ
+      )
+    );
   }, [enrichedTrips, tripSearchQuery, tripFilterStatus, selectedYear, selectedScope]);
 
   // Select Active or Nearest Upcoming Trip for the Top Spotlight Card

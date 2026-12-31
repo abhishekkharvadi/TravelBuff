@@ -2,6 +2,14 @@ import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
 import { db } from './db.js';
+import {
+  TRAVELBUFF_WEBSITE_URL,
+  parseSafeInstanceUrl,
+  slugifyEmailTripName,
+  wrapEmailLayout
+} from './utils/tripEmailPayload.js';
+
+export { TRAVELBUFF_WEBSITE_URL, parseSafeInstanceUrl, wrapEmailLayout };
 
 let reminderInterval = null;
 
@@ -381,50 +389,16 @@ export async function sendEmail({ to, subject, html, text, replyTo }, overrideSe
   return sendRawSmtp(cfg, recipients, rawMime);
 }
 
-function wrapEmailLayout(title, subtitle, bodyHtml, appUrl = '') {
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-</head>
-<body style="margin:0;padding:0;background-color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#f8fafc;">
-  <div style="max-width:640px;margin:0 auto;padding:28px 16px;">
-    <div style="background:linear-gradient(135deg,#1e293b 0%,#0f172a 100%);border:1px solid rgba(148,163,184,0.2);border-radius:16px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,0.35);">
-      <div style="padding:24px 28px;background:linear-gradient(135deg,#3b82f6 0%,#6366f1 100%);color:#ffffff;">
-        <div style="font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;opacity:0.9;margin-bottom:6px;">✈️ TravelBuff</div>
-        <h1 style="margin:0;font-size:22px;font-weight:700;line-height:1.3;">${escapeHtml(title)}</h1>
-        ${subtitle ? `<p style="margin:6px 0 0 0;font-size:14px;opacity:0.92;">${escapeHtml(subtitle)}</p>` : ''}
-      </div>
-      <div style="padding:26px 28px;color:#e2e8f0;font-size:14px;line-height:1.6;">
-        ${bodyHtml}
-        ${
-          appUrl
-            ? `<div style="margin-top:26px;text-align:center;">
-                 <a href="${escapeHtml(appUrl)}" style="display:inline-block;padding:12px 24px;background:linear-gradient(135deg,#3b82f6,#6366f1);color:#ffffff;text-decoration:none;border-radius:10px;font-weight:600;font-size:14px;">Open TravelBuff</a>
-               </div>`
-            : ''
-        }
-      </div>
-      <div style="padding:16px 28px;background:rgba(15,23,42,0.7);border-top:1px solid rgba(148,163,184,0.12);font-size:12px;color:#94a3b8;text-align:center;">
-        Sent by your self-hosted TravelBuff instance
-      </div>
-    </div>
-  </div>
-</body>
-</html>`;
-}
-
 export async function sendTestEmail(toEmail, testSettings = null) {
   const existing = await getSmtpSettings(true);
   const cfg = testSettings ? resolveSmtpSettingsInput(testSettings, existing) : existing;
   const html = wrapEmailLayout(
     'SMTP Configuration Verified!',
     'Your TravelBuff instance is ready to send email notifications.',
-    `<p style="margin-top:0;">Hello,</p>
-     <p>This is a test email from your <strong>TravelBuff</strong> server (<code>${escapeHtml(cfg.host)}:${escapeHtml(cfg.port)}</code>).</p>
-     <p style="margin-bottom:0;">You can now use email notifications for trip sharing, emailing printable trip itineraries, expense settlement summaries, password recovery, and upcoming trip reminders.</p>`,
-    cfg.app_public_url
+    `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hello,</p>
+     <p class="tb-email-text" style="color:#1e293b;">This is a test email from your <strong class="tb-email-strong" style="color:#0f172a;">TravelBuff</strong> server (<code class="tb-email-code-inline" style="background-color:#e6ecf4;color:#0f172a;padding:2px 6px;border-radius:4px;">${escapeHtml(cfg.host)}:${escapeHtml(cfg.port)}</code>).</p>
+     <p class="tb-email-text" style="margin-bottom:0;color:#1e293b;">You can now use email notifications for trip sharing, emailing printable trip itineraries, expense settlement summaries, password recovery, and upcoming trip reminders.</p>`,
+    { audience: 'internal', instanceUrl: cfg.app_public_url }
   );
   return sendEmail(
     {
@@ -441,18 +415,23 @@ export async function sendTripSharedEmail({ toEmail, recipientName, ownerName, t
   const cfg = await getSmtpSettings(true);
   const roleLabel = permission === 'edit' ? 'Co-Editor (Can Edit)' : 'Viewer (View-Only)';
   const dateRange = startDate ? `${startDate}${endDate ? ` → ${endDate}` : ''}` : 'Flexible Dates';
+  const tripSlug = slugifyEmailTripName(tripName);
 
   const html = wrapEmailLayout(
     `${ownerName} shared a trip with you`,
     tripName,
-    `<p style="margin-top:0;">Hi <strong>${escapeHtml(recipientName || 'Traveler')}</strong>,</p>
-     <p><strong>${escapeHtml(ownerName)}</strong> has shared the trip <strong>"${escapeHtml(tripName)}"</strong> with your local TravelBuff account.</p>
-     <div style="background:rgba(30,41,59,0.8);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:16px;margin:18px 0;">
-       <div style="margin-bottom:8px;"><strong>📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
-       <div><strong>🔐 Access Level:</strong> <span style="color:#60a5fa;font-weight:600;">${escapeHtml(roleLabel)}</span></div>
+    `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hi <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(recipientName || 'Traveler')}</strong>,</p>
+     <p class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(ownerName)}</strong> has shared the trip <strong class="tb-email-strong" style="color:#0f172a;">"${escapeHtml(tripName)}"</strong> with your local TravelBuff account.</p>
+     <div class="tb-email-section" style="background-color:#f3f6fa;border:1px solid #dbe3ee;border-radius:10px;padding:16px;margin:18px 0;color:#1e293b;">
+       <div class="tb-email-text" style="margin-bottom:8px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
+       <div class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">🔐 Access Level:</strong> <span class="tb-email-link" style="color:#1d4ed8;font-weight:700;">${escapeHtml(roleLabel)}</span></div>
      </div>
-     <p style="margin-bottom:0;">Log in to TravelBuff and open the <strong>Trips</strong> tab to view the itinerary, reservations, and expenses.</p>`,
-    cfg.app_public_url
+     <p class="tb-email-text" style="margin-bottom:0;color:#1e293b;">Log in to TravelBuff and open the <strong class="tb-email-strong" style="color:#0f172a;">Trips</strong> tab to view the itinerary, reservations, and expenses.</p>`,
+    {
+      audience: 'internal',
+      instanceUrl: cfg.app_public_url,
+      deepLinkPath: tripSlug ? `#/trips/${tripSlug}` : ''
+    }
   );
 
   return sendEmail({
@@ -484,18 +463,18 @@ export async function sendTripLeftEmails({ ownerUser, leaverUser, trip, removedB
       const leaverHtml = wrapEmailLayout(
         leaverTitle,
         `Shared by ${ownerName}`,
-        `<p style="margin-top:0;">Hi <strong>${escapeHtml(leaverName)}</strong>,</p>
-         <p>${
+        `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hi <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(leaverName)}</strong>,</p>
+         <p class="tb-email-text" style="color:#1e293b;">${
            removedByOwner
-             ? `<strong>${escapeHtml(ownerName)}</strong> has removed your shared access to the trip <strong>"${escapeHtml(tripName)}"</strong>.`
-             : `You have left the shared trip <strong>"${escapeHtml(tripName)}"</strong> (shared by <strong>${escapeHtml(ownerName)}</strong>).`
+             ? `<strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(ownerName)}</strong> has removed your shared access to the trip <strong class="tb-email-strong" style="color:#0f172a;">"${escapeHtml(tripName)}"</strong>.`
+             : `You have left the shared trip <strong class="tb-email-strong" style="color:#0f172a;">"${escapeHtml(tripName)}"</strong> (shared by <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(ownerName)}</strong>).`
          }</p>
-         <div style="background:rgba(30,41,59,0.8);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:16px;margin:18px 0;">
-           <div style="margin-bottom:6px;"><strong>🗺️ Trip:</strong> ${escapeHtml(tripName)}</div>
-           <div><strong>📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
+         <div class="tb-email-section" style="background-color:#f3f6fa;border:1px solid #dbe3ee;border-radius:10px;padding:16px;margin:18px 0;color:#1e293b;">
+           <div class="tb-email-text" style="margin-bottom:6px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">🗺️ Trip:</strong> ${escapeHtml(tripName)}</div>
+           <div class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
          </div>
-         <p style="margin-bottom:0;">This trip is no longer listed in your shared Trips workspace.</p>`,
-        cfg.app_public_url
+         <p class="tb-email-muted" style="margin-bottom:0;color:#475569;">This trip is no longer listed in your shared Trips workspace.</p>`,
+        { audience: 'internal', instanceUrl: cfg.app_public_url }
       );
 
       await sendEmail({
@@ -517,15 +496,15 @@ export async function sendTripLeftEmails({ ownerUser, leaverUser, trip, removedB
       const ownerHtml = wrapEmailLayout(
         `${leaverName} left your shared trip`,
         tripName,
-        `<p style="margin-top:0;">Hi <strong>${escapeHtml(ownerName)}</strong>,</p>
-         <p><strong>${escapeHtml(leaverName)}</strong>${leaverHandle ? ` (<code>${escapeHtml(leaverHandle)}</code>)` : ''} has left your shared trip <strong>"${escapeHtml(tripName)}"</strong>.</p>
-         <div style="background:rgba(30,41,59,0.8);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:16px;margin:18px 0;">
-           <div style="margin-bottom:6px;"><strong>🗺️ Trip:</strong> ${escapeHtml(tripName)}</div>
-           <div style="margin-bottom:6px;"><strong>📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
-           <div><strong>👤 Collaborator:</strong> ${escapeHtml(leaverName)}${leaverHandle ? ` (${escapeHtml(leaverHandle)})` : ''}</div>
+        `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hi <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(ownerName)}</strong>,</p>
+         <p class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(leaverName)}</strong>${leaverHandle ? ` (<code class="tb-email-code-inline" style="background-color:#e6ecf4;color:#0f172a;padding:1px 5px;border-radius:4px;">${escapeHtml(leaverHandle)}</code>)` : ''} has left your shared trip <strong class="tb-email-strong" style="color:#0f172a;">"${escapeHtml(tripName)}"</strong>.</p>
+         <div class="tb-email-section" style="background-color:#f3f6fa;border:1px solid #dbe3ee;border-radius:10px;padding:16px;margin:18px 0;color:#1e293b;">
+           <div class="tb-email-text" style="margin-bottom:6px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">🗺️ Trip:</strong> ${escapeHtml(tripName)}</div>
+           <div class="tb-email-text" style="margin-bottom:6px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">📅 Dates:</strong> ${escapeHtml(dateRange)}</div>
+           <div class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">👤 Collaborator:</strong> ${escapeHtml(leaverName)}${leaverHandle ? ` (${escapeHtml(leaverHandle)})` : ''}</div>
          </div>
-         <p style="margin-bottom:0;">You can manage active trip collaborators anytime from the <strong>🔗 Share</strong> menu in TravelBuff.</p>`,
-        cfg.app_public_url
+         <p class="tb-email-muted" style="margin-bottom:0;color:#475569;">You can manage active trip collaborators anytime from the <strong class="tb-email-strong" style="color:#0f172a;">🔗 Share</strong> menu in TravelBuff.</p>`,
+        { audience: 'internal', instanceUrl: cfg.app_public_url }
       );
 
       await sendEmail({
@@ -550,18 +529,18 @@ export async function sendAdminCredentialsEmail({ toEmail, username, displayName
   const html = wrapEmailLayout(
     title,
     `Account details for @${username}`,
-    `<p style="margin-top:0;">Hi <strong>${escapeHtml(displayName || username)}</strong>,</p>
-     <p>${
+    `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hi <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(displayName || username)}</strong>,</p>
+     <p class="tb-email-text" style="color:#1e293b;">${
        isNewUser
          ? 'An administrator has created a TravelBuff account for you on this instance.'
          : 'An administrator has reset the password for your TravelBuff account.'
      }</p>
-     <div style="background:rgba(30,41,59,0.85);border:1px solid rgba(148,163,184,0.25);border-radius:12px;padding:16px;margin:18px 0;font-family:monospace;font-size:14px;">
-       <div style="margin-bottom:8px;"><strong>Username:</strong> ${escapeHtml(username)}</div>
-       <div><strong>Temporary Password:</strong> <span style="color:#38bdf8;">${escapeHtml(tempPassword)}</span></div>
+     <div class="tb-email-section" style="background-color:#f3f6fa;border:1px solid #cbd5e1;border-radius:10px;padding:16px;margin:18px 0;font-family:monospace;font-size:14px;color:#0f172a;">
+       <div class="tb-email-strong" style="margin-bottom:8px;color:#0f172a;"><strong>Username:</strong> ${escapeHtml(username)}</div>
+       <div class="tb-email-strong" style="color:#0f172a;"><strong>Temporary Password:</strong> <span class="tb-email-link" style="color:#1d4ed8;font-weight:700;">${escapeHtml(tempPassword)}</span></div>
      </div>
-     <p style="margin-bottom:0;">Please sign in and update your password from the Profile menu.</p>`,
-    cfg.app_public_url
+     <p class="tb-email-muted" style="margin-bottom:0;color:#475569;">Please sign in and update your password from the Profile menu.</p>`,
+    { audience: 'internal', instanceUrl: cfg.app_public_url }
   );
 
   return sendEmail({
@@ -579,15 +558,15 @@ export async function sendPasswordResetCodeEmail({ toEmail, username, resetCode 
   const html = wrapEmailLayout(
     'Password Reset Verification Code',
     `Account: @${username}`,
-    `<p style="margin-top:0;">Hello <strong>${escapeHtml(username)}</strong>,</p>
-     <p>We received a request to reset your TravelBuff password. Enter the 6-digit verification code below on the login screen (valid for <strong>15 minutes</strong>):</p>
+    `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hello <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(username)}</strong>,</p>
+     <p class="tb-email-text" style="color:#1e293b;">We received a request to reset your TravelBuff password. Enter the 6-digit verification code below on the login screen (valid for <strong class="tb-email-strong" style="color:#0f172a;">15 minutes</strong>):</p>
      <div style="text-align:center;margin:24px 0;">
-       <div style="display:inline-block;padding:16px 32px;background:rgba(59,130,246,0.15);border:2px dashed #60a5fa;border-radius:12px;font-size:28px;font-weight:800;letter-spacing:6px;color:#93c5fd;">
+       <div class="tb-email-code-box" style="display:inline-block;padding:16px 32px;background-color:#eff6ff;border:2px dashed #4f46e5;border-radius:12px;font-size:28px;font-weight:800;letter-spacing:6px;color:#1e3a8a;">
          ${escapeHtml(resetCode)}
        </div>
      </div>
-     <p style="margin-bottom:0;color:#94a3b8;font-size:13px;">If you did not request a password reset, you can safely ignore this email.</p>`,
-    cfg.app_public_url
+     <p class="tb-email-muted" style="margin-bottom:0;color:#64748b;font-size:13px;">If you did not request a password reset, you can safely ignore this email.</p>`,
+    { audience: 'internal', instanceUrl: cfg.app_public_url }
   );
 
   return sendEmail({
@@ -607,33 +586,38 @@ export async function sendExpenseSettlementEmail({ toEmails, senderName, tripNam
     settlements && settlements.length > 0
       ? settlements
           .map(
-            s => `<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:rgba(15,23,42,0.6);border-radius:8px;margin-bottom:8px;border:1px solid rgba(148,163,184,0.15);">
-                    <span><strong>${escapeHtml(s.from)}</strong> pays <strong>${escapeHtml(s.to)}</strong></span>
-                    <span style="color:#34d399;font-weight:700;margin-left:12px;">${escapeHtml(currency)} ${Number(s.amount || 0).toFixed(2)}</span>
+            s => `<div class="tb-email-section" style="padding:10px 14px;background-color:#f3f6fa;border-radius:8px;margin-bottom:8px;border:1px solid #dbe3ee;color:#1e293b;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
+                      <tr>
+                        <td class="tb-email-text" style="color:#1e293b;font-size:13.5px;"><strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(s.from)}</strong> pays <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(s.to)}</strong></td>
+                        <td class="tb-email-pos" align="right" style="color:#047857;font-weight:700;font-size:13.5px;white-space:nowrap;padding-left:12px;">${escapeHtml(currency)} ${Number(s.amount || 0).toFixed(2)}</td>
+                      </tr>
+                    </table>
+                    ${s.note ? `<div class="tb-email-muted" style="margin-top:4px;font-size:12px;color:#64748b;">${escapeHtml(s.note)}</div>` : ''}
                   </div>`
           )
           .join('')
-      : `<div style="padding:12px;color:#94a3b8;">All settled up! No pending transfers required.</div>`;
+      : `<div class="tb-email-section tb-email-muted" style="padding:12px;background-color:#f3f6fa;border:1px solid #dbe3ee;border-radius:8px;color:#475569;">All settled up! No pending transfers required.</div>`;
 
   const balancesRows =
     memberBalances && memberBalances.length > 0
-      ? `<table style="width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;">
+      ? `<table class="tb-email-text" style="width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;color:#1e293b;">
            <thead>
-             <tr style="border-bottom:1px solid rgba(148,163,184,0.2);text-align:left;color:#94a3b8;">
-               <th style="padding:8px 6px;">Member</th>
-               <th style="padding:8px 6px;text-align:right;">Paid</th>
-               <th style="padding:8px 6px;text-align:right;">Share</th>
-               <th style="padding:8px 6px;text-align:right;">Net</th>
+             <tr class="tb-email-table-head" style="background-color:#e6ecf4;border-bottom:1px solid #cbd5e1;text-align:left;color:#475569;">
+               <th class="tb-email-table-th" style="padding:8px 6px;color:#475569;">Member</th>
+               <th class="tb-email-table-th" style="padding:8px 6px;text-align:right;color:#475569;">Paid</th>
+               <th class="tb-email-table-th" style="padding:8px 6px;text-align:right;color:#475569;">Share</th>
+               <th class="tb-email-table-th" style="padding:8px 6px;text-align:right;color:#475569;">Net</th>
              </tr>
            </thead>
            <tbody>
              ${memberBalances
                .map(
-                 m => `<tr style="border-bottom:1px solid rgba(148,163,184,0.1);">
-                         <td style="padding:8px 6px;font-weight:600;">${escapeHtml(m.name)}</td>
-                         <td style="padding:8px 6px;text-align:right;">${escapeHtml(currency)} ${Number(m.paid || 0).toFixed(2)}</td>
-                         <td style="padding:8px 6px;text-align:right;">${escapeHtml(currency)} ${Number(m.share || 0).toFixed(2)}</td>
-                         <td style="padding:8px 6px;text-align:right;font-weight:700;color:${Number(m.net) >= 0 ? '#34d399' : '#f87171'};">
+                 m => `<tr class="tb-email-row-border" style="border-bottom:1px solid #dbe3ee;">
+                         <td class="tb-email-strong" style="padding:8px 6px;font-weight:600;color:#0f172a;">${escapeHtml(m.name)}</td>
+                         <td class="tb-email-text" style="padding:8px 6px;text-align:right;color:#1e293b;">${escapeHtml(currency)} ${Number(m.paid || 0).toFixed(2)}</td>
+                         <td class="tb-email-muted" style="padding:8px 6px;text-align:right;color:#475569;">${escapeHtml(currency)} ${Number(m.share || 0).toFixed(2)}</td>
+                         <td class="${Number(m.net) >= 0 ? 'tb-email-pos' : 'tb-email-neg'}" style="padding:8px 6px;text-align:right;font-weight:700;color:${Number(m.net) >= 0 ? '#047857' : '#b91c1c'};">
                            ${Number(m.net) >= 0 ? '+' : ''}${escapeHtml(currency)} ${Number(m.net || 0).toFixed(2)}
                          </td>
                        </tr>`
@@ -646,14 +630,14 @@ export async function sendExpenseSettlementEmail({ toEmails, senderName, tripNam
   const html = wrapEmailLayout(
     `Expense Settlement: ${tripName}`,
     `Shared by ${senderName} • Total Group Spend: ${currency} ${Number(totalSpent || 0).toFixed(2)}`,
-    `<h3 style="margin:0 0 10px 0;color:#93c5fd;font-size:15px;">💸 Who Owes Whom (Recommended Transfers)</h3>
+    `<h3 class="tb-email-heading" style="margin:0 0 10px 0;color:#0f172a;font-size:15px;">💸 Who Owes Whom (Recommended Transfers)</h3>
      ${settlementsRows}
      ${
        balancesRows
-         ? `<h3 style="margin:22px 0 8px 0;color:#93c5fd;font-size:15px;">📊 Per-Person Breakdown</h3>${balancesRows}`
+         ? `<h3 class="tb-email-heading" style="margin:22px 0 8px 0;color:#0f172a;font-size:15px;">📊 Per-Person Breakdown</h3>${balancesRows}`
          : ''
      }`,
-    cfg.app_public_url
+    { audience: 'external', instanceUrl: cfg.app_public_url }
   );
 
   return sendEmail({
@@ -663,7 +647,7 @@ export async function sendExpenseSettlementEmail({ toEmails, senderName, tripNam
   });
 }
 
-export async function sendTripDetailsEmail({ toEmails, senderName, tripName, dateRange, bodySectionsHtml }) {
+export async function sendTripDetailsEmail({ toEmails, senderName, tripName, dateRange, bodySectionsHtml, publicShareToken = '' }) {
   if (!(await isSmtpEnabled())) {
     throw new Error('SMTP is not enabled in Settings.');
   }
@@ -673,7 +657,11 @@ export async function sendTripDetailsEmail({ toEmails, senderName, tripName, dat
     tripName,
     `${dateRange || 'Trip Summary'} • Sent by ${senderName}`,
     bodySectionsHtml,
-    cfg.app_public_url
+    {
+      audience: 'external',
+      instanceUrl: cfg.app_public_url,
+      publicShareToken
+    }
   );
 
   return sendEmail({
@@ -730,18 +718,23 @@ export async function checkAndSendUpcomingTripReminders() {
           const resCountRow = await db.get('SELECT COUNT(*) as cnt FROM reservations WHERE trip_id = ?', [trip.id]);
           const stopCountRow = await db.get('SELECT COUNT(*) as cnt FROM itinerary_items WHERE trip_id = ?', [trip.id]);
 
+          const tripSlug = slugifyEmailTripName(trip.name);
           const html = wrapEmailLayout(
             `Upcoming Trip Reminder: ${trip.name}`,
             `Starts in ${diffDays === 0 ? 'Today!' : `${diffDays} day${diffDays === 1 ? '' : 's'}`} (${trip.start_date})`,
-            `<p style="margin-top:0;">Hi <strong>${escapeHtml(u.display_name || u.username)}</strong>,</p>
-             <p>Your upcoming trip <strong>"${escapeHtml(trip.name)}"</strong> is right around the corner!</p>
-             <div style="background:rgba(30,41,59,0.8);border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:16px;margin:16px 0;">
-               <div style="margin-bottom:6px;"><strong>📅 Start Date:</strong> ${escapeHtml(trip.start_date)}${trip.end_date ? ` → ${escapeHtml(trip.end_date)}` : ''}</div>
-               <div style="margin-bottom:6px;"><strong>📍 Planned Stops:</strong> ${Number(stopCountRow?.cnt || 0)} itinerary items</div>
-               <div><strong>🎟️ Saved Reservations:</strong> ${Number(resCountRow?.cnt || 0)} bookings</div>
+            `<p class="tb-email-text" style="margin-top:0;color:#1e293b;">Hi <strong class="tb-email-strong" style="color:#0f172a;">${escapeHtml(u.display_name || u.username)}</strong>,</p>
+             <p class="tb-email-text" style="color:#1e293b;">Your upcoming trip <strong class="tb-email-strong" style="color:#0f172a;">"${escapeHtml(trip.name)}"</strong> is right around the corner!</p>
+             <div class="tb-email-section" style="background-color:#f3f6fa;border:1px solid #dbe3ee;border-radius:10px;padding:16px;margin:16px 0;color:#1e293b;">
+               <div class="tb-email-text" style="margin-bottom:6px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">📅 Start Date:</strong> ${escapeHtml(trip.start_date)}${trip.end_date ? ` → ${escapeHtml(trip.end_date)}` : ''}</div>
+               <div class="tb-email-text" style="margin-bottom:6px;color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">📍 Planned Stops:</strong> ${Number(stopCountRow?.cnt || 0)} itinerary items</div>
+               <div class="tb-email-text" style="color:#1e293b;"><strong class="tb-email-strong" style="color:#0f172a;">🎟️ Saved Reservations:</strong> ${Number(resCountRow?.cnt || 0)} bookings</div>
              </div>
-             <p style="margin-bottom:0;">Tip: Open <strong>Trip Mode</strong> on your phone before departure to make sure your itinerary and reservation attachments are cached offline.</p>`,
-            cfg.app_public_url
+             <p class="tb-email-muted" style="margin-bottom:0;color:#475569;">Tip: Open <strong class="tb-email-strong" style="color:#0f172a;">Trip Mode</strong> on your phone before departure to make sure your itinerary and reservation attachments are cached offline.</p>`,
+            {
+              audience: 'internal',
+              instanceUrl: cfg.app_public_url,
+              deepLinkPath: tripSlug ? `#/trips/${tripSlug}` : ''
+            }
           );
 
           await sendEmail({

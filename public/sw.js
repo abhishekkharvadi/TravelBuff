@@ -1,4 +1,4 @@
-const CACHE_NAME = 'travelbuff-v8.3.0-1';
+const CACHE_NAME = 'travelbuff-v8.3.1-1';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',

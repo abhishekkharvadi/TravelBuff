@@ -4,6 +4,27 @@ import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
   {
+    icon: <Search size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Relevance-First Search Ranking Across Locations, Collections & ⌘K Search',
+    badge: 'v8.3.1',
+    badgeColor: '#7c3aed',
+    desc: 'Rebuilt search ranking with a zero-dependency relevance engine featuring accent/diacritic folding (Zurich → Zürich), multi-word matching, bounded 1-edit typo forgiveness on primary names, field-weighted scoring (exact & prefix names outrank notes/indirect hits), tag search in Locations, O(L+P) indexed lookups, subtle match-reason hint pills (e.g., "Matched place: Senso-ji", "Includes Kyoto"), System Collection indirect demotion, OSM Nominatim importance ranking, Quick Actions prioritized first in Home Search & ⌘K (with "Open Locations" renamed to match "Open Collections" and "Open Trips"), and rank-before-slice accuracy (e.g., "in" always ranks India #1) across dropdowns and Trip pickers—while preserving idle sort orders 100% unchanged.'
+  },
+  {
+    icon: <Mail size={22} style={{ color: '#10b981' }} />,
+    title: 'Fixed Trip Details & Expense Settlement Emailing + Light/Dark Email Layout',
+    badge: 'v8.3.1',
+    badgeColor: '#059669',
+    desc: 'Resolved the HTTP 400 payload mismatch in "Print or Email Trip Details" and the sibling Expense Settlement email flow by aligning canonical snake_case payloads (with backward-compatible camelCase backend fallback), rendering clean empty states for checked sections with 0 entries (such as Notes), formatting reservation JSON details cleanly, resolving collaborator emails when left blank on settlement emails, escaping all user-supplied HTML, rebuilding all email headers and cards with full native Dark Mode CSS (@media prefers-color-scheme: dark + Outlook [data-ogsc]) and off-white light-mode fallbacks (zero CSS gradients or bare #ffffff backgrounds so Apple Mail, Zoho Mail, Gmail, and Outlook stay razor-sharp in both light and dark modes), and upgrading outgoing email CTAs to audience-aware links ("Download TravelBuff" → https://travelbuff.app plus privacy-safe public instance & live shared itinerary links on Trip Details/Settlement emails, and "Open My TravelBuff" deep links + footer download link on account/internal emails).'
+  },
+  {
+    icon: <Printer size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Legible PDF / Print Table Spacing, Dark-Mode Contrast Parity & Home "Today\'s Trip" Clarity',
+    badge: 'v8.3.1',
+    badgeColor: '#0891b2',
+    desc: 'Replaced stale legacy @media print column widths so "Print Selected" PDFs render crisp, well-proportioned tables across all 5 Trip Reservations columns (generous Details and right-aligned Cost), the 8-column Member Spend & Split Balance Breakdown (dedicated compact layout with tabular figures and accessible net balance colors), the 4-column Who Owes Whom Settlements table, and the 6-column Trip Expenses table with repeating headers and wrapping category/split pills. Also fixed Dark-Mode print legibility across all semantic accent tokens, pace pills, budget progress bar, and settlement badges, eliminated macOS PDF emoji stretch artifacts, kept day/section headers and the spend pie chart intact across page breaks, eliminated blank trailing PDF pages, and updated Home Page to display "Today\'s Trip" whenever a trip falling on today\'s date differs from your user-selected Active Trip.'
+  },
+  {
     icon: <Share2 size={22} style={{ color: '#8b5cf6' }} />,
     title: 'Public Read-Only Shareable Trip Links (Privacy-Hardened)',
     badge: 'v8.3.0',

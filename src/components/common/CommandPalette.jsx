@@ -148,7 +148,7 @@ export default function CommandPalette({
     if (!isOpen || !isOnline || !token || guidesFetchedRef.current) return;
     let cancelled = false;
     guidesFetchedRef.current = true;
-    fetch('/api/markdowns', {
+    fetch('/api/import/saved-markdowns', {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res) => (res.ok ? res.json() : []))
@@ -236,9 +236,9 @@ export default function CommandPalette({
       },
       {
         id: 'cmd-locations',
-        label: 'Browse Locations Library',
+        label: 'Open Locations',
         meta: 'Folders, destinations & places',
-        keywords: 'locations location library places destinations folders',
+        keywords: 'locations location library places destinations folders open locations',
         icon: 'mappin',
         showOnEmpty: false,
         requiresOnline: true,

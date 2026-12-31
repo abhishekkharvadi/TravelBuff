@@ -1123,80 +1123,291 @@ body.light-theme .leaflet-control-attribution a {
     background: #f8fafc !important;
     border: 1px solid #cbd5e1 !important;
     color: #0f172a !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
+    padding: 12pt !important;
   }
   .expense-split-summary-card * {
     color: #0f172a !important;
   }
-  /* Expenses & Reservations Table Print Styling */
+  .expense-split-summary-card .split-net-positive {
+    color: #047857 !important;
+  }
+  .expense-split-summary-card .split-net-negative {
+    color: #b91c1c !important;
+  }
+  .expense-split-summary-card .split-net-settled,
+  .expense-split-summary-card .split-subnote {
+    color: #475569 !important;
+  }
+  .screen-only-inline {
+    display: none !important;
+  }
+  .print-only-inline {
+    display: inline !important;
+  }
+  /* Unified Print Table Baseline (v8.3.1 — dedicated widths per table column count) */
   .expenses-table,
-  .reservations-table {
+  .reservations-table,
+  .split-breakdown-table,
+  .settlement-transfers-table {
     width: 100% !important;
     max-width: 100% !important;
     table-layout: fixed !important;
     border-collapse: collapse !important;
-    margin-top: 12px !important;
-    font-size: 0.78rem !important;
+    margin-top: 8pt !important;
     box-sizing: border-box !important;
+  }
+  .expenses-table thead,
+  .reservations-table thead,
+  .split-breakdown-table thead,
+  .settlement-transfers-table thead {
+    display: table-header-group !important;
+  }
+  .expenses-table thead tr,
+  .reservations-table thead tr,
+  .split-breakdown-table thead tr,
+  .settlement-transfers-table thead tr {
+    background: #f1f5f9 !important;
+    border-bottom: 1.5px solid #94a3b8 !important;
   }
   .expenses-table th,
   .expenses-table td,
   .reservations-table th,
-  .reservations-table td {
-    padding: 6px 8px !important;
-    word-break: break-word !important;
+  .reservations-table td,
+  .split-breakdown-table th,
+  .split-breakdown-table td,
+  .settlement-transfers-table th,
+  .settlement-transfers-table td {
     overflow-wrap: break-word !important;
+    word-break: normal !important;
     white-space: normal !important;
-    border-bottom: 1px solid #e2e8f0 !important;
+    border-bottom: 1px solid #cbd5e1 !important;
     color: #0f172a !important;
     vertical-align: top !important;
   }
-  .expenses-table th:nth-child(1),
-  .expenses-table td:nth-child(1) {
-    width: 14% !important;
+  .expenses-table th,
+  .reservations-table th,
+  .split-breakdown-table th,
+  .settlement-transfers-table th {
+    font-weight: 700 !important;
+    color: #1e293b !important;
   }
-  .expenses-table th:nth-child(2),
-  .expenses-table td:nth-child(2) {
-    width: 26% !important;
-  }
-  .expenses-table th:nth-child(3),
-  .expenses-table td:nth-child(3) {
-    width: 18% !important;
-  }
-  .expenses-table th:nth-child(4),
-  .expenses-table td:nth-child(4) {
-    width: 15% !important;
-  }
-  .expenses-table th:nth-child(5),
-  .expenses-table td:nth-child(5) {
-    width: 15% !important;
-  }
-  .expenses-table th:nth-child(6),
-  .expenses-table td:nth-child(6) {
-    width: 12% !important;
-  }
-  .reservations-table th:nth-child(1),
-  .reservations-table td:nth-child(1) {
-    width: 18% !important;
-  }
-  .reservations-table th:nth-child(2),
-  .reservations-table td:nth-child(2) {
-    width: 34% !important;
-  }
-  .reservations-table th:nth-child(3),
-  .reservations-table td:nth-child(3) {
-    width: 40% !important;
-  }
-  .reservations-table th:nth-child(4),
-  .reservations-table td:nth-child(4) {
-    width: 8% !important;
+  .expenses-table tbody tr:nth-child(even),
+  .reservations-table tbody tr:nth-child(even),
+  .split-breakdown-table tbody tr:nth-child(even),
+  .settlement-transfers-table tbody tr:nth-child(even) {
+    background: #f8fafc !important;
   }
   .expenses-table tr,
-  .reservations-table tr {
+  .reservations-table tr,
+  .split-breakdown-table tr,
+  .settlement-transfers-table tr {
     page-break-inside: avoid !important;
     break-inside: avoid !important;
   }
+
+  /* 1. Main Trip Expenses Table (6 printable columns = 100%) */
+  .expenses-table {
+    font-size: 8pt !important;
+    line-height: 1.35 !important;
+  }
+  .expenses-table th,
+  .expenses-table td {
+    padding: 4.5pt 5pt !important;
+  }
+  .expenses-table th:nth-child(1),
+  .expenses-table td:nth-child(1) { width: 15% !important; }
+  .expenses-table th:nth-child(2),
+  .expenses-table td:nth-child(2) { width: 23% !important; }
+  .expenses-table th:nth-child(3),
+  .expenses-table td:nth-child(3) {
+    width: 15% !important;
+    text-align: right !important;
+    padding-right: 8pt !important;
+    font-variant-numeric: tabular-nums !important;
+  }
+  .expenses-table th:nth-child(4),
+  .expenses-table td:nth-child(4) { width: 14% !important; }
+  .expenses-table th:nth-child(5),
+  .expenses-table td:nth-child(5) {
+    width: 20% !important;
+    padding-right: 6pt !important;
+  }
+  .expenses-table td:nth-child(5) .tb-exp-split-pill {
+    display: inline-block !important;
+    max-width: 100% !important;
+    white-space: normal !important;
+    overflow-wrap: break-word !important;
+    word-break: normal !important;
+    text-align: left !important;
+    font-size: 6.8pt !important;
+    line-height: 1.25 !important;
+    padding: 2pt 6pt !important;
+    border-radius: 6pt !important;
+    box-sizing: border-box !important;
+  }
+  .expenses-table td:nth-child(5) .tb-exp-split-pill.is-split {
+    background: #f5f3ff !important;
+    border: 1px solid #a78bfa !important;
+    color: #4c1d95 !important;
+  }
+  .expenses-table td:nth-child(5) .tb-exp-split-pill.is-behalf {
+    background: #fffbeb !important;
+    border: 1px solid #f59e0b !important;
+    color: #92400e !important;
+  }
+  .expenses-table td:nth-child(5) .tb-exp-split-pill.is-personal {
+    background: #f1f5f9 !important;
+    border: 1px solid #94a3b8 !important;
+    color: #334155 !important;
+  }
+  .expenses-table td:nth-child(5) .tb-exp-owes-note {
+    display: block !important;
+    max-width: 100% !important;
+    white-space: normal !important;
+    overflow-wrap: break-word !important;
+    font-size: 6.5pt !important;
+    line-height: 1.25 !important;
+    padding: 1.5pt 0 0 2pt !important;
+  }
+  .expenses-table td:nth-child(1) .tag-badge {
+    display: inline-block !important;
+    max-width: 100% !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere !important;
+    text-align: center !important;
+    font-size: 6.6pt !important;
+    font-weight: 700 !important;
+    color: #1e293b !important;
+    border-color: #94a3b8 !important;
+    padding: 1.5pt 5pt !important;
+    line-height: 1.25 !important;
+    box-sizing: border-box !important;
+  }
+  .expenses-table th:nth-child(6),
+  .expenses-table td:nth-child(6) {
+    width: 13% !important;
+    text-align: right !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums !important;
+  }
+
+  /* 2. Trip Reservations Table (5 printable columns: Type, Title, Date, Details, Cost = 100%) */
+  .reservations-table {
+    font-size: 8.2pt !important;
+    line-height: 1.35 !important;
+  }
+  .reservations-table th,
+  .reservations-table td {
+    padding: 5pt 6pt !important;
+  }
+  .reservations-table tr.res-row-completed {
+    opacity: 0.9 !important;
+  }
+  .reservations-table th:nth-child(1),
+  .reservations-table td:nth-child(1) {
+    width: 13% !important;
+    white-space: nowrap !important;
+  }
+  .reservations-table .res-type-pill {
+    padding: 1.5pt 5pt !important;
+    font-size: 7.2pt !important;
+    font-weight: 700 !important;
+    color: #1e293b !important;
+    border: 1px solid #cbd5e1 !important;
+    white-space: nowrap !important;
+  }
+  .reservations-table th:nth-child(2),
+  .reservations-table td:nth-child(2) {
+    width: 22% !important;
+  }
+  .reservations-table th:nth-child(3),
+  .reservations-table td:nth-child(3) {
+    width: 12% !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums !important;
+  }
+  .reservations-table th:nth-child(4),
+  .reservations-table td:nth-child(4) {
+    width: 39% !important;
+    max-width: none !important;
+  }
+  .reservations-table th:nth-child(5),
+  .reservations-table td:nth-child(5) {
+    width: 14% !important;
+    text-align: right !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums !important;
+  }
+
+  /* 3. Member Spend & Split Balance Breakdown Table (8 columns = 100%) */
+  .split-breakdown-table {
+    font-size: 7.3pt !important;
+    line-height: 1.3 !important;
+  }
+  .split-breakdown-table th {
+    font-size: 6.8pt !important;
+    padding: 4pt 3.5pt !important;
+    line-height: 1.2 !important;
+  }
+  .split-breakdown-table td {
+    padding: 4pt 3.5pt !important;
+  }
+  .split-breakdown-table th:nth-child(1),
+  .split-breakdown-table td:nth-child(1) { width: 14% !important; text-align: left !important; }
+  .split-breakdown-table th:nth-child(2),
+  .split-breakdown-table td:nth-child(2) { width: 11% !important; text-align: left !important; }
+  .split-breakdown-table th:nth-child(3),
+  .split-breakdown-table td:nth-child(3) { width: 11% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table th:nth-child(4),
+  .split-breakdown-table td:nth-child(4) { width: 13% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table th:nth-child(5),
+  .split-breakdown-table td:nth-child(5) { width: 11% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table th:nth-child(6),
+  .split-breakdown-table td:nth-child(6) { width: 11% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table th:nth-child(7),
+  .split-breakdown-table td:nth-child(7) { width: 13% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table th:nth-child(8),
+  .split-breakdown-table td:nth-child(8) { width: 16% !important; text-align: right !important; font-variant-numeric: tabular-nums !important; }
+  .split-breakdown-table .split-subnote {
+    font-size: 6.4pt !important;
+    line-height: 1.2 !important;
+    margin-top: 1pt !important;
+  }
+
+  /* 4. Who Owes Whom Settlement Transfers Table (4 columns = 100%) */
+  .settlement-transfers-table {
+    font-size: 7.8pt !important;
+    line-height: 1.35 !important;
+  }
+  .settlement-transfers-table th,
+  .settlement-transfers-table td {
+    padding: 4.5pt 5.5pt !important;
+  }
+  .settlement-transfers-table th:nth-child(1),
+  .settlement-transfers-table td:nth-child(1) { width: 18% !important; }
+  .settlement-transfers-table th:nth-child(2),
+  .settlement-transfers-table td:nth-child(2) { width: 18% !important; }
+  .settlement-transfers-table th:nth-child(3),
+  .settlement-transfers-table td:nth-child(3) {
+    width: 18% !important;
+    text-align: right !important;
+    padding-right: 10pt !important;
+    white-space: nowrap !important;
+    font-variant-numeric: tabular-nums !important;
+  }
+  .settlement-transfers-table th:nth-child(4),
+  .settlement-transfers-table td:nth-child(4) {
+    width: 46% !important;
+    padding-left: 6pt !important;
+  }
+}
+
+/* Screen defaults for concise print-only inline table labels */
+.print-only-inline {
+  display: none;
+}
+.screen-only-inline {
+  display: inline;
 }
 
 /* Location Details Two-Column Page Layout */
@@ -6060,6 +6271,13 @@ body.light-theme :is(.app-sidebar-shell .grid, .editorial-card-grid) .card {
   flex-shrink: 0;
 }
 
+.card-footer-inline-pill.is-match-hint {
+  background: rgba(6, 182, 212, 0.22);
+  border-color: rgba(34, 211, 238, 0.42);
+  color: #cffafe !important;
+  max-width: 170px;
+}
+
 .card-footer-inline-pill.is-interactive {
   cursor: pointer;
   flex-shrink: 0;
@@ -6169,6 +6387,12 @@ body.light-theme .card-footer-inline-pill.is-warning {
   background: rgba(245, 158, 11, 0.16) !important;
   border-color: rgba(217, 119, 6, 0.36) !important;
   color: #92400e !important;
+}
+
+body.light-theme .card-footer-inline-pill.is-match-hint {
+  background: rgba(8, 145, 178, 0.12) !important;
+  border-color: rgba(8, 145, 178, 0.32) !important;
+  color: #155e75 !important;
 }
 
 @media (max-width: 480px) {
@@ -13744,16 +13968,120 @@ body.light-theme .tb-sw-update-pill {
     --bg-surface: #ffffff !important;
     --bg-surface-elevated: #f8fafc !important;
     --bg-input: #ffffff !important;
+    --bg-glass: #ffffff !important;
     --text-primary: #0f172a !important;
     --text-secondary: #334155 !important;
     --text-muted: #64748b !important;
     --border-glass: #cbd5e1 !important;
     --accent-primary: #4f46e5 !important;
     --accent-primary-hover: #4338ca !important;
+    --accent-secondary: #0e7490 !important;
+    --accent-purple-text: #5b21b6 !important;
+    --accent-purple-strong: #4c1d95 !important;
+    --accent-emerald-text: #047857 !important;
+    --accent-emerald-strong: #065f46 !important;
+    --accent-emerald-pill-text: #064e3b !important;
+    --accent-amber-text: #92400e !important;
+    --accent-red-text: #b91c1c !important;
+    --endpoint-color: #15803d !important;
+    --endpoint-bg: #dcfce7 !important;
+    --endpoint-border: #86efac !important;
+    --success: #047857 !important;
+    --error: #b91c1c !important;
     background: #ffffff !important;
     color: #0f172a !important;
     font-size: 10pt;
     line-height: 1.45;
+  }
+
+  /* Eliminate outer shell padding that caused trailing blank PDF pages */
+  .container,
+  .container.container-full-trip,
+  .container.container-wide-shell,
+  .trip-tab-panel-bounded {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Light-paper parity for Dark-Mode badges, pace pills, rain indicators & budget bar */
+  .tb-pace-pill.is-open {
+    background: #f1f5f9 !important;
+    color: #334155 !important;
+    border-color: #cbd5e1 !important;
+  }
+  .tb-pace-pill.is-relaxed {
+    background: #ecfdf5 !important;
+    color: #065f46 !important;
+    border-color: #6ee7b7 !important;
+  }
+  .tb-pace-pill.is-balanced {
+    background: #ecfeff !important;
+    color: #0e7490 !important;
+    border-color: #67e8f9 !important;
+  }
+  .tb-pace-pill.is-busy {
+    background: #fffbeb !important;
+    color: #92400e !important;
+    border-color: #fcd34d !important;
+  }
+  .tb-pace-pill.is-packed {
+    background: #fef2f2 !important;
+    color: #991b1b !important;
+    border-color: #fca5a5 !important;
+  }
+  .tb-hier-rain {
+    color: #0369a1 !important;
+  }
+  .tb-hier-booking-badge {
+    color: #0f766e !important;
+  }
+  .tb-note-date-badge.is-explicit {
+    background: #ecfeff !important;
+    border-color: #67e8f9 !important;
+    color: #0e7490 !important;
+  }
+  .tb-note-date-badge.is-auto {
+    background: #fffbeb !important;
+    border-color: #fcd34d !important;
+    color: #92400e !important;
+  }
+  .budget-progress-container {
+    background: #e2e8f0 !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+
+  /* Print pagination hygiene: prevent orphaned headings & split chart/legend blocks */
+  #trip-section-reservations,
+  #trip-section-budget,
+  #trip-section-expenses,
+  #trip-section-notes {
+    padding: 12pt 14pt !important;
+    margin-bottom: 12pt !important;
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+  #trip-section-notes {
+    margin-bottom: 0 !important;
+  }
+  #trip-section-reservations > div:first-child,
+  #trip-section-budget > div:first-child,
+  #trip-section-expenses > div:first-child,
+  #trip-section-notes > div:first-child,
+  .expense-split-summary-card > div:first-child {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+  #trip-section-budget,
+  .tb-expense-chart-block {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .trip-tab-panels-stage > .trip-tab-panel:last-of-type {
+    margin-bottom: 0 !important;
+    padding-bottom: 0 !important;
   }
 
   .tb-sw-update-pill,
@@ -13920,6 +14248,8 @@ body.light-theme .tb-sw-update-pill {
     padding-bottom: 6pt !important;
     margin-bottom: 6pt !important;
     border-bottom: 1px solid #e2e8f0 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
     break-after: avoid !important;
     page-break-after: avoid !important;
   }
@@ -13978,7 +14308,7 @@ body.light-theme .tb-sw-update-pill {
   .tb-public-res-table {
     width: 100% !important;
     border-collapse: collapse !important;
-    font-size: 8.5pt !important;
+    font-size: 8.2pt !important;
   }
 
   .reservations-table thead,
@@ -13990,7 +14320,7 @@ body.light-theme .tb-sw-update-pill {
   .reservations-table td,
   .tb-public-res-table th,
   .tb-public-res-table td {
-    padding: 5pt 7pt !important;
+    padding: 5pt 6pt !important;
     border-bottom: 1px solid #cbd5e1 !important;
     color: #0f172a !important;
   }

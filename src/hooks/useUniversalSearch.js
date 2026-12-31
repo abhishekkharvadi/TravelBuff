@@ -3,6 +3,15 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../clientDb.js';
 import { ALL_SEARCH_COUNTRIES, iso2ToFlagEmoji } from '../data/countryIndex.js';
 import { formatAppDate } from '../utils/dateFormatter.js';
+import {
+  normalizeSearchText,
+  rankByRelevance,
+  rankQuickCommands,
+  rankWithMeta,
+  scoreTextMatch,
+  scoreWeightedFields,
+  tokenizeQuery
+} from '../utils/searchRanking.js';
 
 export const RECENT_SEARCHES_KEY = 'tb_home_recent_searches';
 
@@ -131,125 +140,251 @@ export function useUniversalSearch({
 
   // Categorized local search across Trips, Locations, Places, Bookings, Notes, Collections, Guides, Countries, Tags & Commands
   const localSearchResults = useMemo(() => {
-    const q = String(query || '').trim().toLowerCase();
+    const rawQ = String(query || '').trim();
+    const q = normalizeSearchText(rawQ);
     if (!q) return null;
 
+    const queryTokens = tokenizeQuery(rawQ);
     const tripNameById = new Map(dexieTrips.map((t) => [String(t.id), t.name]));
-    const locNameById = new Map(dexieLocations.map((l) => [String(l.id), l.name]));
+    const locById = new Map(dexieLocations.map((l) => [String(l.id), l]));
+    const placeById = new Map(dexiePlaces.map((p) => [String(p.id), p]));
+    const tagById = new Map(dexieTags.map((t) => [String(t.id), t]));
 
-    const trips = dexieTrips
-      .filter((t) => String(t.name || '').toLowerCase().includes(q))
-      .slice(0, 4);
+    const alphaName = (a, b) => String(a?.name || '').localeCompare(String(b?.name || ''));
+
+    // Trips — rank by name (fuzzy) > parsed trip description before slicing
+    const trips = rankByRelevance(
+      dexieTrips,
+      (t) => {
+        let desc = '';
+        if (t?.notes) {
+          if (typeof t.notes === 'string') {
+            try {
+              const parsed = JSON.parse(t.notes);
+              desc = typeof parsed?.description === 'string' ? parsed.description : '';
+            } catch (_) {
+              desc = t.notes;
+            }
+          } else if (typeof t.notes === 'object' && typeof t.notes.description === 'string') {
+            desc = t.notes.description;
+          }
+        }
+        return scoreWeightedFields(
+          [
+            { key: 'name', values: t.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+            { key: 'desc', values: desc, weight: 0.3 }
+          ],
+          rawQ
+        );
+      },
+      alphaName
+    ).slice(0, 4);
 
     // Offline mode keeps focus on Trip Mode entities (trips, reservations, notes, and places)
     const locations = isOnline
-      ? dexieLocations
-          .filter(
-            (l) =>
-              !l.is_archived &&
-              (String(l.name || '').toLowerCase().includes(q) ||
-                String(l.country || '').toLowerCase().includes(q) ||
-                String(l.state || '').toLowerCase().includes(q))
-          )
-          .slice(0, 5)
+      ? rankByRelevance(
+          dexieLocations.filter((l) => !l.is_archived),
+          (l) =>
+            scoreWeightedFields(
+              [
+                { key: 'name', values: l.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                { key: 'country', values: l.country, weight: 0.58 },
+                { key: 'state', values: l.state, weight: 0.54 }
+              ],
+              rawQ
+            ),
+          alphaName
+        ).slice(0, 5)
       : [];
 
-    const places = dexiePlaces
-      .filter(
-        (p) =>
-          !p.is_archived &&
-          (String(p.name || '').toLowerCase().includes(q) ||
-            String(p.category || '').toLowerCase().includes(q) ||
-            String(p.notes || '').toLowerCase().includes(q))
-      )
+    const places = rankWithMeta(
+      dexiePlaces.filter((p) => !p.is_archived),
+      (p) => {
+        const parentName = locById.get(String(p.location_id))?.name || '';
+        return scoreWeightedFields(
+          [
+            { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+            { key: 'category', values: p.category, weight: 0.48 },
+            { key: 'parent', values: parentName, weight: 0.38 },
+            {
+              key: 'notes',
+              values: p.notes,
+              weight: 0.22,
+              isIndirect: true,
+              makeHint: () => 'Matched in notes'
+            }
+          ],
+          rawQ
+        );
+      },
+      alphaName
+    )
       .slice(0, 5)
-      .map((p) => ({ ...p, parentName: locNameById.get(String(p.location_id)) || '' }));
+      .map(({ item: p, match }) => ({
+        ...p,
+        parentName: locById.get(String(p.location_id))?.name || '',
+        matchHint: match.matchHint || ''
+      }));
 
     const collections = isOnline
-      ? dexieCollections
-          .filter((c) => String(c.name || '').toLowerCase().includes(q))
-          .slice(0, 3)
-      : [];
-
-    const countries = isOnline
-      ? ALL_SEARCH_COUNTRIES.filter(
-          (c) => c.name.toLowerCase().includes(q) || c.iso2.toLowerCase() === q
+      ? rankByRelevance(
+          dexieCollections,
+          (c) =>
+            scoreWeightedFields(
+              [
+                { key: 'name', values: c.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                { key: 'description', values: c.description, weight: 0.4 }
+              ],
+              rawQ
+            ),
+          alphaName
         ).slice(0, 3)
       : [];
 
-    const reservations = dexieReservations
-      .filter((r) => {
-        const hay = `${r.title || ''} ${r.type || ''} ${
-          typeof r.details === 'string' ? r.details : JSON.stringify(r.details || '')
-        }`.toLowerCase();
-        return hay.includes(q);
-      })
+    // Countries — ALWAYS rank ALL_SEARCH_COUNTRIES before slicing so exact/prefix hits (e.g. "in" -> India) never drop
+    const countries = isOnline
+      ? rankByRelevance(
+          ALL_SEARCH_COUNTRIES,
+          (c) => {
+            const isoExact = c.iso2.toLowerCase() === q ? 100 : 0;
+            const nameScore = scoreTextMatch(c.name, q, queryTokens, { allowFuzzy: true });
+            return { score: Math.max(isoExact, nameScore) };
+          },
+          alphaName
+        ).slice(0, 3)
+      : [];
+
+    const reservations = rankByRelevance(
+      dexieReservations,
+      (r) => {
+        let detailsText = '';
+        if (r?.details) {
+          if (typeof r.details === 'string') {
+            try {
+              const parsed = JSON.parse(r.details);
+              detailsText = [parsed?.confirmation, parsed?.notes, parsed?.date].filter(Boolean).join(' ');
+            } catch (_) {
+              detailsText = r.details;
+            }
+          } else if (typeof r.details === 'object') {
+            detailsText = [r.details.confirmation, r.details.notes, r.details.date].filter(Boolean).join(' ');
+          }
+        }
+        return scoreWeightedFields(
+          [
+            { key: 'title', values: r.title, weight: 1.0, allowFuzzy: true, isPrimary: true },
+            { key: 'type', values: r.type, weight: 0.6 },
+            { key: 'details', values: detailsText, weight: 0.32 }
+          ],
+          rawQ
+        );
+      },
+      (a, b) => String(a?.title || '').localeCompare(String(b?.title || ''))
+    )
       .slice(0, 3)
       .map((r) => ({ ...r, tripName: tripNameById.get(String(r.trip_id)) || 'Trip' }));
 
-    const notes = dexieTripNotes
-      .filter((n) => `${n.title || ''} ${n.content || ''} ${n.category || ''}`.toLowerCase().includes(q))
+    const notes = rankByRelevance(
+      dexieTripNotes,
+      (n) =>
+        scoreWeightedFields(
+          [
+            { key: 'title', values: n.title, weight: 1.0, allowFuzzy: true, isPrimary: true },
+            { key: 'category', values: n.category, weight: 0.5 },
+            { key: 'content', values: n.content, weight: 0.3 }
+          ],
+          rawQ
+        ),
+      (a, b) => String(a?.title || '').localeCompare(String(b?.title || ''))
+    )
       .slice(0, 3)
       .map((n) => ({ ...n, tripName: tripNameById.get(String(n.trip_id)) || 'Trip' }));
 
-    const guides = isOnline && Array.isArray(savedGuides) && savedGuides.length > 0
-      ? savedGuides
-          .filter((g) => `${g.name || ''} ${g.url || ''}`.toLowerCase().includes(q))
-          .slice(0, 3)
-      : [];
+    const guides =
+      isOnline && Array.isArray(savedGuides) && savedGuides.length > 0
+        ? rankByRelevance(
+            savedGuides,
+            (g) =>
+              scoreWeightedFields(
+                [
+                  { key: 'name', values: g.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                  { key: 'url', values: g.url, weight: 0.35 }
+                ],
+                rawQ
+              ),
+            alphaName
+          ).slice(0, 3)
+        : [];
 
-    const cleanTagQ = q.replace(/^#/, '');
-    const matchingTagIds = isOnline
-      ? new Set(
-          dexieTags.filter((t) => String(t.name || '').toLowerCase().includes(cleanTagQ)).map((t) => String(t.id))
-        )
-      : new Set();
-
-    const taggedMatches = [];
-    if (matchingTagIds.size > 0) {
-      const seenTagged = new Set();
-      for (const et of dexieEntityTags) {
-        if (!matchingTagIds.has(String(et.tag_id))) continue;
-        const eid = String(et.entity_id);
-        if (seenTagged.has(eid)) continue;
-        const tagObj = dexieTags.find((t) => String(t.id) === String(et.tag_id));
-        const loc = dexieLocations.find((l) => String(l.id) === eid && !l.is_archived);
-        if (loc) {
-          seenTagged.add(eid);
-          taggedMatches.push({
-            id: loc.id,
-            name: loc.name,
-            entityType: 'location',
-            locationId: loc.id,
-            isFolder: loc.is_folder === 1,
-            tagName: tagObj?.name || ''
-          });
-        } else {
-          const pl = dexiePlaces.find((p) => String(p.id) === eid && !p.is_archived);
-          if (pl) {
-            seenTagged.add(eid);
-            taggedMatches.push({
-              id: pl.id,
-              name: pl.name,
-              entityType: 'place',
-              locationId: pl.location_id,
-              isFolder: false,
-              tagName: tagObj?.name || ''
-            });
-          }
-        }
-        if (taggedMatches.length >= 3) break;
+    // Tagged items — rank matching tags & entities BEFORE slicing (O(N) Map lookups, no UUID order cutoff)
+    const cleanTagQ = rawQ.replace(/^#+/, '').trim();
+    const cleanTagNorm = normalizeSearchText(cleanTagQ);
+    const cleanTagTokens = tokenizeQuery(cleanTagQ);
+    const tagScoreById = new Map();
+    if (isOnline && cleanTagNorm) {
+      for (const t of dexieTags) {
+        const sc = scoreTextMatch(t.name, cleanTagNorm, cleanTagTokens, { allowFuzzy: true });
+        if (sc > 0) tagScoreById.set(String(t.id), sc);
       }
     }
 
-    const queryTokens = q.split(/\s+/).filter(Boolean);
-    const commands = availableCommands
-      .filter((cmd) => {
-        const haystack = `${cmd.label} ${cmd.meta || ''} ${cmd.keywords || ''}`.toLowerCase();
-        if (haystack.includes(q)) return true;
-        return queryTokens.length > 1 && queryTokens.every((tok) => haystack.includes(tok));
-      })
-      .slice(0, 5);
+    let taggedMatches = [];
+    if (tagScoreById.size > 0) {
+      const bestByEntityKey = new Map();
+      for (const et of dexieEntityTags) {
+        const tagScore = tagScoreById.get(String(et.tag_id));
+        if (!tagScore) continue;
+        const eid = String(et.entity_id);
+        const tagObj = tagById.get(String(et.tag_id));
+        const loc = locById.get(eid);
+        if (loc && !loc.is_archived) {
+          const entityKey = `location:${eid}`;
+          const prev = bestByEntityKey.get(entityKey);
+          if (!prev || tagScore > prev.score) {
+            bestByEntityKey.set(entityKey, {
+              score: tagScore,
+              item: {
+                id: loc.id,
+                name: loc.name,
+                entityType: 'location',
+                locationId: loc.id,
+                isFolder: loc.is_folder === 1,
+                tagName: tagObj?.name || ''
+              }
+            });
+          }
+        } else {
+          const pl = placeById.get(eid);
+          if (pl && !pl.is_archived) {
+            const entityKey = `place:${eid}`;
+            const prev = bestByEntityKey.get(entityKey);
+            if (!prev || tagScore > prev.score) {
+              bestByEntityKey.set(entityKey, {
+                score: tagScore,
+                item: {
+                  id: pl.id,
+                  name: pl.name,
+                  entityType: 'place',
+                  locationId: pl.location_id,
+                  isFolder: false,
+                  tagName: tagObj?.name || ''
+                }
+              });
+            }
+          }
+        }
+      }
+      taggedMatches = Array.from(bestByEntityKey.values())
+        .sort((a, b) => {
+          const diff = b.score - a.score;
+          if (Math.abs(diff) > 1e-6) return diff;
+          return String(a.item.name || '').localeCompare(String(b.item.name || ''));
+        })
+        .slice(0, 3)
+        .map((entry) => entry.item);
+    }
+
+    const { commands, prioritizeFirst: prioritizeCommandsFirst } = rankQuickCommands(availableCommands, rawQ, 5);
 
     const total =
       trips.length +
@@ -274,6 +409,7 @@ export function useUniversalSearch({
       guides,
       taggedMatches,
       commands,
+      prioritizeCommandsFirst,
       total
     };
   }, [
@@ -331,6 +467,28 @@ export function useUniversalSearch({
     }
 
     if (localSearchResults) {
+      const pushQuickCommandItems = () => {
+        localSearchResults.commands.forEach((cmd) => {
+          items.push({
+            key: `qcmd-${cmd.id}`,
+            group: 'Quick Actions',
+            icon: cmd.icon,
+            main: cmd.label,
+            meta: cmd.meta,
+            onSelect: () => {
+              setQuery?.('');
+              onAfterSelect?.();
+              cmd.run();
+            }
+          });
+        });
+      };
+
+      // Prioritize Quick Actions at the very top when a command matches strongly (e.g. "Locations", "Collections", "Trips")
+      if (localSearchResults.prioritizeCommandsFirst) {
+        pushQuickCommandItems();
+      }
+
       localSearchResults.trips.forEach((t) => {
         items.push({
           key: `trip-${t.id}`,
@@ -369,7 +527,7 @@ export function useUniversalSearch({
           group: 'Places of Visit',
           icon: 'compass',
           main: p.name,
-          meta: [p.category, p.parentName].filter(Boolean).join(' · '),
+          meta: [p.category, p.parentName, p.matchHint].filter(Boolean).join(' · '),
           onSelect: () => {
             recordRecent(p.name);
             setQuery?.('');
@@ -479,20 +637,9 @@ export function useUniversalSearch({
         });
       });
 
-      localSearchResults.commands.forEach((cmd) => {
-        items.push({
-          key: `qcmd-${cmd.id}`,
-          group: 'Quick Actions',
-          icon: cmd.icon,
-          main: cmd.label,
-          meta: cmd.meta,
-          onSelect: () => {
-            setQuery?.('');
-            onAfterSelect?.();
-            cmd.run();
-          }
-        });
-      });
+      if (!localSearchResults.prioritizeCommandsFirst) {
+        pushQuickCommandItems();
+      }
     }
 
     if (aiConfigured && isOnline && onAskAi) {

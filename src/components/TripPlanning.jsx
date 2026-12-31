@@ -40,6 +40,18 @@ import {
   isFxCurrencyCovered
 } from '../utils/fxEligibility.js';
 import { validateTripNoteInput } from '../utils/noteValidation.js';
+import { clearCachedHomeSummary, resolvePinnedActiveTrip } from '../utils/activeTripUtils.js';
+import {
+  rankByRelevance,
+  rankNominatimResults,
+  rankSimpleOptions,
+  scoreWeightedFields
+} from '../utils/searchRanking.js';
+import {
+  buildSettlementEmailPayload,
+  buildTripSummaryEmailHtml,
+  parseRecipientEmails
+} from '../utils/tripEmailHtml.js';
 import {
   buildTripDateChangePatch,
   buildTripItineraryDays,
@@ -206,7 +218,11 @@ const SearchableSelect = ({ options, value, onChange, placeholder, isMulti = fal
   const [search, setSearch] = useState('');
   const selectRef = useRef(null);
 
-  const filtered = options.filter(opt => opt.label.toLowerCase().includes(search.toLowerCase()));
+  const filtered = useMemo(() => {
+    const rawQ = search.trim();
+    if (!rawQ) return options;
+    return rankSimpleOptions(options, rawQ, (opt) => opt.label);
+  }, [options, search]);
 
   const getDisplayLabel = () => {
     if (isMulti && Array.isArray(value)) {
@@ -1143,7 +1159,7 @@ export default function TripPlanning({
         fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&q=${encodeURIComponent(query)}`)
           .then(res => res.json())
           .then(data => {
-            setNewFolderSearchResults(Array.isArray(data) ? data : []);
+            setNewFolderSearchResults(Array.isArray(data) ? rankNominatimResults(data, query) : []);
             setIsSearchingFolder(false);
           })
           .catch(err => {
@@ -1396,7 +1412,7 @@ export default function TripPlanning({
         fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&q=${encodeURIComponent(query)}`)
           .then(res => res.json())
           .then(data => {
-            setNewPlaceSearchResults(Array.isArray(data) ? data : []);
+            setNewPlaceSearchResults(Array.isArray(data) ? rankNominatimResults(data, query) : []);
             setIsSearchingPlace(false);
           })
           .catch(err => {
@@ -1831,7 +1847,7 @@ export default function TripPlanning({
 
   const filteredPlacesToAdd = useMemo(() => {
     if (!selectedTrip) return [];
-    return places.filter(p => {
+    const base = places.filter(p => {
       const isAlreadyAdded = itineraries.some(item => item.place_id === p.id && item.trip_id === selectedTrip.id);
       if (isAlreadyAdded && !isStayPlace(p)) return false;
       if (stopFilterLocationIds.length > 0 && !stopFilterLocationIds.includes(p.location_id)) return false;
@@ -1840,9 +1856,19 @@ export default function TripPlanning({
         const parentLocHasTag = entityTags.some(et => et.entity_id === p.location_id && stopFilterTagIds.includes(et.tag_id));
         if (!placeHasTag && !parentLocHasTag) return false;
       }
-      if (stopPlaceSearch && !p.name.toLowerCase().includes(stopPlaceSearch.toLowerCase()) && !p.category.toLowerCase().includes(stopPlaceSearch.toLowerCase())) return false;
       return true;
     });
+    const rawQ = (stopPlaceSearch || '').trim();
+    if (!rawQ) return base;
+    return rankByRelevance(base, (p) =>
+      scoreWeightedFields(
+        [
+          { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+          { key: 'category', values: p.category, weight: 0.5 }
+        ],
+        rawQ
+      )
+    );
   }, [places, itineraries, selectedTrip, stopFilterLocationIds, stopFilterTagIds, stopPlaceSearch, entityTags]);
 
   const allPlacesSorted = useMemo(() => {
@@ -2220,10 +2246,7 @@ export default function TripPlanning({
   const [selectedTripCurrencies, setSelectedTripCurrencies] = useState([]);
   const [isInternational, setIsInternational] = useState(false);
 
-  const activeTripObj = trips.find(t => {
-    const notesObj = safeParseNotes(t.notes);
-    return notesObj.isActive === true;
-  });
+  const activeTripObj = resolvePinnedActiveTrip(trips);
   const activeTripId = activeTripObj ? activeTripObj.id.toString() : '';
   const [tripModeActive, setTripModeActive] = useState(localStorage.getItem('tripModeActive') === 'true');
 
@@ -4065,99 +4088,64 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
   // EMAIL TRIP SUMMARY & EXPENSE SETTLEMENT HANDLERS
   // ==============================================================
   const handleSendTripEmailSummary = async () => {
-    const activeTrip = selectedTrip || currentTrip;
+    const activeTrip = currentTrip || selectedTrip;
     if (!activeTrip) return;
-    const recipient = emailSummaryRecipient.trim();
-    if (!recipient) {
-      setEmailSummaryStatus({ type: 'error', text: 'Please enter at least one recipient email address.' });
+
+    const parsedRecipients = parseRecipientEmails(emailSummaryRecipient);
+    if (parsedRecipients.validEmails.length === 0) {
+      setEmailSummaryStatus({
+        type: 'error',
+        text:
+          parsedRecipients.invalidEmails.length > 0
+            ? `Invalid email address: ${parsedRecipients.invalidEmails.join(', ')}`
+            : 'Please enter at least one recipient email address.'
+      });
+      return;
+    }
+    if (parsedRecipients.invalidEmails.length > 0) {
+      setEmailSummaryStatus({
+        type: 'error',
+        text: `Invalid email address: ${parsedRecipients.invalidEmails.join(', ')}`
+      });
+      return;
+    }
+
+    const built = buildTripSummaryEmailHtml({
+      trip: activeTrip,
+      options: {
+        budget: printOptBudget,
+        itinerary: printOptItinerary,
+        reservations: printOptReservations,
+        expenses: printOptExpenses,
+        expenseSplit: printOptExpenseSplit,
+        notes: printOptNotes
+      },
+      plannedBudget,
+      actualBudget,
+      totalGroupBudget,
+      baseCurrency,
+      itineraryDays,
+      itineraries,
+      combinedPlaces,
+      reservations,
+      tripExpensesList,
+      expenseSplitSummary,
+      notesList,
+      getMemberName,
+      formatDate: formatAppDate
+    });
+
+    if (!built.ok) {
+      setEmailSummaryStatus({ type: 'error', text: built.error });
       return;
     }
 
     setSendingSummaryEmail(true);
     setEmailSummaryStatus(null);
     try {
-      const sectionsHtmlParts = [];
-
-      if (printOptBudget) {
-        sectionsHtmlParts.push(`
-          <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;">
-            <h3 style="margin:0 0 8px 0;color:#1e293b;">💰 Budget Spend Tracker</h3>
-            <p style="margin:4px 0;font-size:14px;"><b>Planned Budget:</b> ${plannedBudget.toFixed(2)} ${baseCurrency}</p>
-            <p style="margin:4px 0;font-size:14px;"><b>Actual Spend:</b> ${actualBudget.toFixed(2)} ${baseCurrency} (Total Group: ${totalGroupBudget.toFixed(2)} ${baseCurrency})</p>
-          </div>
-        `);
-      }
-
-      if (printOptItinerary) {
-        const dayBlocks = itineraryDays.map(day => {
-          const dayItems = itineraries
-            .filter(i => i.trip_id === activeTrip.id && i.date === day.date)
-            .sort((a, b) => a.sequence_order - b.sequence_order);
-          const itemsLis = dayItems.length === 0
-            ? '<li style="color:#64748b;">No stops scheduled</li>'
-            : dayItems.map(item => {
-                const pl = combinedPlaces.find(p => p.id === item.place_id);
-                return `<li style="margin-bottom:4px;"><b>${pl ? pl.name : (item.custom_name || 'Stop')}</b> ${pl?.category ? `<span style="color:#64748b;">(${pl.category})</span>` : ''}</li>`;
-              }).join('');
-          return `
-            <div style="margin-bottom:12px;">
-              <h4 style="margin:0 0 6px 0;color:#334155;">${day.label}</h4>
-              <ol style="margin:0;padding-left:20px;font-size:14px;">${itemsLis}</ol>
-            </div>
-          `;
-        }).join('');
-        sectionsHtmlParts.push(`
-          <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;">
-            <h3 style="margin:0 0 10px 0;color:#1e293b;">📅 Chronological Daily Itinerary</h3>
-            ${dayBlocks}
-          </div>
-        `);
-      }
-
-      if (printOptReservations) {
-        const tripRes = reservations.filter(r => r.trip_id === activeTrip.id);
-        const resRows = tripRes.length === 0
-          ? '<p style="color:#64748b;font-size:14px;">No reservations attached.</p>'
-          : `<ul style="margin:0;padding-left:20px;font-size:14px;">${tripRes.map(r => `<li><b>[${r.type}] ${r.title}</b> ${r.date ? `(${formatAppDate(r.date)})` : ''} ${r.details ? `— ${r.details}` : ''}</li>`).join('')}</ul>`;
-        sectionsHtmlParts.push(`
-          <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;">
-            <h3 style="margin:0 0 8px 0;color:#1e293b;">🎟️ Trip Reservations</h3>
-            ${resRows}
-          </div>
-        `);
-      }
-
-      if (printOptExpenses) {
-        const expRows = tripExpensesList.length === 0
-          ? '<p style="color:#64748b;font-size:14px;">No expenses recorded.</p>'
-          : `<table style="width:100%;border-collapse:collapse;font-size:13px;">
-              <thead><tr style="border-bottom:1px solid #cbd5e1;text-align:left;"><th style="padding:6px;">Date</th><th style="padding:6px;">Category</th><th style="padding:6px;">Notes</th><th style="padding:6px;">Amount</th><th style="padding:6px;">Paid By</th></tr></thead>
-              <tbody>${tripExpensesList.map(e => `<tr style="border-bottom:1px solid #f1f5f9;"><td style="padding:6px;">${e.date ? formatAppDate(e.date) : ''}</td><td style="padding:6px;">${e.category || ''}</td><td style="padding:6px;">${e.notes || ''}</td><td style="padding:6px;font-weight:bold;">${e.amount} ${e.currency}</td><td style="padding:6px;">${getMemberName(e.paid_by, true)}</td></tr>`).join('')}</tbody>
-            </table>`;
-        let splitHtml = '';
-        if (printOptExpenseSplit && expenseSplitSummary.settlements.length > 0) {
-          splitHtml = `<div style="margin-top:12px;padding:10px;background:#ecfdf5;border-radius:6px;"><b>💸 Who Owes Whom:</b><ul style="margin:6px 0 0 0;padding-left:18px;">${expenseSplitSummary.settlements.map(s => `<li><b>${s.fromFullName || s.fromName}</b> owes <b>${s.toFullName || s.toName}</b>: <b>${s.amount.toFixed(2)} ${baseCurrency}</b></li>`).join('')}</ul></div>`;
-        }
-        sectionsHtmlParts.push(`
-          <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;">
-            <h3 style="margin:0 0 8px 0;color:#1e293b;">🧾 Trip Expenses</h3>
-            ${expRows}
-            ${splitHtml}
-          </div>
-        `);
-      }
-
-      if (printOptNotes) {
-        const tNotes = notesList.filter(n => n.trip_id === activeTrip.id);
-        if (tNotes.length > 0) {
-          sectionsHtmlParts.push(`
-            <div style="margin-bottom:20px;padding:14px;border:1px solid #e2e8f0;border-radius:8px;">
-              <h3 style="margin:0 0 8px 0;color:#1e293b;">📝 Trip Notes & Journal</h3>
-              ${tNotes.map(n => `<div style="margin-bottom:8px;"><b>${n.title}</b> (${n.category}): <div style="white-space:pre-wrap;font-size:13px;color:#334155;">${n.content}</div></div>`).join('')}
-            </div>
-          `);
-        }
-      }
+      const dateRange = activeTrip.start_date
+        ? `${formatStartDate(activeTrip.start_date)} (${activeTrip.length || 1} days)`
+        : `${activeTrip.length || 1} days`;
 
       const res = await fetch(`/api/trips/${activeTrip.id}/email-summary`, {
         method: 'POST',
@@ -4166,15 +4154,17 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
-          toEmail: recipient,
-          tripName: activeTrip.name,
-          tripDates: `${formatStartDate(activeTrip.start_date)} (${activeTrip.length || 1} days)`,
-          sectionsHtml: sectionsHtmlParts.join('\n')
+          to_emails: parsedRecipients.validEmails,
+          date_range: dateRange,
+          sections_html: built.html
         })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to send trip email');
-      setEmailSummaryStatus({ type: 'success', text: data.message || `Sent to ${recipient}!` });
+      const sentTo = Array.isArray(data.recipients) && data.recipients.length > 0
+        ? data.recipients.join(', ')
+        : parsedRecipients.normalizedString;
+      setEmailSummaryStatus({ type: 'success', text: data.message || `Sent to ${sentTo}!` });
     } catch (err) {
       setEmailSummaryStatus({ type: 'error', text: err.message });
     } finally {
@@ -4183,8 +4173,23 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
   };
 
   const handleSendSettlementEmail = async () => {
-    const activeTrip = selectedTrip || currentTrip;
+    const activeTrip = currentTrip || selectedTrip;
     if (!activeTrip) return;
+
+    const builtPayload = buildSettlementEmailPayload({
+      toEmailsRaw: settlementEmailRecipient,
+      baseCurrency,
+      expenseSplitSummary
+    });
+
+    if (settlementEmailRecipient.trim() && builtPayload.invalidEmails.length > 0) {
+      setSettlementEmailStatus({
+        type: 'error',
+        text: `Invalid email address: ${builtPayload.invalidEmails.join(', ')}`
+      });
+      return;
+    }
+
     setSendingSettlementEmail(true);
     setSettlementEmailStatus(null);
     try {
@@ -4195,21 +4200,22 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
-          toEmails: settlementEmailRecipient.trim() ? settlementEmailRecipient.split(',').map(s => s.trim()).filter(Boolean) : [],
-          tripName: activeTrip.name,
-          baseCurrency,
-          totalSpend: expenseSplitSummary.totalAllExpenses.toFixed(2),
-          settlements: expenseSplitSummary.settlements.map(s => ({
-            fromName: s.fromFullName || s.fromName,
-            toName: s.toFullName || s.toName,
-            amount: s.amount.toFixed(2),
-            breakdownNote: s.breakdownNote
-          }))
+          to_emails: builtPayload.to_emails,
+          currency: builtPayload.currency,
+          total_spent: builtPayload.total_spent,
+          member_balances: builtPayload.member_balances,
+          settlements: builtPayload.settlements
         })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to send settlement email');
-      setSettlementEmailStatus({ type: 'success', text: data.message || 'Settlement summary emailed!' });
+      const sentTo = Array.isArray(data.recipients) && data.recipients.length > 0
+        ? data.recipients.join(', ')
+        : '';
+      setSettlementEmailStatus({
+        type: 'success',
+        text: data.message || (sentTo ? `Settlement summary sent to ${sentTo}!` : 'Settlement summary emailed!')
+      });
     } catch (err) {
       setSettlementEmailStatus({ type: 'error', text: err.message });
     } finally {
@@ -4275,6 +4281,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         : trip.notes;
     const updated = { ...trip, visited: newStatus, notes: nextNotesStr };
     await queueSyncAction('trips', 'update', updated);
+    clearCachedHomeSummary();
     setSelectedTrip(updated);
 
     // Cascade update to locations and places
@@ -4727,25 +4734,11 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
         await queueSyncAction('trips', 'update', updatedTrip);
       }
     }
+    clearCachedHomeSummary();
   };
 
-  // Pin this trip as Active (never unpinning if already active) and launch Offline Trip Mode
+  // Launch Offline Trip Mode for the selected trip without overwriting the user's starred Active Trip
   const handleLaunchTripModeForTrip = async (tripId) => {
-    const targetTrip = trips.find(t => String(t.id) === String(tripId));
-    const targetIsReadOnly = targetTrip?.shared_permission === 'view';
-    if (!targetIsReadOnly && tripId) {
-      for (const t of trips) {
-        if (t.shared_permission === 'view') continue;
-        const notesObj = safeParseNotes(t.notes);
-        const shouldBeActive = String(t.id) === String(tripId);
-        if (Boolean(notesObj.isActive) !== shouldBeActive) {
-          await queueSyncAction('trips', 'update', {
-            ...t,
-            notes: JSON.stringify({ ...notesObj, isActive: shouldBeActive })
-          });
-        }
-      }
-    }
     if (typeof onStartTripMode === 'function') {
       onStartTripMode(tripId);
     }
@@ -6730,10 +6723,26 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       <div style={{ flex: 1, minWidth: '180px' }}>
                         <label>Select Locations</label>
                         <div style={{ border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '8px', maxHeight: '150px', overflowY: 'auto', background: 'var(--bg-app)' }}>
-                          {locations
-                            .filter(l => l.is_folder !== 1)
-                            .filter(l => !wizardSearchQuery.trim() || l.name?.toLowerCase().includes(wizardSearchQuery.toLowerCase()))
-                            .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+                          {(() => {
+                            const nonFolderLocs = locations.filter(l => l.is_folder !== 1);
+                            const rawQ = wizardSearchQuery.trim();
+                            const list = rawQ
+                              ? rankByRelevance(
+                                  nonFolderLocs,
+                                  (l) =>
+                                    scoreWeightedFields(
+                                      [
+                                        { key: 'name', values: l.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                                        { key: 'country', values: l.country, weight: 0.55 },
+                                        { key: 'state', values: l.state, weight: 0.5 }
+                                      ],
+                                      rawQ
+                                    ),
+                                  (a, b) => (a.name || '').localeCompare(b.name || '')
+                                )
+                              : [...nonFolderLocs].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                            return list;
+                          })()
                             .map(loc => (
                               <div key={loc.id} style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
                                 <input 
@@ -6754,9 +6763,23 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       <div style={{ flex: 1, minWidth: '180px' }}>
                         <label>Select Collections</label>
                         <div style={{ border: '1px solid var(--border-glass)', borderRadius: '4px', padding: '8px', maxHeight: '150px', overflowY: 'auto', background: 'var(--bg-app)' }}>
-                          {collections
-                            .filter(c => !wizardSearchQuery.trim() || c.name?.toLowerCase().includes(wizardSearchQuery.toLowerCase()))
-                            .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+                          {(() => {
+                            const rawQ = wizardSearchQuery.trim();
+                            return rawQ
+                              ? rankByRelevance(
+                                  collections,
+                                  (c) =>
+                                    scoreWeightedFields(
+                                      [
+                                        { key: 'name', values: c.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                                        { key: 'description', values: c.description, weight: 0.45 }
+                                      ],
+                                      rawQ
+                                    ),
+                                  (a, b) => (a.name || '').localeCompare(b.name || '')
+                                )
+                              : [...collections].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                          })()
                             .map(col => (
                               <div key={col.id} style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
                                 <input 
@@ -7406,15 +7429,21 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     <p style={{ margin: '0 0 8px 0' }}>No travel companions added yet. Add companions above or import from Immich.</p>
                   </div>
                 ) : (
-                  people
-                    .filter(p => {
-                      if (ownerProfile.immichPersonId && String(p.immich_person_id) === String(ownerProfile.immichPersonId)) {
-                        return false;
-                      }
-                      if (!travelerSearch) return true;
-                      const q = travelerSearch.toLowerCase();
-                      return (p.name || '').toLowerCase().includes(q) || (p.relation || '').toLowerCase().includes(q);
-                    })
+                  (() => {
+                    const eligiblePeople = people.filter(p => !(ownerProfile.immichPersonId && String(p.immich_person_id) === String(ownerProfile.immichPersonId)));
+                    const rawQ = travelerSearch.trim();
+                    return rawQ
+                      ? rankByRelevance(eligiblePeople, (p) =>
+                          scoreWeightedFields(
+                            [
+                              { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                              { key: 'relation', values: p.relation, weight: 0.55 }
+                            ],
+                            rawQ
+                          )
+                        )
+                      : eligiblePeople;
+                  })()
                     .map(p => {
                       const compIds = safeParseArray(selectedTrip?.companions);
                       const isChecked = safeIncludes(compIds, p.id);
@@ -7534,12 +7563,10 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '230px', overflowY: 'auto' }}>
-                  {immichPeople
-                    .filter(ip => {
-                      if (!travelerSearch) return true;
-                      const q = travelerSearch.toLowerCase();
-                      return (ip.name || '').toLowerCase().includes(q);
-                    })
+                  {(travelerSearch.trim()
+                    ? rankSimpleOptions(immichPeople, travelerSearch.trim(), (ip) => ip.name || '')
+                    : immichPeople
+                  )
                     .map(ip => {
                       const userToken = token || localStorage.getItem('token') || '';
                       const compIds = safeParseArray(selectedTrip?.companions);
@@ -8593,7 +8620,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                   
                   <div>
                     {tripExpensesList.length > 0 && (
-                      <div style={{ display: 'flex', gap: '24px', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap' }}>
+                      <div className="tb-expense-chart-block" style={{ display: 'flex', gap: '24px', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap' }}>
                         <div style={{ flex: 1, minWidth: '150px', display: 'flex', justifyContent: 'center' }}>
                           <svg viewBox="0 0 100 100" style={{ maxWidth: '150px', maxHeight: '150px' }}>
                             {(() => {
@@ -8706,7 +8733,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
                           <div>
                             <h4 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              🤝 Expense Split & Who Owes Whom Summary
+                              <span className="no-print" aria-hidden="true">🤝</span> Expense Split & Who Owes Whom Summary
                             </h4>
                             <p style={{ margin: '2px 0 0 0', fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
                               Splitting shared expenses across <b>{tripSplitConfig.splitCount}</b> {tripSplitConfig.splitCount === 1 ? 'share' : 'shares'} • Main Members: <b>{tripSplitConfig.mainMemberIds.map(id => getMemberName(id)).join(', ')}</b>
@@ -8844,7 +8871,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                 ))}
                               </div>
                               <div style={{ overflowX: 'auto' }}>
-                                <table className="expenses-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
+                                <table className="settlement-transfers-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
                                   <thead>
                                     <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', textAlign: 'left' }}>
                                       <th style={{ padding: '5px 8px' }}>Who Owes (From)</th>
@@ -8856,8 +8883,8 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                   <tbody>
                                     {expenseSplitSummary.settlements.map((s, idx) => (
                                       <tr key={idx} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
-                                        <td style={{ padding: '5px 8px', fontWeight: 700, color: 'var(--accent-red-text)' }}>{s.fromFullName || s.fromName}</td>
-                                        <td style={{ padding: '5px 8px', fontWeight: 700, color: 'var(--accent-emerald-text)' }}>{s.toFullName || s.toName}</td>
+                                        <td className="split-net-negative" style={{ padding: '5px 8px', fontWeight: 700, color: 'var(--accent-red-text)' }}>{s.fromFullName || s.fromName}</td>
+                                        <td className="split-net-positive" style={{ padding: '5px 8px', fontWeight: 700, color: 'var(--accent-emerald-text)' }}>{s.toFullName || s.toName}</td>
                                         <td style={{ padding: '5px 8px', fontWeight: 700 }}>{s.amount.toFixed(2)} {baseCurrency}</td>
                                         <td style={{ padding: '5px 8px', color: 'var(--text-secondary)', fontSize: '0.74rem' }}>{s.breakdownNote}</td>
                                       </tr>
@@ -8881,16 +8908,25 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                             <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                               Member Spend & Split Balance Breakdown
                             </div>
-                            <table className="expenses-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
+                            <table className="split-breakdown-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
                               <thead>
                                 <tr style={{ borderBottom: '1px solid var(--border-glass)', textAlign: 'left' }}>
                                   <th style={{ padding: '6px 8px' }}>Member</th>
                                   <th style={{ padding: '6px 8px' }}>Role</th>
                                   <th style={{ padding: '6px 8px' }}>Paid (Split)</th>
-                                  <th style={{ padding: '6px 8px' }}>Paid (Personal / For Others)</th>
+                                  <th style={{ padding: '6px 8px' }}>
+                                    <span className="screen-only-inline">Paid (Personal / For Others)</span>
+                                    <span className="print-only-inline">Paid (Personal)</span>
+                                  </th>
                                   <th style={{ padding: '6px 8px' }}>Total Paid</th>
-                                  <th style={{ padding: '6px 8px' }}>Fair Split Share</th>
-                                  <th style={{ padding: '6px 8px' }}>Actual Trip Cost</th>
+                                  <th style={{ padding: '6px 8px' }}>
+                                    <span className="screen-only-inline">Fair Split Share</span>
+                                    <span className="print-only-inline">Split Share</span>
+                                  </th>
+                                  <th style={{ padding: '6px 8px' }}>
+                                    <span className="screen-only-inline">Actual Trip Cost</span>
+                                    <span className="print-only-inline">Actual Cost</span>
+                                  </th>
                                   <th style={{ padding: '6px 8px' }}>Net Balance</th>
                                 </tr>
                               </thead>
@@ -8899,13 +8935,18 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                   <tr key={p.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
                                     <td style={{ padding: '6px 8px', fontWeight: 600 }}>{p.name}</td>
                                     <td style={{ padding: '6px 8px', color: 'var(--text-secondary)', fontSize: '0.74rem' }}>
-                                      {p.isMain ? '💰 Main Split Member' : '👥 Non-Split Companion'}
+                                      <span className="screen-only-inline">
+                                        {p.isMain ? '💰 Main Split Member' : '👥 Non-Split Companion'}
+                                      </span>
+                                      <span className="print-only-inline">
+                                        {p.isMain ? 'Main Split' : 'Companion'}
+                                      </span>
                                     </td>
                                     <td style={{ padding: '6px 8px' }}>{p.paidSplit.toFixed(2)} {baseCurrency}</td>
                                     <td style={{ padding: '6px 8px' }}>
                                       {p.paidPersonal.toFixed(2)} {baseCurrency}
                                       {p.paidForOthers > 0.005 && (
-                                        <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--accent-amber-text)' }}>
+                                        <span className="split-subnote" style={{ display: 'block', fontSize: '0.68rem', color: 'var(--accent-amber-text)' }}>
                                           (Incl. {p.paidForOthers.toFixed(2)} for others)
                                         </span>
                                       )}
@@ -8915,16 +8956,23 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                     <td style={{ padding: '6px 8px', fontWeight: 600, color: 'var(--text-primary)' }}>
                                       {p.actualTripCost.toFixed(2)} {baseCurrency}
                                       {p.owedBehalf > 0.005 && (
-                                        <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                                        <span className="split-subnote" style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
                                           (Incl. {p.owedBehalf.toFixed(2)} paid by others)
                                         </span>
                                       )}
                                     </td>
-                                    <td style={{
-                                      padding: '6px 8px',
-                                      fontWeight: 700,
-                                      color: p.netBalance > 0.01 ? '#4ade80' : (p.netBalance < -0.01 ? '#f87171' : 'var(--text-muted)')
-                                    }}>
+                                    <td
+                                      className={
+                                        p.netBalance > 0.01
+                                          ? 'split-net-positive'
+                                          : (p.netBalance < -0.01 ? 'split-net-negative' : 'split-net-settled')
+                                      }
+                                      style={{
+                                        padding: '6px 8px',
+                                        fontWeight: 700,
+                                        color: p.netBalance > 0.01 ? '#4ade80' : (p.netBalance < -0.01 ? '#f87171' : 'var(--text-muted)')
+                                      }}
+                                    >
                                       {p.netBalance > 0.01
                                         ? `+${p.netBalance.toFixed(2)} ${baseCurrency} (Gets back)`
                                         : (p.netBalance < -0.01
@@ -9106,6 +9154,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '2px' }}>
                                       <button
                                         type="button"
+                                        className={`tb-exp-split-pill ${isExpSplit ? 'is-split' : (forMemberId ? 'is-behalf' : 'is-personal')}`}
                                         disabled={isReadOnlyTrip}
                                         onClick={() => {
                                           if (isReadOnlyTrip) return;
@@ -9130,14 +9179,16 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                                         }}
                                         title={isReadOnlyTrip ? 'Split status' : 'Click to toggle whether this expense is split across main members'}
                                       >
-                                        {isExpSplit
-                                          ? `🤝 Split (${perShareAmt.toFixed(2)}/ea)`
-                                          : (forMemberId
-                                            ? `💸 Paid for ${getMemberName(forMemberId)}`
-                                            : '👤 Personal Expense')}
+                                        {isExpSplit ? (
+                                          <><span className="no-print" aria-hidden="true">🤝 </span>Split ({perShareAmt.toFixed(2)}/ea)</>
+                                        ) : forMemberId ? (
+                                          <><span className="no-print" aria-hidden="true">💸 </span>Paid for {getMemberName(forMemberId)}</>
+                                        ) : (
+                                          <><span className="no-print" aria-hidden="true">👤 </span>Personal Expense</>
+                                        )}
                                       </button>
                                       {((isExpSplit && tripSplitConfig.splitCount > 1) || forMemberId) && (
-                                        <span style={{ fontSize: '0.68rem', color: forMemberId ? 'var(--accent-amber-text)' : 'var(--accent-emerald-text)', paddingLeft: '4px' }}>
+                                        <span className="tb-exp-owes-note" style={{ fontSize: '0.68rem', color: forMemberId ? 'var(--accent-amber-text)' : 'var(--accent-emerald-text)', paddingLeft: '4px' }}>
                                           {getExpenseWhoOwesText(exp)}
                                         </span>
                                       )}
@@ -10515,9 +10566,27 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     </div>
 
                     <div style={{ maxHeight: '180px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      {locations
-                        .filter(loc => !folderDropdownSearch || (loc.name || '').toLowerCase().includes(folderDropdownSearch.toLowerCase()))
-                        .map(loc => {
+                      {(() => {
+                        const rawQ = folderDropdownSearch.trim();
+                        const matchedLocs = rawQ
+                          ? rankByRelevance(locations, (loc) =>
+                              scoreWeightedFields(
+                                [
+                                  { key: 'name', values: loc.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                                  { key: 'country', values: loc.country, weight: 0.55 },
+                                  { key: 'state', values: loc.state, weight: 0.5 }
+                                ],
+                                rawQ
+                              )
+                            )
+                          : locations;
+                        if (locations.length === 0) {
+                          return <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No locations available.</span>;
+                        }
+                        if (matchedLocs.length === 0) {
+                          return <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No matching locations found.</span>;
+                        }
+                        return matchedLocs.map(loc => {
                           const isAdded = safeIncludes(stopFilterLocationIds, loc.id);
                           const isFolder = loc.is_folder === 1 || loc.is_folder === true || loc.is_folder === '1';
                           return (
@@ -10564,14 +10633,8 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                               {isAdded && <span style={{ fontSize: '0.65rem', color: 'var(--accent-primary)', opacity: 0.85 }}>Added</span>}
                             </label>
                           );
-                        })}
-                      {locations.length === 0 && (
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No locations available.</span>
-                      )}
-                      {locations.length > 0 && 
-                       locations.filter(loc => !folderDropdownSearch || (loc.name || '').toLowerCase().includes(folderDropdownSearch.toLowerCase())).length === 0 && (
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No matching locations found.</span>
-                      )}
+                        });
+                      })()}
                     </div>
                     <button 
                       className="btn btn-secondary" 
@@ -10668,29 +10731,63 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     );
                   }
 
-                  const q = (stopPlaceSearch || '').trim().toLowerCase();
-                  const filteredCards = displayBankLocations
-                    .map(loc => {
+                  const rawBankQ = (stopPlaceSearch || '').trim();
+                  const filteredCards = (() => {
+                    const cardEntries = displayBankLocations.map(loc => {
                       const placesInThisLoc = places.filter(p => String(p.location_id) === String(loc.id));
-                      const locNameMatches = !q || (loc.name || '').toLowerCase().includes(q);
-                      const folderPlaces = locNameMatches
-                        ? placesInThisLoc
-                        : placesInThisLoc.filter(p =>
-                            (p.name || '').toLowerCase().includes(q) ||
-                            (p.category || '').toLowerCase().includes(q)
-                          );
-                      if (q && !locNameMatches && folderPlaces.length === 0) {
-                        return null;
+                      if (!rawBankQ) {
+                        return { loc, placesInThisLoc, folderPlaces: placesInThisLoc, score: 1 };
                       }
-                      return { loc, placesInThisLoc, folderPlaces };
-                    })
-                    .filter(Boolean);
+                      const locMatch = scoreWeightedFields(
+                        [
+                          { key: 'name', values: loc.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                          { key: 'country', values: loc.country, weight: 0.55 },
+                          { key: 'state', values: loc.state, weight: 0.5 }
+                        ],
+                        rawBankQ
+                      );
+                      const rankedPlaces = rankByRelevance(placesInThisLoc, (p) =>
+                        scoreWeightedFields(
+                          [
+                            { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                            { key: 'category', values: p.category, weight: 0.5 }
+                          ],
+                          rawBankQ
+                        )
+                      );
+                      if (locMatch.score <= 0 && rankedPlaces.length === 0) return null;
+                      const bestPlaceScore = rankedPlaces.length > 0
+                        ? scoreWeightedFields(
+                            [
+                              { key: 'name', values: rankedPlaces[0].name, weight: 0.65, allowFuzzy: true },
+                              { key: 'category', values: rankedPlaces[0].category, weight: 0.35 }
+                            ],
+                            rawBankQ
+                          ).score
+                        : 0;
+                      return {
+                        loc,
+                        placesInThisLoc,
+                        folderPlaces: rankedPlaces.length > 0 ? rankedPlaces : placesInThisLoc,
+                        score: Math.max(locMatch.score, bestPlaceScore)
+                      };
+                    }).filter(Boolean);
 
-                  const filteredStandalonePlaces = standaloneCollectionPlaces.filter(p =>
-                    !q ||
-                    (p.name || '').toLowerCase().includes(q) ||
-                    (p.category || '').toLowerCase().includes(q)
-                  );
+                    if (!rawBankQ) return cardEntries;
+                    return cardEntries.sort((a, b) => b.score - a.score);
+                  })();
+
+                  const filteredStandalonePlaces = rawBankQ
+                    ? rankByRelevance(standaloneCollectionPlaces, (p) =>
+                        scoreWeightedFields(
+                          [
+                            { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                            { key: 'category', values: p.category, weight: 0.45 }
+                          ],
+                          rawBankQ
+                        )
+                      )
+                    : standaloneCollectionPlaces;
 
                   if (filteredCards.length === 0 && filteredStandalonePlaces.length === 0) {
                     return (

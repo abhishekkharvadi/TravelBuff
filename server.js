@@ -52,6 +52,11 @@ import { getPointWeather, getTripDaysWeather } from './utils/weatherService.js';
 import { sanitizeTripPayloadForPublic } from './utils/publicTripSanitizer.js';
 import { fetchLiveFxRates } from './utils/fxService.js';
 import {
+  normalizeEmailSettlementPayload,
+  normalizeEmailSummaryPayload,
+  parseEmailRecipientList
+} from './utils/tripEmailPayload.js';
+import {
   TRAVEL_ONLY_REFUSAL_MESSAGE,
   buildTripDayWeatherRequests,
   checkTravelIntentGuardrail,
@@ -7499,24 +7504,39 @@ app.post('/api/trips/:id/clone', authenticateToken, async (req, res) => {
 // ==========================================
 app.post('/api/trips/:id/email-summary', authenticateToken, async (req, res) => {
   const { id } = req.params;
-  const { to_emails, date_range, sections_html } = req.body || {};
   try {
     const access = await getTripAccess(id, req.user.id);
     if (!access.hasAccess || !access.trip) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
-    if (!to_emails || !sections_html) {
-      return res.status(400).json({ error: 'Recipient email(s) and selected trip sections are required.' });
+    const normalized = normalizeEmailSummaryPayload(req.body);
+    if (!normalized.ok) {
+      return res.status(400).json({ error: normalized.error });
     }
+    const { to_emails, date_range, sections_html } = normalized.payload;
     const sender = await db.get('SELECT username, display_name FROM users WHERE id = ?', [req.user.id]);
+    const nowIso = new Date().toISOString();
+    const activePublicLink = await db.get(
+      `SELECT share_token FROM trip_public_links
+       WHERE (CAST(trip_id AS TEXT) = ? OR trip_id = ?)
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY created_at DESC LIMIT 1`,
+      [String(access.trip.id), access.trip.id, nowIso]
+    );
     const result = await sendTripDetailsEmail({
       toEmails: to_emails,
       senderName: sender?.display_name || sender?.username || req.user.username,
       tripName: access.trip.name,
       dateRange: date_range || access.trip.start_date || '',
-      bodySectionsHtml: sections_html
+      bodySectionsHtml: sections_html,
+      publicShareToken: activePublicLink?.share_token || ''
     });
-    res.json({ success: true, recipients: result.recipients });
+    res.json({
+      success: true,
+      recipients: result.recipients,
+      message: `Trip summary emailed to ${result.recipients.join(', ')}`
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -7524,26 +7544,54 @@ app.post('/api/trips/:id/email-summary', authenticateToken, async (req, res) => 
 
 app.post('/api/trips/:id/email-settlement', authenticateToken, async (req, res) => {
   const { id } = req.params;
-  const { to_emails, currency, total_spent, member_balances, settlements } = req.body || {};
   try {
     const access = await getTripAccess(id, req.user.id);
     if (!access.hasAccess || !access.trip) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
-    if (!to_emails) {
-      return res.status(400).json({ error: 'Please specify at least one recipient email address.' });
+    const normalized = normalizeEmailSettlementPayload(req.body);
+    let recipients = normalized.payload.to_emails;
+
+    // When left blank in the UI, email all trip collaborators (owner + shared users) with saved email addresses
+    if (recipients.length === 0) {
+      const shareRows = await db.all(
+        'SELECT shared_with_user_id FROM trip_shares WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ?',
+        [String(access.trip.id), access.trip.id]
+      );
+      const userIds = Array.from(
+        new Set([access.trip.user_id, ...shareRows.map((s) => s.shared_with_user_id)].filter(Boolean))
+      );
+      if (userIds.length > 0) {
+        const placeholders = userIds.map(() => '?').join(',');
+        const emailRows = await db.all(
+          `SELECT email FROM users WHERE id IN (${placeholders}) AND email IS NOT NULL AND TRIM(email) != ''`,
+          userIds
+        );
+        recipients = parseEmailRecipientList(emailRows.map((r) => r.email));
+      }
     }
+
+    if (recipients.length === 0) {
+      return res.status(400).json({
+        error: 'Please specify at least one recipient email address (no trip collaborators with saved email addresses found).'
+      });
+    }
+
     const sender = await db.get('SELECT username, display_name FROM users WHERE id = ?', [req.user.id]);
     const result = await sendExpenseSettlementEmail({
-      toEmails: to_emails,
+      toEmails: recipients,
       senderName: sender?.display_name || sender?.username || req.user.username,
       tripName: access.trip.name,
-      currency: currency || 'USD',
-      totalSpent: total_spent || 0,
-      memberBalances: member_balances || [],
-      settlements: settlements || []
+      currency: normalized.payload.currency,
+      totalSpent: normalized.payload.total_spent,
+      memberBalances: normalized.payload.member_balances,
+      settlements: normalized.payload.settlements
     });
-    res.json({ success: true, recipients: result.recipients });
+    res.json({
+      success: true,
+      recipients: result.recipients,
+      message: `Settlement summary emailed to ${result.recipients.join(', ')}`
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

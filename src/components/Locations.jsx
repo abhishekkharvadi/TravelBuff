@@ -21,6 +21,13 @@ import LocationCoverPickerModal from './location/LocationCoverPickerModal.jsx';
 import { getCollectionCoverFallbackGradient } from './collection/collectionCoverUtils.js';
 import { formatPhotoUrl } from '../utils/photoResolver.js';
 import { formatAppDate } from '../utils/dateFormatter.js';
+import {
+  rankByRelevance,
+  rankNominatimResults,
+  rankSimpleOptions,
+  rankWithMeta,
+  scoreWeightedFields
+} from '../utils/searchRanking.js';
 
 const FALLBACK_LOCATION_IMG = 'https://images.unsplash.com/photo-1488646953014-85cb44e25828?q=80&w=600';
 const FALLBACK_PLACE_IMG = 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?q=80&w=150';
@@ -216,6 +223,43 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
   const [filterVisited, setFilterVisited] = useState(''); // '', 'visited', 'not-visited'
   const [filterSource, setFilterSource] = useState('');
   const [sortBy, setSortBy] = useState('date-desc');
+  const [searchSortOverride, setSearchSortOverride] = useState(null);
+
+  // Pre-indexed Maps for O(1) lookups (eliminates O(L * P) nested loops in search & card rendering)
+  const locationById = useMemo(() => {
+    const map = new Map();
+    locations.forEach(l => map.set(String(l.id), l));
+    return map;
+  }, [locations]);
+
+  const locationsByParentId = useMemo(() => {
+    const map = new Map();
+    locations.forEach(l => {
+      const pId = l.parent_id;
+      if (!pId || pId === 'null' || pId === 'undefined') return;
+      const key = String(pId);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(l);
+    });
+    return map;
+  }, [locations]);
+
+  const placesByLocationId = useMemo(() => {
+    const map = new Map();
+    places.forEach(p => {
+      if (p.location_id === null || p.location_id === undefined) return;
+      const key = String(p.location_id);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(p);
+    });
+    return map;
+  }, [places]);
+
+  useEffect(() => {
+    if (!listSearchQuery.trim() && searchSortOverride !== null) {
+      setSearchSortOverride(null);
+    }
+  }, [listSearchQuery, searchSortOverride]);
 
   // Multi-select & Move to Folder Modal State (v6)
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -381,7 +425,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&q=${encodeURIComponent(query)}`)
           .then(res => res.json())
           .then(data => {
-            setSearchResults(Array.isArray(data) ? data : []);
+            setSearchResults(Array.isArray(data) ? rankNominatimResults(data, query) : []);
             setIsSearching(false);
           })
           .catch(err => {
@@ -458,7 +502,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
         fetch(url)
           .then(res => res.json())
           .then(data => {
-            setPlaceSearchResults(Array.isArray(data) ? data : []);
+            setPlaceSearchResults(Array.isArray(data) ? rankNominatimResults(data, query) : []);
             setIsSearchingPlace(false);
           })
           .catch(err => {
@@ -937,7 +981,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       if (stopAtFolderId !== null && stopAtFolderId !== undefined && stopAtFolderId !== '' && String(currentId) === String(stopAtFolderId)) {
         break;
       }
-      const parent = locations.find(l => String(l.id) === String(currentId));
+      const parent = locationById.get(String(currentId));
       if (parent) {
         names.unshift(parent.name);
         const pId = parent.parent_id;
@@ -970,36 +1014,37 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       .sort((a, b) => a.fullPath.localeCompare(b.fullPath));
   }, [locations, getAncestorFolderNames]);
 
-  // Helper: Get all child location IDs for a folder recursively
+  // Helper: Get all child location IDs for a folder recursively (O(descendants) via Map)
   const getAllChildLocationIds = React.useCallback((fId) => {
-    let ids = [];
-    const children = locations.filter(l => l.parent_id && (String(l.parent_id) === String(fId)));
-    for (const child of children) {
-      ids.push(child.id);
-      if (child.is_folder === 1) {
-        ids = ids.concat(getAllChildLocationIds(child.id));
+    const ids = [];
+    const seen = new Set([String(fId)]);
+    const stack = [String(fId)];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const children = locationsByParentId.get(cur) || [];
+      for (const child of children) {
+        const cid = String(child.id);
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        ids.push(child.id);
+        if (child.is_folder === 1) {
+          stack.push(cid);
+        }
       }
     }
     return ids;
-  }, [locations]);
+  }, [locationsByParentId]);
 
   // Helper: Calculate dynamic visited status of a folder (recursively scanning contents)
   const getFolderVisitedStatus = (folderId) => {
-    const getAllChildLocations = (fId) => {
-      let childs = [];
-      const directChildren = locations.filter(l => String(l.parent_id) === String(fId));
-      for (const child of directChildren) {
-        childs.push(child);
-        if (child.is_folder === 1) {
-          childs = childs.concat(getAllChildLocations(child.id));
-        }
-      }
-      return childs;
-    };
-
-    const allChildLocs = getAllChildLocations(folderId);
-    const folderAndChildLocIds = [folderId, ...allChildLocs.map(l => l.id)];
-    const childPlaces = places.filter(p => folderAndChildLocIds.includes(p.location_id));
+    const childIds = getAllChildLocationIds(folderId);
+    const allChildLocs = childIds.map(id => locationById.get(String(id))).filter(Boolean);
+    const folderAndChildLocIds = [folderId, ...childIds];
+    const childPlaces = [];
+    for (const locId of folderAndChildLocIds) {
+      const list = placesByLocationId.get(String(locId));
+      if (list && list.length > 0) childPlaces.push(...list);
+    }
     const leafLocations = allChildLocs.filter(l => l.is_folder !== 1);
 
     const totalItems = leafLocations.length + childPlaces.length;
@@ -3596,9 +3641,13 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                                 marginTop: '4px',
                                 boxShadow: '0 6px 18px rgba(0,0,0,0.28)'
                               }}>
-                                {tags
-                                  .filter(t => !getEntityTagsList(selectedLocation.id).map(et => et.id).includes(t.id))
-                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
+                                {(() => {
+                                  const assignedIds = new Set(getEntityTagsList(selectedLocation.id).map(et => et.id));
+                                  const unassigned = tags.filter(t => !assignedIds.has(t.id));
+                                  return tagSearch.trim()
+                                    ? rankSimpleOptions(unassigned, tagSearch.trim(), (t) => t.name)
+                                    : unassigned;
+                                })()
                                   .map(t => (
                                     <div
                                       key={t.id}
@@ -3791,143 +3840,16 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     );
   }
 
-  const currentFolder = currentFolderId ? locations.find(l => String(l.id) === String(currentFolderId)) : null;
+  const currentFolder = currentFolderId ? (locationById.get(String(currentFolderId)) || null) : null;
   const isInsideFolder = currentFolderId !== null && currentFolderId !== undefined && currentFolderId !== '';
   const currentFolderDescendantIds = isInsideFolder
     ? new Set(getAllChildLocationIds(currentFolderId).map(id => String(id)))
     : null;
 
-  const processedLocations = locations.filter(loc => {
-    // Filter by folder scope:
-    // - Inside a specific folder/location: ALWAYS stay strictly inside this folder
-    //   (direct children when idle; direct + nested descendants when searching).
-    // - At root: top-level items when idle; global across all locations when searching.
-    if (isInsideFolder) {
-      if (!listSearchQuery.trim()) {
-        if (String(loc.parent_id) !== String(currentFolderId)) return false;
-      } else {
-        if (!currentFolderDescendantIds.has(String(loc.id))) return false;
-      }
-    } else if (!listSearchQuery.trim()) {
-      const parentId = loc.parent_id;
-      const hasActiveParent = parentId && parentId !== 'null' && parentId !== 'undefined' && locations.some(l => String(l.id) === String(parentId));
-      if (hasActiveParent) return false;
-    }
-    // Search query
-    if (listSearchQuery.trim()) {
-      const q = listSearchQuery.toLowerCase();
-      const nameMatch = loc.name?.toLowerCase().includes(q);
-      const notesMatch = loc.notes?.toLowerCase().includes(q);
-      const stateMatch = loc.state?.toLowerCase().includes(q);
-      const countryMatch = loc.country?.toLowerCase().includes(q);
-      
-      // Direct place matches for this location
-      const directPlaceMatch = places
-        .filter(p => String(p.location_id) === String(loc.id))
-        .some(p => p.name?.toLowerCase().includes(q) || p.notes?.toLowerCase().includes(q) || p.category?.toLowerCase().includes(q));
+  const isListSearching = Boolean(listSearchQuery.trim());
+  const effectiveLocationSort = isListSearching ? (searchSortOverride || 'relevance') : sortBy;
 
-      // Check ancestor folder names (stopping at currentFolderId when inside a folder so parent folder name doesn't match every child)
-      const ancestorNames = getAncestorFolderNames(loc.parent_id, isInsideFolder ? currentFolderId : null);
-      const ancestorMatch = ancestorNames.some(n => n.toLowerCase().includes(q));
-
-      // If this is a folder, also check recursive child locations and their places
-      let childMatch = false;
-      if (loc.is_folder === 1) {
-        const childIds = getAllChildLocationIds(loc.id);
-        const childLocs = locations.filter(l => childIds.includes(l.id));
-        const childLocsMatch = childLocs.some(cl => 
-          cl.name?.toLowerCase().includes(q) || 
-          cl.notes?.toLowerCase().includes(q) ||
-          cl.state?.toLowerCase().includes(q) ||
-          cl.country?.toLowerCase().includes(q)
-        );
-        const childPlacesMatch = places
-          .filter(p => childIds.includes(p.location_id))
-          .some(p => p.name?.toLowerCase().includes(q) || p.notes?.toLowerCase().includes(q) || p.category?.toLowerCase().includes(q));
-        
-        childMatch = childLocsMatch || childPlacesMatch;
-      }
-
-      if (!nameMatch && !notesMatch && !stateMatch && !countryMatch && !directPlaceMatch && !ancestorMatch && !childMatch) {
-        return false;
-      }
-    }
-    // Country
-    if (filterCountry && loc.country !== filterCountry) return false;
-    // Source Website
-    if (filterSource) {
-      if (!loc.source_urls) return false;
-      try {
-        const urls = JSON.parse(loc.source_urls);
-        if (!Array.isArray(urls)) return false;
-        const hasMatch = urls.some(u => {
-          try {
-            return new URL(u).hostname.replace('www.', '').toLowerCase() === filterSource.toLowerCase();
-          } catch (_) {
-            return false;
-          }
-        });
-        if (!hasMatch) return false;
-      } catch (_) {
-        return false;
-      }
-    }
-    // State
-    if (filterState && loc.state !== filterState) return false;
-    // Tag
-    if (filterTag) {
-      const locTags = getEntityTagsList(loc.id);
-      let hasTag = locTags.some(t => t.id === filterTag);
-      if (!hasTag && loc.is_folder === 1) {
-        const childLocIds = getAllChildLocationIds(loc.id);
-        hasTag = childLocIds.some(cid => getEntityTagsList(cid).some(t => t.id === filterTag));
-      }
-      if (!hasTag) return false;
-    }
-    // Category (case-insensitive matching across deduplicated place categories)
-    if (filterCategory) {
-      const targetCatLower = filterCategory.trim().toLowerCase();
-      const locPlaces = places.filter(p => String(p.location_id) === String(loc.id));
-      let hasCategory = locPlaces.some(p => (p.category || '').trim().toLowerCase() === targetCatLower);
-      if (!hasCategory && loc.is_folder === 1) {
-        const childLocIds = getAllChildLocationIds(loc.id);
-        hasCategory = places.some(p => childLocIds.includes(p.location_id) && (p.category || '').trim().toLowerCase() === targetCatLower);
-      }
-      if (!hasCategory) return false;
-    }
-    // Date Added
-    if (filterDateAdded) {
-      if (!loc.created_at) return false;
-      const createdDate = new Date(loc.created_at);
-      const now = new Date();
-      if (filterDateAdded === 'today') {
-        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        if (createdDate < today) return false;
-      } else if (filterDateAdded === 'week') {
-        const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        if (createdDate < oneWeekAgo) return false;
-      } else if (filterDateAdded === 'month') {
-        const oneMonthAgo = new Date(now.getFullYear(), now.getMonth() - 1, now.getDate());
-        if (createdDate < oneMonthAgo) return false;
-      } else if (filterDateAdded === 'year') {
-        const oneYearAgo = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate());
-        if (createdDate < oneYearAgo) return false;
-      }
-    }
-    // Visited status filter
-    if (filterVisited) {
-      if (loc.is_folder === 1) {
-        const folderStatus = getFolderVisitedStatus(loc.id);
-        if (filterVisited === 'visited' && folderStatus !== 'visited') return false;
-        if (filterVisited === 'not-visited' && folderStatus === 'visited') return false;
-      } else {
-        const isVisited = loc.visited === 1;
-        if (filterVisited === 'visited' && !isVisited) return false;
-        if (filterVisited === 'not-visited' && isVisited) return false;
-      }
-    }
-    return true;
-  }).sort((a, b) => {
+  const compareLocationsBySort = (a, b, mode) => {
     const parseDate = (str) => {
       if (!str) return new Date(0);
       if (typeof str === 'string' && !str.includes('T') && str.includes(' ')) {
@@ -3935,30 +3857,278 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       }
       return new Date(str);
     };
-    if (sortBy === 'date-desc') {
-      const dA = parseDate(a.created_at);
-      const dB = parseDate(b.created_at);
-      return dB - dA;
+    if (mode === 'date-desc') {
+      return parseDate(b.created_at) - parseDate(a.created_at);
     }
-    if (sortBy === 'date-asc') {
-      const dA = parseDate(a.created_at);
-      const dB = parseDate(b.created_at);
-      return dA - dB;
+    if (mode === 'date-asc') {
+      return parseDate(a.created_at) - parseDate(b.created_at);
     }
-    if (sortBy === 'name-asc') {
+    if (mode === 'name-asc') {
       return (a.name || '').localeCompare(b.name || '');
     }
-    if (sortBy === 'name-desc') {
+    if (mode === 'name-desc') {
       return (b.name || '').localeCompare(a.name || '');
     }
-    if (sortBy === 'country-asc') {
+    if (mode === 'country-asc') {
       return (a.country || '').localeCompare(b.country || '');
     }
-    if (sortBy === 'state-asc') {
+    if (mode === 'state-asc') {
       return (a.state || '').localeCompare(b.state || '');
     }
     return 0;
-  });
+  };
+
+  const { processedLocations, locationMatchHintsById } = (() => {
+    // 1. Scope & non-search facet filters (O(L + P) using pre-indexed Maps)
+    const facetFiltered = locations.filter(loc => {
+      // Filter by folder scope:
+      // - Inside a specific folder/location: ALWAYS stay strictly inside this folder
+      //   (direct children when idle; direct + nested descendants when searching).
+      // - At root: top-level items when idle; global across all locations when searching.
+      if (isInsideFolder) {
+        if (!isListSearching) {
+          if (String(loc.parent_id) !== String(currentFolderId)) return false;
+        } else {
+          if (!currentFolderDescendantIds.has(String(loc.id))) return false;
+        }
+      } else if (!isListSearching) {
+        const parentId = loc.parent_id;
+        const hasActiveParent = parentId && parentId !== 'null' && parentId !== 'undefined' && locationById.has(String(parentId));
+        if (hasActiveParent) return false;
+      }
+
+      // Country
+      if (filterCountry && loc.country !== filterCountry) return false;
+      // Source Website
+      if (filterSource) {
+        if (!loc.source_urls) return false;
+        try {
+          const urls = JSON.parse(loc.source_urls);
+          if (!Array.isArray(urls)) return false;
+          const hasMatch = urls.some(u => {
+            try {
+              return new URL(u).hostname.replace('www.', '').toLowerCase() === filterSource.toLowerCase();
+            } catch (_) {
+              return false;
+            }
+          });
+          if (!hasMatch) return false;
+        } catch (_) {
+          return false;
+        }
+      }
+      // State
+      if (filterState && loc.state !== filterState) return false;
+      // Tag
+      if (filterTag) {
+        const locTags = getEntityTagsList(loc.id);
+        let hasTag = locTags.some(t => t.id === filterTag);
+        if (!hasTag && loc.is_folder === 1) {
+          const childLocIds = getAllChildLocationIds(loc.id);
+          hasTag = childLocIds.some(cid => getEntityTagsList(cid).some(t => t.id === filterTag));
+        }
+        if (!hasTag) return false;
+      }
+      // Category (case-insensitive matching across deduplicated place categories)
+      if (filterCategory) {
+        const targetCatLower = filterCategory.trim().toLowerCase();
+        const locPlaces = placesByLocationId.get(String(loc.id)) || [];
+        let hasCategory = locPlaces.some(p => (p.category || '').trim().toLowerCase() === targetCatLower);
+        if (!hasCategory && loc.is_folder === 1) {
+          const childLocIds = getAllChildLocationIds(loc.id);
+          hasCategory = childLocIds.some(cid => {
+            const cPlaces = placesByLocationId.get(String(cid)) || [];
+            return cPlaces.some(p => (p.category || '').trim().toLowerCase() === targetCatLower);
+          });
+        }
+        if (!hasCategory) return false;
+      }
+      // Date Added
+      if (filterDateAdded) {
+        if (!loc.created_at) return false;
+        const createdDate = new Date(loc.created_at);
+        const now = new Date();
+        if (filterDateAdded === 'today') {
+          const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+          if (createdDate < today) return false;
+        } else if (filterDateAdded === 'week') {
+          const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+          if (createdDate < oneWeekAgo) return false;
+        } else if (filterDateAdded === 'month') {
+          const oneMonthAgo = new Date(now.getFullYear(), now.getMonth() - 1, now.getDate());
+          if (createdDate < oneMonthAgo) return false;
+        } else if (filterDateAdded === 'year') {
+          const oneYearAgo = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate());
+          if (createdDate < oneYearAgo) return false;
+        }
+      }
+      // Visited status filter
+      if (filterVisited) {
+        if (loc.is_folder === 1) {
+          const folderStatus = getFolderVisitedStatus(loc.id);
+          if (filterVisited === 'visited' && folderStatus !== 'visited') return false;
+          if (filterVisited === 'not-visited' && folderStatus === 'visited') return false;
+        } else {
+          const isVisited = loc.visited === 1;
+          if (filterVisited === 'visited' && !isVisited) return false;
+          if (filterVisited === 'not-visited' && isVisited) return false;
+        }
+      }
+      return true;
+    });
+
+    const hintsMap = new Map();
+
+    // Idle mode: preserve user's sort order (default: date-desc) 100% unchanged
+    if (!isListSearching) {
+      return {
+        processedLocations: [...facetFiltered].sort((a, b) => compareLocationsBySort(a, b, sortBy)),
+        locationMatchHintsById: hintsMap
+      };
+    }
+
+    // Active search: field-weighted relevance ranking with current sortBy as tie-breaker
+    const rawQ = listSearchQuery.trim();
+    const ranked = rankWithMeta(
+      facetFiltered,
+      (loc) => {
+        const directPlaces = placesByLocationId.get(String(loc.id)) || [];
+        const locTags = getEntityTagsList(loc.id);
+        const ancestorNames = getAncestorFolderNames(loc.parent_id, isInsideFolder ? currentFolderId : null);
+
+        const fields = [
+          { key: 'name', values: loc.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+          { key: 'country', values: loc.country, weight: 0.62 },
+          { key: 'state', values: loc.state, weight: 0.60 },
+          {
+            key: 'tags',
+            values: locTags.map(t => ({ text: t.name, label: t.name })),
+            weight: 0.58,
+            isIndirect: true,
+            makeHint: (lbl) => `Tag: ${lbl}`
+          },
+          {
+            key: 'directPlaces',
+            values: directPlaces.map(p => ({ text: p.name, label: p.name })),
+            weight: 0.48,
+            isIndirect: true,
+            makeHint: (lbl) => `Matched place: ${lbl}`
+          },
+          {
+            key: 'directPlaceCategories',
+            values: directPlaces.map(p => ({ text: p.category, label: p.name })),
+            weight: 0.34,
+            isIndirect: true,
+            makeHint: (lbl) => `Matched place: ${lbl}`
+          },
+          {
+            key: 'directPlaceNotes',
+            values: directPlaces.map(p => ({ text: p.notes, label: p.name })),
+            weight: 0.22,
+            isIndirect: true,
+            makeHint: (lbl) => `Matched place: ${lbl}`
+          },
+          {
+            key: 'ancestors',
+            values: ancestorNames,
+            weight: 0.30
+          },
+          {
+            key: 'notes',
+            values: loc.notes,
+            weight: 0.20,
+            isIndirect: true,
+            makeHint: () => 'Matched in notes'
+          }
+        ];
+
+        if (loc.is_folder === 1) {
+          const childIds = getAllChildLocationIds(loc.id);
+          const childLocNames = [];
+          const childLocMeta = [];
+          const childPlaceNames = [];
+          const childNotes = [];
+
+          for (const cid of childIds) {
+            const cl = locationById.get(String(cid));
+            if (cl) {
+              if (cl.name) childLocNames.push({ text: cl.name, label: cl.name });
+              if (cl.country) childLocMeta.push({ text: cl.country, label: cl.name });
+              if (cl.state) childLocMeta.push({ text: cl.state, label: cl.name });
+              if (cl.notes) childNotes.push({ text: cl.notes, label: cl.name });
+            }
+            const cTags = getEntityTagsList(cid);
+            for (const ct of cTags) {
+              childLocMeta.push({ text: ct.name, label: cl?.name || ct.name });
+            }
+            const cPlaces = placesByLocationId.get(String(cid)) || [];
+            for (const cp of cPlaces) {
+              if (cp.name) childPlaceNames.push({ text: cp.name, label: cp.name });
+              if (cp.category) childLocMeta.push({ text: cp.category, label: cp.name });
+              if (cp.notes) childNotes.push({ text: cp.notes, label: cp.name });
+            }
+          }
+
+          if (childLocNames.length > 0) {
+            fields.push({
+              key: 'childLocNames',
+              values: childLocNames,
+              weight: 0.45,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            });
+          }
+          if (childPlaceNames.length > 0) {
+            fields.push({
+              key: 'childPlaceNames',
+              values: childPlaceNames,
+              weight: 0.36,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            });
+          }
+          if (childLocMeta.length > 0) {
+            fields.push({
+              key: 'childLocMeta',
+              values: childLocMeta,
+              weight: 0.32,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            });
+          }
+          if (childNotes.length > 0) {
+            fields.push({
+              key: 'childNotes',
+              values: childNotes,
+              weight: 0.16,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            });
+          }
+        }
+
+        return scoreWeightedFields(fields, rawQ);
+      },
+      (a, b) => compareLocationsBySort(a, b, sortBy)
+    );
+
+    const list = ranked.map(({ item, match }) => {
+      if (match.matchHint) {
+        hintsMap.set(String(item.id), match.matchHint);
+      }
+      return item;
+    });
+
+    const finalSorted =
+      effectiveLocationSort !== 'relevance'
+        ? [...list].sort((a, b) => compareLocationsBySort(a, b, effectiveLocationSort))
+        : list;
+
+    return {
+      processedLocations: finalSorted,
+      locationMatchHintsById: hintsMap
+    };
+  })();
 
   const renderLocationCards = (locList) => {
     return locList.map(loc => {
@@ -4107,18 +4277,27 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
             <div className="card-footer">
               <div className="card-footer-stat-left">
-                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  {places.filter(p => String(p.location_id) === String(loc.id)).length} {places.filter(p => String(p.location_id) === String(loc.id)).length === 1 ? 'place' : 'places'}
-                </span>
-                {loc.is_folder === 1 && (
-                  <span style={{ fontSize: '0.78rem', color: 'var(--accent-secondary)' }}>
-                    • {locations.filter(l => String(l.parent_id) === String(loc.id)).length} {locations.filter(l => String(l.parent_id) === String(loc.id)).length === 1 ? 'location' : 'locations'}
-                  </span>
-                )}
+                {(() => {
+                  const directPlaceCount = (placesByLocationId.get(String(loc.id)) || []).length;
+                  const directSubLocCount = loc.is_folder === 1 ? (locationsByParentId.get(String(loc.id)) || []).length : 0;
+                  return (
+                    <>
+                      <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                        {directPlaceCount} {directPlaceCount === 1 ? 'place' : 'places'}
+                      </span>
+                      {loc.is_folder === 1 && (
+                        <span style={{ fontSize: '0.78rem', color: 'var(--accent-secondary)' }}>
+                          • {directSubLocCount} {directSubLocCount === 1 ? 'location' : 'locations'}
+                        </span>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
-              {/* Inline Tags & Source Chip (keeps all card heights 100% symmetrical) */}
+              {/* Inline Match Hint / Tags & Source Chip (keeps all card heights 100% symmetrical) */}
               {(() => {
+                const matchHint = isListSearching ? (locationMatchHintsById.get(String(loc.id)) || '') : '';
                 let parsedUrls = [];
                 if (loc.source_urls) {
                   try {
@@ -4126,7 +4305,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                     if (Array.isArray(arr)) parsedUrls = arr.filter(Boolean);
                   } catch (_) {}
                 }
-                if (locTags.length === 0 && parsedUrls.length === 0) return null;
+                if (!matchHint && locTags.length === 0 && parsedUrls.length === 0) return null;
                 const firstTag = locTags[0];
                 const extraTagCount = Math.max(0, locTags.length - 1);
                 const allTagNames = locTags.map(t => t.name).join(', ');
@@ -4137,36 +4316,47 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                 }
                 return (
                   <div className="card-footer-inline-meta" onClick={(e) => e.stopPropagation()}>
-                    {firstTag && (
+                    {matchHint ? (
                       <span
-                        className="card-footer-inline-pill"
-                        title={allTagNames}
+                        className="card-footer-inline-pill is-match-hint"
+                        title={matchHint}
                       >
-                        {firstTag.color && (
+                        {matchHint}
+                      </span>
+                    ) : (
+                      <>
+                        {firstTag && (
                           <span
-                            className="card-footer-tag-dot"
-                            style={{ background: firstTag.color }}
-                            aria-hidden="true"
-                          />
+                            className="card-footer-inline-pill"
+                            title={allTagNames}
+                          >
+                            {firstTag.color && (
+                              <span
+                                className="card-footer-tag-dot"
+                                style={{ background: firstTag.color }}
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{firstTag.name}</span>
+                          </span>
                         )}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{firstTag.name}</span>
-                      </span>
-                    )}
-                    {extraTagCount > 0 && (
-                      <span className="card-footer-inline-pill is-count" title={allTagNames}>
-                        +{extraTagCount}
-                      </span>
-                    )}
-                    {firstUrl && (
-                      <a
-                        href={firstUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="card-footer-inline-pill"
-                        title={parsedUrls.join('\n')}
-                      >
-                        🔗 {firstHost}
-                      </a>
+                        {extraTagCount > 0 && (
+                          <span className="card-footer-inline-pill is-count" title={allTagNames}>
+                            +{extraTagCount}
+                          </span>
+                        )}
+                        {firstUrl && (
+                          <a
+                            href={firstUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="card-footer-inline-pill"
+                            title={parsedUrls.join('\n')}
+                          >
+                            🔗 {firstHost}
+                          </a>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -4180,15 +4370,8 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
 
   const renderFolderPlacesSection = () => {
     if (!currentFolderId) return null;
-    const folderDirectPlaces = places.filter(p => String(p.location_id) === String(currentFolderId));
-    const filteredFolderPlaces = folderDirectPlaces.filter(p => {
-      if (listSearchQuery.trim()) {
-        const q = listSearchQuery.toLowerCase();
-        const matchesName = (p.name || '').toLowerCase().includes(q);
-        const matchesNotes = (p.notes || '').toLowerCase().includes(q);
-        const matchesCat = (p.category || '').toLowerCase().includes(q);
-        if (!matchesName && !matchesNotes && !matchesCat) return false;
-      }
+    const folderDirectPlaces = placesByLocationId.get(String(currentFolderId)) || [];
+    const facetFolderPlaces = folderDirectPlaces.filter(p => {
       if (filterCategory) {
         if (filterCategory === 'General') {
           if (p.category && p.category !== 'General' && p.category !== 'Attraction') return false;
@@ -4200,6 +4383,18 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
       if (filterVisited === 'unvisited' && p.visited === 1) return false;
       return true;
     });
+    const filteredFolderPlaces = isListSearching
+      ? rankByRelevance(facetFolderPlaces, (p) =>
+          scoreWeightedFields(
+            [
+              { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+              { key: 'category', values: p.category, weight: 0.5 },
+              { key: 'notes', values: p.notes, weight: 0.25 }
+            ],
+            listSearchQuery.trim()
+          )
+        )
+      : facetFolderPlaces;
 
     return (
       <div style={{ marginTop: '24px', marginBottom: '24px', width: '100%' }}>
@@ -4682,6 +4877,7 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
     setFilterVisited('');
     setFilterSource('');
     setSortBy('date-desc');
+    setSearchSortOverride(null);
   };
 
   const renderFiltersToolbar = () => (
@@ -4866,10 +5062,23 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
             <label style={{ fontSize: '0.65rem', color: 'var(--text-secondary)' }}>Sort By</label>
             <select
               className="form-control"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              value={effectiveLocationSort}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (isListSearching) {
+                  if (val === 'relevance') {
+                    setSearchSortOverride(null);
+                  } else {
+                    setSearchSortOverride(val);
+                    setSortBy(val);
+                  }
+                } else {
+                  setSortBy(val);
+                }
+              }}
               style={{ minWidth: '120px', padding: '4px 8px', fontSize: '0.75rem', height: '28px' }}
             >
+              {isListSearching && <option value="relevance">Relevance (Best Match)</option>}
               <option value="date-desc">Date Added (Newest)</option>
               <option value="date-asc">Date Added (Oldest)</option>
               <option value="name-asc">Name (A-Z)</option>
@@ -5271,9 +5480,13 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
                                 marginTop: '4px',
                                 boxShadow: '0 6px 18px rgba(0,0,0,0.28)'
                               }}>
-                                {tags
-                                  .filter(t => !getEntityTagsList(currentFolderId).map(et => et.id).includes(t.id))
-                                  .filter(t => t.name.toLowerCase().includes(tagSearch.toLowerCase()))
+                                {(() => {
+                                  const assignedIds = new Set(getEntityTagsList(currentFolderId).map(et => et.id));
+                                  const unassigned = tags.filter(t => !assignedIds.has(t.id));
+                                  return tagSearch.trim()
+                                    ? rankSimpleOptions(unassigned, tagSearch.trim(), (t) => t.name)
+                                    : unassigned;
+                                })()
                                   .map(t => (
                                     <div
                                       key={t.id}
@@ -5676,10 +5889,23 @@ export default function Locations({ token, selectedLocation: selectedLocationPro
               <div className="app-sidebar-field">
                 <select
                   className="app-sidebar-select"
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value)}
+                  value={effectiveLocationSort}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (isListSearching) {
+                      if (val === 'relevance') {
+                        setSearchSortOverride(null);
+                      } else {
+                        setSearchSortOverride(val);
+                        setSortBy(val);
+                      }
+                    } else {
+                      setSortBy(val);
+                    }
+                  }}
                   aria-label="Sort locations"
                 >
+                  {isListSearching && <option value="relevance">Relevance (Best Match)</option>}
                   <option value="date-desc">Date Added (Newest)</option>
                   <option value="date-asc">Date Added (Oldest)</option>
                   <option value="name-asc">Name (A-Z)</option>

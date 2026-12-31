@@ -855,7 +855,12 @@ export async function resolveCurrentLocationForAi({
       const tripCity = matchedLoc ? matchedLoc.name : '';
       if (tripCity) {
         const isNow = activeOrNext.start_date <= todayIso && (activeOrNext.end_date || activeOrNext.start_date) >= todayIso;
-        pushOption(`${tripCity} (${isNow ? 'Active Trip' : 'Upcoming Trip'})`, tripCity, 'trip');
+        const isPinnedNow = safeParseJson(activeOrNext.notes, {}).isActive === true;
+        pushOption(
+          `${tripCity} (${isNow ? (isPinnedNow ? 'Active Trip' : "Today's Trip") : 'Upcoming Trip'})`,
+          tripCity,
+          'trip'
+        );
       }
     }
   }
@@ -1354,17 +1359,18 @@ export async function computeHomeSummary({ db, userId }) {
   const defaultLandingPage = config?.default_landing_page || 'home';
   const includeOwnTracksAtlas = Boolean(config?.atlas_include_owntracks);
 
-  // Pick spotlightTrip: Pinned Active > Date-Ongoing Active > Nearest Upcoming > Undated Draft > Most Recent Past
+  // Pick spotlightTrip:
+  // - Track user's explicitly starred Active Trip untouched (notes.isActive === true)
+  // - Track any trip falling on today's date (dateActiveTrips[0])
+  // - If a trip falls on today's date: spotlight it (labeled "Active Trip" if it IS the user's
+  //   starred Active Trip, or "Today's Trip" if the user starred a different trip or none)
+  // - Otherwise spotlight the user's starred Active Trip > Nearest Upcoming > Undated Draft > Most Recent Past
   const allTrips = [...ownTrips, ...sharedTrips];
   let spotlightRaw = null;
   let spotlightStatus = 'none';
   let isPinnedActive = false;
 
-  const pinnedActiveTrips = allTrips.filter((t) => {
-    if (t.visited === 1) return false;
-    const n = safeParseJson(t.notes, {});
-    return Boolean(n.isActive);
-  });
+  const userActiveTrip = allTrips.find((t) => safeParseJson(t.notes, {}).isActive === true) || null;
   const dateActiveTrips = allTrips.filter((t) => {
     if (t.visited === 1 || !t.start_date) return false;
     const end = t.end_date || addDaysIso(t.start_date, Math.max(0, (Number(t.length) || 1) - 1)) || t.start_date;
@@ -1378,13 +1384,18 @@ export async function computeHomeSummary({ db, userId }) {
     .filter((t) => t.visited === 1 || (t.start_date && t.start_date < todayIso))
     .sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')));
 
-  if (pinnedActiveTrips.length > 0) {
-    spotlightRaw = pinnedActiveTrips[0];
+  if (dateActiveTrips.length > 0) {
+    // If the user's starred Active Trip is among today's ongoing trips, prefer it directly
+    const matchedPinnedToday = userActiveTrip
+      ? dateActiveTrips.find((t) => String(t.id) === String(userActiveTrip.id))
+      : null;
+    spotlightRaw = matchedPinnedToday || dateActiveTrips[0];
+    spotlightStatus = 'active';
+    isPinnedActive = Boolean(userActiveTrip && String(spotlightRaw.id) === String(userActiveTrip.id));
+  } else if (userActiveTrip) {
+    spotlightRaw = userActiveTrip;
     spotlightStatus = 'active';
     isPinnedActive = true;
-  } else if (dateActiveTrips.length > 0) {
-    spotlightRaw = dateActiveTrips[0];
-    spotlightStatus = 'active';
   } else if (upcomingTrips.length > 0) {
     spotlightRaw = upcomingTrips[0];
     spotlightStatus = 'upcoming';
@@ -1482,12 +1493,22 @@ export async function computeHomeSummary({ db, userId }) {
 
     const daysUntil = spotlightRaw.start_date ? diffDaysIso(todayIso, spotlightRaw.start_date.slice(0, 10)) : null;
     const tripLength = Math.max(1, Number(spotlightRaw.length) || 1);
+    const spotlightEndIso = spotlightRaw.start_date
+      ? (spotlightRaw.end_date || addDaysIso(spotlightRaw.start_date.slice(0, 10), Math.max(0, tripLength - 1)) || spotlightRaw.start_date.slice(0, 10))
+      : null;
+    const isDateOngoing = Boolean(
+      spotlightRaw.visited !== 1 &&
+      spotlightRaw.start_date &&
+      spotlightRaw.start_date.slice(0, 10) <= todayIso &&
+      spotlightEndIso &&
+      spotlightEndIso >= todayIso
+    );
     const currentDayNum =
-      spotlightStatus === 'active' && daysUntil !== null && daysUntil <= 0
+      isDateOngoing && daysUntil !== null && daysUntil <= 0
         ? Math.min(tripLength, Math.abs(daysUntil) + 1)
         : null;
     destinationWeatherDate =
-      spotlightStatus === 'active' && daysUntil !== null && daysUntil <= 0
+      isDateOngoing && daysUntil !== null && daysUntil <= 0
         ? todayIso
         : (spotlightRaw.start_date ? spotlightRaw.start_date.slice(0, 10) : todayIso);
 
@@ -1557,6 +1578,7 @@ export async function computeHomeSummary({ db, userId }) {
       visited: spotlightRaw.visited === 1,
       status: spotlightStatus,
       isPinnedActive,
+      isDateOngoing,
       daysUntil,
       currentDayNum,
       coverPhoto,

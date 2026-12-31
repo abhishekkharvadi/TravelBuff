@@ -17,6 +17,12 @@ import {
   summarizeAutoGroupRules,
   isValidSentenceRule
 } from '../utils/collectionRules.js';
+import {
+  rankByRelevance,
+  rankSimpleOptions,
+  rankWithMeta,
+  scoreWeightedFields
+} from '../utils/searchRanking.js';
 
 export { getDescendantLocationIds, evaluateSentenceRule, evaluateAutoGroupRules };
 
@@ -33,16 +39,69 @@ const NestedManualSelector = ({
     setExpandedLocs(prev => ({ ...prev, [locId]: !prev[locId] }));
   };
 
-  const filteredLocations = locations.filter(loc => {
-    if (!search.trim()) return true;
-    const matchLoc = loc.name.toLowerCase().includes(search.toLowerCase());
-    const allDescendantLocIds = getDescendantLocationIds(loc.id, locations);
-    const matchChildPlace = places.some(p => allDescendantLocIds.includes(p.location_id) && p.name.toLowerCase().includes(search.toLowerCase()));
-    return matchLoc || matchChildPlace;
-  });
+  const placesByLocationId = useMemo(() => {
+    const map = new Map();
+    (places || []).forEach(p => {
+      if (p.location_id == null) return;
+      const key = String(p.location_id);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(p);
+    });
+    return map;
+  }, [places]);
 
-  const standalonePlaces = places.filter(p => p.is_folder !== 1 && (!p.location_id || !locations.some(l => l.id === p.location_id)));
-  const filteredStandalonePlaces = standalonePlaces.filter(p => !search.trim() || p.name.toLowerCase().includes(search.toLowerCase()));
+  const locationIdsSet = useMemo(() => new Set((locations || []).map(l => String(l.id))), [locations]);
+
+  const rawSearch = search.trim();
+
+  const locationDescendantPlaces = useMemo(() => {
+    const map = new Map();
+    (locations || []).forEach(loc => {
+      const descIds = getDescendantLocationIds(loc.id, locations);
+      const list = [];
+      for (const did of descIds) {
+        const arr = placesByLocationId.get(String(did));
+        if (arr && arr.length > 0) list.push(...arr);
+      }
+      map.set(String(loc.id), list);
+    });
+    return map;
+  }, [locations, placesByLocationId]);
+
+  const filteredLocations = useMemo(() => {
+    if (!rawSearch) return locations;
+    return rankByRelevance(locations, (loc) => {
+      const descPlaces = locationDescendantPlaces.get(String(loc.id)) || [];
+      return scoreWeightedFields(
+        [
+          { key: 'name', values: loc.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+          { key: 'country', values: loc.country, weight: 0.55 },
+          { key: 'state', values: loc.state, weight: 0.5 },
+          { key: 'places', values: descPlaces.map(p => p.name), weight: 0.45 },
+          { key: 'placeCats', values: descPlaces.map(p => p.category), weight: 0.25 }
+        ],
+        rawSearch
+      );
+    });
+  }, [locations, locationDescendantPlaces, rawSearch]);
+
+  const standalonePlaces = useMemo(
+    () => (places || []).filter(p => p.is_folder !== 1 && (!p.location_id || !locationIdsSet.has(String(p.location_id)))),
+    [places, locationIdsSet]
+  );
+
+  const filteredStandalonePlaces = useMemo(() => {
+    if (!rawSearch) return standalonePlaces;
+    return rankByRelevance(standalonePlaces, (p) =>
+      scoreWeightedFields(
+        [
+          { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+          { key: 'category', values: p.category, weight: 0.4 }
+        ],
+        rawSearch
+      )
+    );
+  }, [standalonePlaces, rawSearch]);
 
   return (
     <div>
@@ -59,10 +118,33 @@ const NestedManualSelector = ({
           <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', textAlign: 'center', margin: '8px 0' }}>No matching items found</p>
         ) : (
           filteredLocations.map(loc => {
-            const allDescendantLocIds = getDescendantLocationIds(loc.id, locations);
-            const childPlaces = places.filter(p => allDescendantLocIds.includes(p.location_id) && (!search.trim() || p.name.toLowerCase().includes(search.toLowerCase()) || loc.name.toLowerCase().includes(search.toLowerCase())));
+            const descPlaces = locationDescendantPlaces.get(String(loc.id)) || [];
+            const locDirectMatch = rawSearch
+              ? scoreWeightedFields(
+                  [
+                    { key: 'name', values: loc.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                    { key: 'country', values: loc.country, weight: 0.55 },
+                    { key: 'state', values: loc.state, weight: 0.5 }
+                  ],
+                  rawSearch
+                ).score > 0
+              : true;
+            const childPlaces = !rawSearch
+              ? descPlaces
+              : (() => {
+                  const matchedPlaces = rankByRelevance(descPlaces, (p) =>
+                    scoreWeightedFields(
+                      [
+                        { key: 'name', values: p.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+                        { key: 'category', values: p.category, weight: 0.4 }
+                      ],
+                      rawSearch
+                    )
+                  );
+                  return matchedPlaces.length > 0 ? matchedPlaces : (locDirectMatch ? descPlaces : []);
+                })();
             const isLocSelected = selectedItems.includes(`loc:${loc.id}`);
-            const isExpanded = search.trim() ? true : !!expandedLocs[loc.id];
+            const isExpanded = rawSearch ? true : !!expandedLocs[loc.id];
             const selectedChildCount = childPlaces.filter(p => selectedItems.includes(`place:${p.id}`)).length;
 
             return (
@@ -287,9 +369,14 @@ const SentenceRuleCreatorBar = ({
   }, [field, locationOptions, allCategoryOptions, tagOptions]);
 
   const filteredOptions = useMemo(() => {
-    if (!pickerSearch.trim()) return availableOptions;
-    const q = pickerSearch.trim().toLowerCase();
-    return availableOptions.filter(o => o.label.toLowerCase().includes(q));
+    const rawQ = pickerSearch.trim();
+    if (!rawQ) return availableOptions;
+    return rankSimpleOptions(
+      availableOptions,
+      rawQ,
+      (o) => o.name || String(o.label || '').replace(/^[📁📍]\s*/, '').replace(/\s*\(Folder\)$/, ''),
+      (a, b) => (b.count || 0) - (a.count || 0) || String(a.label || '').localeCompare(String(b.label || ''))
+    );
   }, [availableOptions, pickerSearch]);
 
   const currentDraftRule = useMemo(() => {
@@ -1343,7 +1430,14 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
   const [colFilter, setColFilter] = useState('ALL'); // 'ALL', 'MANUAL', 'AUTO', 'SYSTEM'
   const [colSearchQuery, setColSearchQuery] = useState('');
   const [colSortBy, setColSortBy] = useState('default'); // 'default' | 'name-asc' | 'items-desc'
+  const [colSearchSortOverride, setColSearchSortOverride] = useState(null); // null = automatic relevance while searching
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+
+  useEffect(() => {
+    if (!colSearchQuery.trim() && colSearchSortOverride !== null) {
+      setColSearchSortOverride(null);
+    }
+  }, [colSearchQuery, colSearchSortOverride]);
   const [coverPickerCol, setCoverPickerCol] = useState(null);
   const [brokenCoverIds, setBrokenCoverIds] = useState({});
 
@@ -2121,27 +2215,97 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
     SYSTEM: enrichedCollections.filter(e => e.col.isSystem).length
   };
 
-  const filteredEntries = enrichedCollections
-    .filter(({ col, colItems, isAutoCol, isManualCol }) => {
-      const q = colSearchQuery.trim().toLowerCase();
-      if (q) {
-        const matchesName = (col.name || '').toLowerCase().includes(q);
-        const matchesDesc = (col.description || '').toLowerCase().includes(q);
-        const matchesMember =
-          colItems.locations.some(l => (l.name || '').toLowerCase().includes(q)) ||
-          colItems.places.some(p => (p.name || '').toLowerCase().includes(q));
-        if (!matchesName && !matchesDesc && !matchesMember) return false;
-      }
+  const compareCollectionEntries = (a, b, mode) => {
+    if (mode === 'name-asc') return (a.col.name || '').localeCompare(b.col.name || '');
+    if (mode === 'items-desc') return b.totalCount - a.totalCount;
+    return 0;
+  };
+
+  const isColSearching = Boolean(colSearchQuery.trim());
+  const effectiveColSort = isColSearching ? (colSearchSortOverride || 'relevance') : colSortBy;
+
+  const filteredEntries = (() => {
+    const typeFiltered = enrichedCollections.filter(({ col, isAutoCol, isManualCol }) => {
       if (colFilter === 'AUTO') return isAutoCol;
       if (colFilter === 'MANUAL') return isManualCol;
       if (colFilter === 'SYSTEM') return Boolean(col.isSystem);
       return true;
-    })
-    .sort((a, b) => {
-      if (colSortBy === 'name-asc') return (a.col.name || '').localeCompare(b.col.name || '');
-      if (colSortBy === 'items-desc') return b.totalCount - a.totalCount;
-      return 0;
     });
+
+    if (!isColSearching) {
+      return [...typeFiltered]
+        .sort((a, b) => compareCollectionEntries(a, b, colSortBy))
+        .map((entry) => ({ ...entry, matchHint: '' }));
+    }
+
+    const rawQ = colSearchQuery.trim();
+    const ranked = rankWithMeta(
+      typeFiltered,
+      ({ col, colItems }) => {
+        const match = scoreWeightedFields(
+          [
+            { key: 'name', values: col.name, weight: 1.0, allowFuzzy: true, isPrimary: true },
+            {
+              key: 'description',
+              values: col.description,
+              weight: 0.45,
+              isIndirect: true,
+              makeHint: () => 'Matched description'
+            },
+            {
+              key: 'memberLocations',
+              values: colItems.locations.map((l) => ({ text: l.name, label: l.name })),
+              weight: 0.42,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            },
+            {
+              key: 'memberGeo',
+              values: colItems.locations.flatMap((l) => [
+                l.country ? { text: l.country, label: l.name } : null,
+                l.state ? { text: l.state, label: l.name } : null
+              ]).filter(Boolean),
+              weight: 0.28,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            },
+            {
+              key: 'memberPlaces',
+              values: colItems.places.map((p) => ({ text: p.name, label: p.name })),
+              weight: 0.36,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            },
+            {
+              key: 'memberPlaceCategories',
+              values: colItems.places.map((p) => ({ text: p.category, label: p.name })),
+              weight: 0.24,
+              isIndirect: true,
+              makeHint: (lbl) => `Includes ${lbl}`
+            }
+          ],
+          rawQ
+        );
+        if (!match || match.score <= 0) return match;
+        // Demote indirect-only System Collection hits by 0.5x while keeping direct name hits (e.g. "Visited") at 1.0x
+        if (col.isSystem && !match.isDirectPrimary) {
+          return { ...match, score: match.score * 0.5 };
+        }
+        return match;
+      },
+      (a, b) => compareCollectionEntries(a, b, colSortBy)
+    );
+
+    const mapped = ranked.map(({ item, match }) => ({
+      ...item,
+      matchHint: match.matchHint || ''
+    }));
+
+    if (effectiveColSort !== 'relevance') {
+      return [...mapped].sort((a, b) => compareCollectionEntries(a, b, effectiveColSort));
+    }
+    return mapped;
+  })();
 
   const activeColFilterCount =
     (colSearchQuery.trim() ? 1 : 0) +
@@ -2152,6 +2316,7 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
     setColSearchQuery('');
     setColFilter('ALL');
     setColSortBy('default');
+    setColSearchSortOverride(null);
   };
 
   return (
@@ -2286,10 +2451,23 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
             <div className="app-sidebar-field">
               <select
                 className="app-sidebar-select"
-                value={colSortBy}
-                onChange={(e) => setColSortBy(e.target.value)}
+                value={effectiveColSort}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (isColSearching) {
+                    if (val === 'relevance') {
+                      setColSearchSortOverride(null);
+                    } else {
+                      setColSearchSortOverride(val);
+                      setColSortBy(val);
+                    }
+                  } else {
+                    setColSortBy(val);
+                  }
+                }}
                 aria-label="Sort collections"
               >
+                {isColSearching && <option value="relevance">Relevance (Best Match)</option>}
                 <option value="default">Default (System First)</option>
                 <option value="name-asc">Name (A-Z)</option>
                 <option value="items-desc">Most Items</option>
@@ -2395,7 +2573,7 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
           ) : (
             /* Photo-Led Collections Grid (matching Locations card structure) */
             <div className="grid">
-              {filteredEntries.map(({ col, colItems, isAutoCol, isEmptyAutoCol, isAdvRule, cover, destinationPreview }) => {
+              {filteredEntries.map(({ col, colItems, isAutoCol, isEmptyAutoCol, isAdvRule, cover, destinationPreview, matchHint }) => {
                 const totalPlaces = colItems.places.length;
                 const isSelected = selectedColIds.includes(col.id);
                 const showImg = Boolean(cover.url) && !brokenCoverIds[col.id];
@@ -2507,14 +2685,24 @@ export default function Collections({ token, selectedCol, setSelectedCol, onNavi
                             {totalPlaces} {totalPlaces === 1 ? 'place' : 'places'}
                           </span>
                         </div>
-                        {isEmptyAutoCol && (
+                        {(matchHint || isEmptyAutoCol) && (
                           <div className="card-footer-inline-meta">
-                            <span
-                              className="card-footer-inline-pill is-warning"
-                              title="No Auto-Group filter rules set yet — open and click Edit to add rules."
-                            >
-                              ⚠️ No rules
-                            </span>
+                            {matchHint && (
+                              <span
+                                className="card-footer-inline-pill is-match-hint"
+                                title={matchHint}
+                              >
+                                {matchHint}
+                              </span>
+                            )}
+                            {isEmptyAutoCol && (
+                              <span
+                                className="card-footer-inline-pill is-warning"
+                                title="No Auto-Group filter rules set yet — open and click Edit to add rules."
+                              >
+                                ⚠️ No rules
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>

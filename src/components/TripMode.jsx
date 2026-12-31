@@ -13,6 +13,7 @@ import {
   formatFxFetchedTimestamp
 } from '../utils/fxEligibility.js';
 import { validateTripNoteInput } from '../utils/noteValidation.js';
+import { clearCachedHomeSummary, resolvePinnedActiveTrip } from '../utils/activeTripUtils.js';
 import ExpandableNotes from './common/ExpandableNotes.jsx';
 import ChecklistRenderer, { ChecklistTemplatePicker } from './common/ChecklistRenderer.jsx';
 import { hasChecklistItems, sortNotesChecklistsFirst } from '../utils/checklistUtils.js';
@@ -355,11 +356,8 @@ export default function TripMode({ token, userId = null }) {
         }
       }
 
-      // 2. Check trips table for explicit active trip marked synced in DB
-      const dbActiveTrip = trips.find(t => {
-        const notesObj = safeParseNotes(t.notes);
-        return notesObj.isActive === true;
-      });
+      // 2. Check trips table for explicit non-completed active trip marked synced in DB
+      const dbActiveTrip = resolvePinnedActiveTrip(trips);
       
       if (dbActiveTrip) {
         setActiveTrip(dbActiveTrip);
@@ -500,6 +498,7 @@ export default function TripMode({ token, userId = null }) {
         await queueSyncAction('trips', 'update', updatedTrip);
       }
     }
+    clearCachedHomeSummary();
   };
 
   const handleQuickExpenseSubmit = async (e) => {
@@ -1102,10 +1101,7 @@ export default function TripMode({ token, userId = null }) {
     }
     if (trips.length === 0) return null;
     const today = new Date().toISOString().split('T')[0];
-    const dbActiveTrip = trips.find(t => {
-      const notesObj = safeParseNotes(t.notes);
-      return notesObj.isActive === true;
-    });
+    const dbActiveTrip = resolvePinnedActiveTrip(trips);
     if (dbActiveTrip) return dbActiveTrip;
     const ongoingAndUpcoming = trips.filter(t => {
       const start = t.start_date || '';
@@ -1488,10 +1484,10 @@ export default function TripMode({ token, userId = null }) {
     runRecalculate();
   }, [currentTrip, activeDayStops, combinedPlaces, distances]);
 
-  const isCurrentlyActive = currentTrip && (() => {
+  const isCurrentlyActive = Boolean(currentTrip && (() => {
     const notesObj = safeParseNotes(currentTrip.notes);
     return notesObj.isActive === true;
-  })();
+  })());
 
   const isReadOnlyTrip = Boolean(currentTrip && currentTrip.shared_permission === 'view');
 

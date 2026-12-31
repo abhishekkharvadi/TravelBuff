@@ -7,6 +7,7 @@ import Login from './components/Login.jsx';
 import OnboardingChecklist from './components/OnboardingChecklist.jsx';
 import ChunkErrorBoundary, { RouteSkeleton } from './components/common/ChunkErrorBoundary.jsx';
 import { immichImportQueue } from './services/immichImportQueue.js';
+import { resolvePinnedActiveTrip } from './utils/activeTripUtils.js';
 
 // Route & modal dynamic loaders (v8.2.0 code-splitting with hover/focus prefetch)
 const loadHomePage = () => import('./components/HomePage.jsx');
@@ -792,15 +793,7 @@ export default function App() {
   const handleLogExpenseFromPalette = () => {
     const tripsList = navAttentionData?.trips || [];
     const todayIso = new Date().toISOString().slice(0, 10);
-    const activePinned = tripsList.find((t) => {
-      if (!t || t.visited === 1) return false;
-      try {
-        const parsed = typeof t.notes === 'string' ? JSON.parse(t.notes) : t.notes;
-        return parsed?.isActive === true;
-      } catch {
-        return false;
-      }
-    });
+    const activePinned = resolvePinnedActiveTrip(tripsList);
     const ongoing = tripsList.find((t) => t && t.visited !== 1 && t.start_date && t.start_date <= todayIso && (t.end_date || t.start_date) >= todayIso);
     const upcoming = tripsList
       .filter((t) => t && t.visited !== 1 && t.start_date && t.start_date > todayIso)
@@ -2411,7 +2404,7 @@ export default function App() {
 
           {/* Telemetry Notice Banner */}
           {showTelemetryBanner && (
-            <div style={{ background: 'var(--accent-primary-glow)', borderBottom: '1px solid var(--accent-primary)', padding: '12px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="no-print" style={{ background: 'var(--accent-primary-glow)', borderBottom: '1px solid var(--accent-primary)', padding: '12px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-primary)' }}>
                 <strong>🚀 Help Improve TravelBuff!</strong> We collect 100% anonymous usage stats to guide development. Zero personal data or location data is tracked. 
                 <a href="https://travelbuff.app/#privacy" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent-primary-hover)', marginLeft: '6px' }}>Learn More</a>. 

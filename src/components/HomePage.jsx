@@ -74,6 +74,7 @@ import {
 } from '../utils/weatherCache.js';
 import AnimatedCoverSlideshow from './common/AnimatedCoverSlideshow.jsx';
 import { safeParseNotes } from './trip/tripViewUtils.js';
+import { getHomeSpotlightCopy, resolvePinnedActiveTrip } from '../utils/activeTripUtils.js';
 import {
   TRAVEL_ONLY_REFUSAL_MESSAGE,
   classifyTravelGuardrail,
@@ -480,23 +481,31 @@ export default function HomePage({
     setDraftProgressMsg('');
   }, [aiResponse?.tripDraft]);
 
-  // Compute offline Dexie fallback spotlight trip (respects Pinned Active Trip first!)
+  // Compute offline Dexie fallback spotlight trip (Today's Trip if dates span today, else user's starred Active Trip)
   const offlineSpotlight = useMemo(() => {
     if (!dexieTrips.length) return null;
     const todayIso = new Date().toISOString().slice(0, 10);
-    const pinnedActive = dexieTrips.find((t) => t.visited !== 1 && Boolean(safeParseNotes(t.notes).isActive));
-    const dateActive = dexieTrips.find(
+    const userActive = resolvePinnedActiveTrip(dexieTrips);
+    const dateActiveTrips = dexieTrips.filter(
       (t) => t.visited !== 1 && t.start_date && t.start_date <= todayIso && (t.end_date || t.start_date) >= todayIso
     );
+    const matchedPinnedToday = userActive
+      ? dateActiveTrips.find((t) => String(t.id) === String(userActive.id))
+      : null;
+    const todaysTrip = matchedPinnedToday || dateActiveTrips[0] || null;
     const upcoming = dexieTrips
       .filter((t) => t.visited !== 1 && t.start_date && t.start_date > todayIso)
       .sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
-    const picked = pinnedActive || dateActive || upcoming || dexieTrips[0];
+    const picked = todaysTrip || userActive || upcoming || dexieTrips[0];
     if (!picked) return null;
 
     const cachedWx = readCachedTripWeather(picked.id);
-    const targetDate = pinnedActive || dateActive ? todayIso : picked.start_date ? picked.start_date.slice(0, 10) : todayIso;
+    const targetDate = todaysTrip ? todayIso : picked.start_date ? picked.start_date.slice(0, 10) : todayIso;
     const dayWx = cachedWx?.days?.[targetDate] || Object.values(cachedWx?.days || {})[0] || null;
+    const isPinnedActive = Boolean(userActive && String(picked.id) === String(userActive.id));
+    const isDateOngoing = Boolean(
+      picked.visited !== 1 && picked.start_date && picked.start_date <= todayIso && (picked.end_date || picked.start_date) >= todayIso
+    );
 
     return {
       id: picked.id,
@@ -504,7 +513,9 @@ export default function HomePage({
       start_date: picked.start_date,
       end_date: picked.end_date,
       length: picked.length || 1,
-      status: pinnedActive || dateActive ? 'active' : upcoming ? 'upcoming' : 'draft',
+      status: todaysTrip || userActive ? 'active' : upcoming ? 'upcoming' : 'draft',
+      isPinnedActive,
+      isDateOngoing,
       cachedWeather: dayWx
     };
   }, [dexieTrips]);
@@ -571,7 +582,7 @@ export default function HomePage({
       },
       {
         id: 'cmd-locations',
-        label: 'Browse Locations Library',
+        label: 'Open Locations',
         meta: 'Folders, destinations & places',
         keywords: 'locations location library places destinations add location open locations',
         icon: 'mappin',
@@ -1188,21 +1199,13 @@ export default function HomePage({
     return <Search size={15} className="tb-search-row-icon" />;
   };
 
-  // Hero whisper copy
+  // Hero whisper copy (uses "Today's Trip" when today's trip differs from user's starred Active Trip)
+  const spotlightCopy = getHomeSpotlightCopy(spotlight);
+  const offlineSpotlightCopy = getHomeSpotlightCopy(offlineSpotlight);
   const heroWhisperParts = [];
   if (spotlight) {
-    if (spotlight.status === 'active') {
-      heroWhisperParts.push(
-        spotlight.currentDayNum
-          ? `Active Trip: Day ${spotlight.currentDayNum} of ${spotlight.name}`
-          : `Active Trip: ${spotlight.name}`
-      );
-    } else if (spotlight.status === 'upcoming' && spotlight.daysUntil !== null) {
-      heroWhisperParts.push(
-        `${spotlight.name} starts in ${spotlight.daysUntil} ${spotlight.daysUntil === 1 ? 'day' : 'days'} · ${spotlight.readinessPct}% ready`
-      );
-    } else if (spotlight.status === 'draft') {
-      heroWhisperParts.push(`Draft trip in progress: ${spotlight.name}`);
+    if (spotlightCopy.whisperText) {
+      heroWhisperParts.push(spotlightCopy.whisperText);
     }
   } else if (summary?.miniAtlas) {
     heroWhisperParts.push(`${summary.miniAtlas.visitedUnCount} of ${summary.miniAtlas.totalUnCount} countries explored`);
@@ -1233,7 +1236,7 @@ export default function HomePage({
             <article className="tb-bento-card tb-spotlight-card">
               <div className="tb-bento-eyebrow">
                 <Plane size={14} aria-hidden="true" />
-                <span>{offlineSpotlight.status === 'active' ? 'Active Trip (Offline Ready)' : 'Cached Upcoming Trip'}</span>
+                <span>{offlineSpotlightCopy.offlineEyebrowText || 'Cached Upcoming Trip'}</span>
               </div>
               <h2 className="tb-spotlight-title">{offlineSpotlight.name}</h2>
               <p className="tb-spotlight-meta">
@@ -2334,15 +2337,7 @@ export default function HomePage({
                 <div className="tb-spotlight-body">
                   <div className="tb-spotlight-top">
                     <span className={`tb-status-pill is-${spotlight.status}`}>
-                      {spotlight.status === 'active'
-                        ? spotlight.currentDayNum
-                          ? `ACTIVE TRIP · DAY ${spotlight.currentDayNum} OF ${spotlight.length}`
-                          : 'ACTIVE TRIP'
-                        : spotlight.status === 'upcoming' && spotlight.daysUntil !== null
-                        ? `IN ${spotlight.daysUntil} ${spotlight.daysUntil === 1 ? 'DAY' : 'DAYS'}`
-                        : spotlight.status === 'completed'
-                        ? 'RECENT JOURNEY'
-                        : 'DRAFT TRIP'}
+                      {spotlightCopy.statusPillText}
                     </span>
 
                     {/* Actionable Destination Weather (auto-deduplicated if already in destination city) */}

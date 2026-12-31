@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { normalizeSearchText, rankSimpleOptions, scoreTextMatch, tokenizeQuery } from '../utils/searchRanking.js';
 
 /**
  * Reusable, zero-dependency searchable single-select dropdown designed for
@@ -60,13 +61,14 @@ export default function SearchableSelect({
   }, [normalizedOptions, value]);
 
   const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const matched = q
-      ? normalizedOptions.filter(o => o.label.toLowerCase().includes(q))
+    const rawQ = query.trim();
+    const qNorm = normalizeSearchText(rawQ);
+    const matched = qNorm
+      ? rankSimpleOptions(normalizedOptions, rawQ, (o) => o.label)
       : normalizedOptions;
 
     // Include leading "All ..." reset entry when query is empty (or matches allLabel)
-    const showAllEntry = !q || allLabel.toLowerCase().includes(q);
+    const showAllEntry = !qNorm || scoreTextMatch(allLabel, qNorm, tokenizeQuery(rawQ)) > 0;
     if (showAllEntry) {
       return [{ value: '', label: allLabel, isAll: true, color: null, count: null }, ...matched];
     }

@@ -1,6 +1,6 @@
 {
   "name": "travelbuff",
-  "version": "8.3.0",
+  "version": "8.3.1",
   "description": "Self-hosted travel log, planning and trip app",
   "main": "server.js",
   "type": "module",

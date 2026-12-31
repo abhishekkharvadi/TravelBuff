@@ -307,11 +307,11 @@ export default function TripReservationsTab({
               <table className="reservations-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--border-glass)', textAlign: 'left' }}>
-                    <th style={{ padding: '8px 10px' }}>Type</th>
-                    <th style={{ padding: '8px 10px' }}>Title</th>
-                    <th style={{ padding: '8px 10px' }}>Date</th>
-                    <th style={{ padding: '8px 10px' }}>Details</th>
-                    <th style={{ padding: '8px 10px' }}>Cost</th>
+                    <th className="res-col-type" style={{ padding: '8px 10px' }}>Type</th>
+                    <th className="res-col-title" style={{ padding: '8px 10px' }}>Title</th>
+                    <th className="res-col-date" style={{ padding: '8px 10px' }}>Date</th>
+                    <th className="res-col-details" style={{ padding: '8px 10px' }}>Details</th>
+                    <th className="res-col-cost" style={{ padding: '8px 10px' }}>Cost</th>
                     <th className="no-print" style={{ padding: '8px 10px' }}>Doc</th>
                     <th className="no-print" style={{ padding: '8px 10px' }}>Done</th>
                     {!tripModeActive && !isReadOnlyTrip && <th className="no-print" style={{ padding: '8px 10px' }}>Action</th>}
@@ -319,9 +319,9 @@ export default function TripReservationsTab({
                 </thead>
                 <tbody>
                   {filteredReservations.map(res => (
-                    <tr key={res.id} style={{ borderBottom: '1px solid rgba(148, 163, 184, 0.08)', opacity: res.completed === 1 ? 0.65 : 1 }}>
-                      <td style={{ padding: '10px', whiteSpace: 'nowrap' }}>
-                        <span style={{
+                    <tr key={res.id} className={res.completed === 1 ? 'res-row-completed' : undefined} style={{ borderBottom: '1px solid rgba(148, 163, 184, 0.08)', opacity: res.completed === 1 ? 0.65 : 1 }}>
+                      <td className="res-col-type" style={{ padding: '10px', whiteSpace: 'nowrap' }}>
+                        <span className="res-type-pill" style={{
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: '5px',
@@ -335,13 +335,13 @@ export default function TripReservationsTab({
                           {res.meta.icon} {res.meta.label}
                         </span>
                       </td>
-                      <td style={{ padding: '10px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      <td className="res-col-title" style={{ padding: '10px', fontWeight: 600, color: 'var(--text-primary)' }}>
                         {res.title}
                       </td>
-                      <td style={{ padding: '10px', whiteSpace: 'nowrap', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                      <td className="res-col-date" style={{ padding: '10px', whiteSpace: 'nowrap', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
                         {res.parsedDetails.date ? formatAppDate(res.parsedDetails.date) : '—'}
                       </td>
-                      <td style={{ padding: '10px', color: 'var(--text-secondary)', maxWidth: '300px' }}>
+                      <td className="res-col-details" style={{ padding: '10px', color: 'var(--text-secondary)', maxWidth: '300px' }}>
                         {res.parsedDetails.confirmation && (
                           <span style={{ fontWeight: 700, color: 'var(--text-primary)', marginRight: '6px' }}>
                             #{res.parsedDetails.confirmation}
@@ -349,7 +349,7 @@ export default function TripReservationsTab({
                         )}
                         {res.parsedDetails.notes || '—'}
                       </td>
-                      <td style={{ padding: '10px', whiteSpace: 'nowrap', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      <td className="res-col-cost" style={{ padding: '10px', whiteSpace: 'nowrap', fontWeight: 600, color: 'var(--text-primary)' }}>
                         {res.linkedCost || '—'}
                       </td>
                       <td className="no-print" style={{ padding: '10px' }}>
