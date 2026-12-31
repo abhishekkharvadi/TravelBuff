@@ -737,7 +737,12 @@ async function persistAttentionDismissalsToServer(map, token) {
  * - Expired snoozes (`until <= nowMs`) automatically reappear in `activeItems`.
  * - Resolved tasks (no longer in `rawItems`) naturally disappear from both lists.
  */
-export function partitionAttentionItems(rawItems = [], dismissalMap = {}, nowMs = Date.now()) {
+export function partitionAttentionItems(
+  rawItems = [],
+  dismissalMap = {},
+  nowMs = Date.now(),
+  { limit = 8 } = {}
+) {
   const map = normalizeAttentionDismissals(dismissalMap);
   const activeItems = [];
   const hiddenItems = [];
@@ -759,8 +764,12 @@ export function partitionAttentionItems(rawItems = [], dismissalMap = {}, nowMs 
     activeItems.push(item);
   }
 
+  const sliced = Number.isFinite(limit) ? activeItems.slice(0, Math.max(0, limit)) : activeItems;
+
   return {
-    activeItems: activeItems.slice(0, 8),
+    activeItems: sliced,
+    allActiveItems: activeItems,
+    totalActiveCount: activeItems.length,
     hiddenItems
   };
 }

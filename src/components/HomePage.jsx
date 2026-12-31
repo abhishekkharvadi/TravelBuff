@@ -129,6 +129,37 @@ const EMPTY_HOME_DEXIE_DATA = Object.freeze({
   entityTags: []
 });
 
+const HOME_SUMMARY_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days SWR display window
+const HOME_SUMMARY_FETCH_TIMEOUT_MS = 5000; // Prevent lie-fi hangs
+
+function getHomeSummaryCacheKey(userId) {
+  return `tb_home_summary_v1_${userId || 'default'}`;
+}
+
+function readCachedHomeSummary(userId) {
+  if (typeof window === 'undefined' || !userId) return null;
+  try {
+    const raw = localStorage.getItem(getHomeSummaryCacheKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.data || typeof parsed.savedAt !== 'number') return null;
+    if (Date.now() - parsed.savedAt > HOME_SUMMARY_CACHE_TTL_MS) return null;
+    return parsed.data;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeCachedHomeSummary(userId, data) {
+  if (typeof window === 'undefined' || !userId || !data) return;
+  try {
+    localStorage.setItem(
+      getHomeSummaryCacheKey(userId),
+      JSON.stringify({ savedAt: Date.now(), data })
+    );
+  } catch (_) {}
+}
+
 export default function HomePage({
   token,
   userId,
@@ -154,9 +185,10 @@ export default function HomePage({
   onLaunchTripWizardWithPrompt,
   onLaunchNewTrip
 }) {
-  const [summary, setSummary] = useState(null);
+  const initialCachedSummary = useMemo(() => readCachedHomeSummary(userId), [userId]);
+  const [summary, setSummary] = useState(initialCachedSummary);
   const [summaryRefreshTick, setSummaryRefreshTick] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialCachedSummary);
   const [offlineFallback, setOfflineFallback] = useState(false);
 
   // Immich On-This-Day memory (async, non-blocking)
@@ -294,7 +326,7 @@ export default function HomePage({
     };
   }, []);
 
-  const hasLoadedSummaryRef = useRef(false);
+  const hasLoadedSummaryRef = useRef(Boolean(initialCachedSummary));
   const wasOfflineRef = useRef(false);
 
   // Track genuine offline -> online recovery without cancelling/re-fetching on routine synced <-> syncing pulses
@@ -302,7 +334,7 @@ export default function HomePage({
     const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     if (browserOffline || syncStatus === 'offline') {
       wasOfflineRef.current = true;
-      // Only switch into OfflineFallback if the browser is truly offline or we have no loaded summary yet
+      // Only switch into OfflineFallback if the browser is truly offline or we have no loaded/cached summary yet
       if (browserOffline || !hasLoadedSummaryRef.current) {
         setOfflineFallback(true);
         setLoading(false);
@@ -316,7 +348,7 @@ export default function HomePage({
     }
   }, [syncStatus]);
 
-  // Fetch /api/home/summary once on mount (and on explicit refresh/reconnection)
+  // Fetch /api/home/summary asynchronously (SWR: cached snapshot paints on Frame 1; 5s timeout protects against lie-fi)
   useEffect(() => {
     let cancelled = false;
     const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -334,18 +366,24 @@ export default function HomePage({
     }
     setOfflineFallback(false);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), HOME_SUMMARY_FETCH_TIMEOUT_MS);
+
     fetch('/api/home/summary', {
-      headers: { Authorization: `Bearer ${token}` }
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal
     })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
       .then((data) => {
+        clearTimeout(timeoutId);
         if (cancelled) return;
         hasLoadedSummaryRef.current = true;
         wasOfflineRef.current = false;
         setSummary(data);
+        writeCachedHomeSummary(userId, data);
         if (data?.dismissedNotifications) {
           setAttentionDismissals(syncAttentionDismissalsFromServer(userId, data.dismissedNotifications));
         }
@@ -366,6 +404,7 @@ export default function HomePage({
         }
       })
       .catch(() => {
+        clearTimeout(timeoutId);
         if (!cancelled) {
           wasOfflineRef.current = true;
           if (!hasLoadedSummaryRef.current) {
@@ -377,8 +416,10 @@ export default function HomePage({
 
     return () => {
       cancelled = true;
+      clearTimeout(timeoutId);
+      controller.abort();
     };
-  }, [token, summaryRefreshTick]);
+  }, [token, userId, summaryRefreshTick]);
 
   // Authenticated thumbnail fetch for lead Immich memory
   const leadImmichMemory = immichMemories[0] || null;
@@ -469,7 +510,11 @@ export default function HomePage({
   }, [dexieTrips]);
 
   // Reactive Needs Attention items (merges live Dexie trip tasks, OwnTracks check-ins, and server pending AI imports)
-  const { activeItems: attentionItems, hiddenItems: hiddenAttentionItems } = useMemo(() => {
+  const {
+    activeItems: attentionItems,
+    totalActiveCount: totalAttentionCount,
+    hiddenItems: hiddenAttentionItems
+  } = useMemo(() => {
     const computed = computeClientAttentionItems({
       trips: dexieTrips,
       itineraries: dexieItineraries,
@@ -480,7 +525,7 @@ export default function HomePage({
       pendingGuidesCount: summary?.quickInbox?.pendingGuidesCount || 0
     });
     const rawList = computed.length > 0 ? computed : (Array.isArray(summary?.attentionItems) ? summary.attentionItems : []);
-    return partitionAttentionItems(rawList, attentionDismissals);
+    return partitionAttentionItems(rawList, attentionDismissals, Date.now(), { limit: 4 });
   }, [dexieTrips, dexieItineraries, dexieReservations, dexiePlaces, ownTracksCheckinItems, summary, attentionDismissals]);
 
   const aiConfigured = Boolean(summary ? summary.aiConfigured : aiConfiguredHint);
@@ -2572,28 +2617,41 @@ export default function HomePage({
             <div className="tb-bento-header" style={{ marginBottom: attentionItems.length > 0 ? '12px' : '4px' }}>
               <div className="tb-attention-title-wrap">
                 <h3 className="tb-bento-title">Needs Attention</h3>
-                {attentionItems.length > 0 && (
-                  <span className="tb-attention-count-pill">{attentionItems.length}</span>
+                {totalAttentionCount > 0 && (
+                  <span className="tb-attention-count-pill">{totalAttentionCount}</span>
                 )}
               </div>
-              {attentionItems.length === 0 && (
-                <span className="tb-attention-all-clear">
-                  <CheckCircle2 size={14} aria-hidden="true" /> All clear
-                </span>
-              )}
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                {totalAttentionCount === 0 && (
+                  <span className="tb-attention-all-clear">
+                    <CheckCircle2 size={14} aria-hidden="true" /> All clear
+                  </span>
+                )}
+                {(totalAttentionCount > 0 || hiddenAttentionItems.length > 0) && onOpenNotifications && (
+                  <button
+                    type="button"
+                    className="tb-attention-view-all-btn"
+                    onClick={() => onOpenNotifications()}
+                  >
+                    View all
+                  </button>
+                )}
+              </div>
             </div>
 
             {attentionItems.length > 0 ? (
               <div className="tb-attention-list">
-                {attentionItems.slice(0, 4).map((item) => {
+                {attentionItems.map((item) => {
                   const snoozeOpen = homeSnoozeOpenId === item.id;
                   return (
                     <div key={item.id} className="tb-attention-item-wrap">
                       <div className="tb-attention-row">
-                        <span className={`tb-attention-dot is-${item.tone || 'violet'}`} aria-hidden="true" />
-                        <div className="tb-attention-body">
-                          <strong>{item.title}</strong>
-                          {item.subtitle && <span>{item.subtitle}</span>}
+                        <div className="tb-attention-row-main">
+                          <span className={`tb-attention-dot is-${item.tone || 'violet'}`} aria-hidden="true" />
+                          <div className="tb-attention-body">
+                            <strong>{item.title}</strong>
+                            {item.subtitle && <span>{item.subtitle}</span>}
+                          </div>
                         </div>
                         <div className="tb-attention-actions">
                           {item.kind === 'owntracks_checkin' ? (
@@ -2686,6 +2744,16 @@ export default function HomePage({
               <p className="tb-bento-subtitle" style={{ marginTop: '4px' }}>
                 No overdue trips, missing stays, or pending imports. You&rsquo;re all set!
               </p>
+            )}
+
+            {totalAttentionCount > attentionItems.length && onOpenNotifications && (
+              <button
+                type="button"
+                className="tb-attention-footer-more"
+                onClick={() => onOpenNotifications()}
+              >
+                View all {totalAttentionCount} notifications →
+              </button>
             )}
 
             {hiddenAttentionItems.length > 0 && (

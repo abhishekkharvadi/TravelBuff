@@ -24,6 +24,8 @@ const loadFeedbackModal = () => import('./components/FeedbackModal.jsx');
 const loadOnboardingTour = () => import('./components/OnboardingTour.jsx');
 const loadImmichImportProgressModal = () => import('./components/ImmichImportProgressModal.jsx');
 const loadWhatsNewModal = () => import('./components/WhatsNewModal.jsx');
+const loadPublicTripView = () => import('./components/trip/PublicTripView.jsx');
+const loadNotificationsModal = () => import('./components/common/NotificationsModal.jsx');
 
 const HomePage = lazy(loadHomePage);
 const AtlasView = lazy(loadAtlasView);
@@ -40,6 +42,8 @@ const FeedbackModal = lazy(loadFeedbackModal);
 const OnboardingTour = lazy(loadOnboardingTour);
 const ImmichImportProgressModal = lazy(loadImmichImportProgressModal);
 const WhatsNewModal = lazy(loadWhatsNewModal);
+const PublicTripView = lazy(loadPublicTripView);
+const NotificationsModal = lazy(loadNotificationsModal);
 import { initSyncManager, registerSyncStatusListener, disconnectWebSocket, performSync } from './sync.js';
 import { populateLocalDb, clearLocalDb } from './clientDb.js';
 import { reconcileMissingFolderCovers } from './utils/photoReconciler.js';
@@ -117,8 +121,81 @@ const EMPTY_NAV_ATTENTION_DATA = Object.freeze({
   places: []
 });
 
+// Synchronous local/session auth read (eliminates the initial blank/spinner frame on boot
+// and keeps untrusted-device tab sessions alive across offline refreshes until tab close)
+function readSavedSession() {
+  try {
+    const trustedToken = localStorage.getItem('tb_token');
+    const sessionToken = sessionStorage.getItem('tb_session_token');
+    const savedToken = trustedToken || sessionToken;
+    const isTrusted = Boolean(trustedToken);
+    const savedUsername = isTrusted
+      ? localStorage.getItem('tb_username')
+      : (sessionStorage.getItem('tb_session_username') || localStorage.getItem('tb_username'));
+    const savedUserId = isTrusted
+      ? localStorage.getItem('tb_userId')
+      : (sessionStorage.getItem('tb_session_userId') || localStorage.getItem('tb_userId'));
+    if (!savedToken || !savedUsername || !savedUserId) return null;
+    const readField = (localKey, sessionKey) =>
+      isTrusted
+        ? localStorage.getItem(localKey)
+        : (sessionStorage.getItem(sessionKey) || localStorage.getItem(localKey));
+    return {
+      token: savedToken,
+      username: savedUsername,
+      userId: savedUserId,
+      isAdmin: readField('tb_isAdmin', 'tb_session_isAdmin') === '1' ? 1 : 0,
+      profilePicture: readField('tb_profilePicture', 'tb_session_profilePicture') || null,
+      displayName: readField('tb_displayName', 'tb_session_displayName') || null,
+      immichPersonId: readField('tb_immichPersonId', 'tb_session_immichPersonId') || null,
+      immichPersonName: readField('tb_immichPersonName', 'tb_session_immichPersonName') || null,
+      email: readField('tb_email', 'tb_session_email') || '',
+      emailNotificationsEnabled: 1,
+      tripReminderDays: 3,
+      smtpEnabled: false,
+      owntracksKey: readField('tb_owntracksKey', 'tb_session_owntracksKey') || null
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+// Schedule non-blocking background work strictly after first paint
+function schedulePostPaint(fn) {
+  let cancelled = false;
+  let rafId = null;
+  let idleId = null;
+  let timerId = null;
+  const run = () => {
+    if (!cancelled) fn();
+  };
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(run, { timeout: 180 });
+      } else {
+        timerId = setTimeout(run, 30);
+      }
+    });
+  } else {
+    timerId = setTimeout(run, 30);
+  }
+  return () => {
+    cancelled = true;
+    if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(rafId);
+    }
+    if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleId);
+    }
+    if (timerId !== null) clearTimeout(timerId);
+  };
+}
+
 export default function App() {
-  const [user, setUser] = useState(null);
+  const [publicShareToken, setPublicShareToken] = useState(() => parseRoute().shareToken || null);
+  const [user, setUser] = useState(readSavedSession);
   const [activeMode, setActiveMode] = useState(localStorage.getItem('tb_activeMode') || 'planning'); // 'planning' or 'trip'
   
   useEffect(() => {
@@ -126,9 +203,13 @@ export default function App() {
   }, [activeMode]);
 
   const [activeTab, setActiveTab] = useState(() => parseRoute().tab || getDefaultLandingTab()); // 'home', 'atlas', 'trips', 'locations', 'collections', 'settings', 'archived'
-  const [syncStatus, setSyncStatus] = useState('synced'); // 'synced', 'syncing', 'offline', 'error'
-  const [displaySyncStatus, setDisplaySyncStatus] = useState('synced');
-  const [isInitializing, setIsInitializing] = useState(true);
+  const [syncStatus, setSyncStatus] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'synced'
+  ); // 'synced', 'syncing', 'offline', 'error'
+  const [displaySyncStatus, setDisplaySyncStatus] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'synced'
+  );
+  const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [selectedLocation, setSelectedLocation] = useState(null);
   const [selectedCol, setSelectedCol] = useState(null);
   const [showAiImport, setShowAiImport] = useState(false);
@@ -157,6 +238,7 @@ export default function App() {
   });
   const [initialHomeAiQuery, setInitialHomeAiQuery] = useState(null);
   const [attentionBellOpen, setAttentionBellOpen] = useState(false);
+  const [showNotificationsModal, setShowNotificationsModal] = useState(false);
   const [bellCompletingId, setBellCompletingId] = useState(null);
   const [bellMarkingCheckinId, setBellMarkingCheckinId] = useState(null);
   const [bellSnoozeOpenId, setBellSnoozeOpenId] = useState(null);
@@ -176,7 +258,7 @@ export default function App() {
     return () => window.removeEventListener(ATTENTION_PREFS_EVENT, onPrefsChanged);
   }, [user?.userId]);
 
-  // Fetch OwnTracks auto-check-in notifications (online-only; <1ms fast-path if no recent pings)
+  // Fetch OwnTracks auto-check-in notifications post-paint (online-only; <1ms fast-path if no recent pings)
   useEffect(() => {
     if (!user?.token) {
       setOwnTracksCheckinItems([]);
@@ -201,7 +283,9 @@ export default function App() {
       }
     };
 
-    fetchCheckinNotifications();
+    const cancelDeferred = schedulePostPaint(() => {
+      if (!cancelled) fetchCheckinNotifications();
+    });
 
     const onOnline = () => fetchCheckinNotifications();
     const onOwnTracksUpdate = (e) => {
@@ -216,6 +300,7 @@ export default function App() {
     window.addEventListener('owntracks_logs_updated', onOwnTracksUpdate);
     return () => {
       cancelled = true;
+      cancelDeferred();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('owntracks_ping_received', onOwnTracksUpdate);
       window.removeEventListener('owntracks_logs_updated', onOwnTracksUpdate);
@@ -233,7 +318,12 @@ export default function App() {
     [],
     EMPTY_NAV_ATTENTION_DATA
   );
-  const { activeItems: globalAttentionItems, hiddenItems: globalHiddenAttentionItems } = useMemo(() => {
+  const {
+    activeItems: globalAttentionItems,
+    allActiveItems: globalAllAttentionItems,
+    totalActiveCount: globalTotalAttentionCount,
+    hiddenItems: globalHiddenAttentionItems
+  } = useMemo(() => {
     const raw = computeClientAttentionItems({
       trips: navAttentionData.trips,
       itineraries: navAttentionData.itineraries,
@@ -241,7 +331,7 @@ export default function App() {
       places: navAttentionData.places,
       ownTracksCheckinItems
     });
-    return partitionAttentionItems(raw, attentionDismissals);
+    return partitionAttentionItems(raw, attentionDismissals, Date.now(), { limit: 8 });
   }, [navAttentionData, ownTracksCheckinItems, attentionDismissals]);
 
   // Memoize accountOwner so unrelated App renders never cascade into TripPlanning/TripsDashboardView
@@ -292,12 +382,29 @@ export default function App() {
       setImmichQueueState(state);
     });
 
-    const token = localStorage.getItem('tb_token');
-    if (token) {
-      immichImportQueue.checkAndResumePending(token);
-    }
+    const cancelDeferred = schedulePostPaint(() => {
+      const token = localStorage.getItem('tb_token');
+      if (token && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        immichImportQueue.checkAndResumePending(token);
+      }
+    });
 
-    return () => unsub();
+    return () => {
+      cancelDeferred();
+      unsub();
+    };
+  }, []);
+
+  // Listen for Option 2A Service Worker background update readiness
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return undefined;
+    const onSwMessage = (event) => {
+      if (event?.data?.type === 'TB_APP_UPDATE_READY') {
+        setSwUpdateReady(true);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, []);
 
   // Onboarding Tour & Getting Started Checklist states
@@ -325,6 +432,7 @@ export default function App() {
   // Signal open full-screen modals cleanly (pauses background GPU slideshows without mutating root scrollbars)
   const isAnyModalOpen = Boolean(
     showCommandPalette ||
+    showNotificationsModal ||
     showWhatsNewModal ||
     showAiImport ||
     showAiReview ||
@@ -717,6 +825,7 @@ export default function App() {
         return;
       }
       if (
+        showNotificationsModal ||
         showWhatsNewModal ||
         showAiImport ||
         showAiReview ||
@@ -742,6 +851,7 @@ export default function App() {
   }, [
     user,
     showCommandPalette,
+    showNotificationsModal,
     showWhatsNewModal,
     showAiImport,
     showAiReview,
@@ -862,42 +972,44 @@ export default function App() {
     };
   }, [user?.token, syncStatus]);
 
-  // 1. Recover session on mount
+  // Keep publicShareToken synced with URL hash navigation (e.g. clicking back/forward or opening #/share/:token)
   useEffect(() => {
-    const savedToken = localStorage.getItem('tb_token');
-    const savedUsername = localStorage.getItem('tb_username');
-    const savedUserId = localStorage.getItem('tb_userId');
-    const savedOwnTracksKey = localStorage.getItem('tb_owntracksKey');
-    const savedProfilePicture = localStorage.getItem('tb_profilePicture');
-    const savedDisplayName = localStorage.getItem('tb_displayName') || '';
-    const savedImmichPersonId = localStorage.getItem('tb_immichPersonId') || '';
-    const savedImmichPersonName = localStorage.getItem('tb_immichPersonName') || '';
-    const savedEmail = localStorage.getItem('tb_email') || '';
-    const savedIsAdmin = localStorage.getItem('tb_isAdmin') === '1' ? 1 : 0;
-
-    if (savedToken && savedUsername && savedUserId) {
-      const userData = {
-        token: savedToken,
-        username: savedUsername,
-        userId: savedUserId,
-        isAdmin: savedIsAdmin,
-        profilePicture: savedProfilePicture,
-        displayName: savedDisplayName || null,
-        immichPersonId: savedImmichPersonId || null,
-        immichPersonName: savedImmichPersonName || null,
-        email: savedEmail || '',
-        emailNotificationsEnabled: 1,
-        tripReminderDays: 3,
-        smtpEnabled: false,
-        owntracksKey: savedOwnTracksKey
-      };
-      setUser(userData);
-      
-      // Start offline database syncing
-      initSync(userData.token);
-    }
-    setIsInitializing(false);
+    const onHash = () => {
+      const next = parseRoute().shareToken || null;
+      setPublicShareToken((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  // 1. Preload initial landing route chunk & start background sync strictly after first paint
+  const bootSyncStartedRef = useRef(false);
+  useEffect(() => {
+    if (publicShareToken || !user?.token) return undefined;
+
+    // Immediately warm the landing route chunk to eliminate entry->route waterfall
+    if (activeMode === 'trip') {
+      loadTripMode();
+    } else if (activeTab === 'home') {
+      loadHomePage();
+    } else if (activeTab === 'trips') {
+      loadTripPlanning();
+    } else if (activeTab === 'atlas') {
+      loadAtlasView();
+    } else if (activeTab === 'locations') {
+      loadLocations();
+    } else if (activeTab === 'collections') {
+      loadCollections();
+    }
+
+    if (bootSyncStartedRef.current) return undefined;
+    const cancelDeferred = schedulePostPaint(() => {
+      if (bootSyncStartedRef.current) return;
+      bootSyncStartedRef.current = true;
+      initSync(user.token);
+    });
+    return cancelDeferred;
+  }, [user?.token]);
 
   useEffect(() => {
     const handleAuthExpired = () => {
@@ -979,12 +1091,22 @@ export default function App() {
                 next.smtpEnabled === prev.smtpEnabled;
               return unchanged ? prev : next;
             });
-            localStorage.setItem('tb_isAdmin', data.isAdmin ? '1' : '0');
-            if (data.profilePicture) localStorage.setItem('tb_profilePicture', data.profilePicture);
-            if (data.displayName) localStorage.setItem('tb_displayName', data.displayName);
-            if (data.immichPersonId) localStorage.setItem('tb_immichPersonId', data.immichPersonId);
-            if (data.immichPersonName) localStorage.setItem('tb_immichPersonName', data.immichPersonName);
-            if (data.email !== undefined) localStorage.setItem('tb_email', data.email || '');
+            const isTrustedSession = Boolean(localStorage.getItem('tb_token'));
+            if (isTrustedSession) {
+              localStorage.setItem('tb_isAdmin', data.isAdmin ? '1' : '0');
+              if (data.profilePicture) localStorage.setItem('tb_profilePicture', data.profilePicture);
+              if (data.displayName) localStorage.setItem('tb_displayName', data.displayName);
+              if (data.immichPersonId) localStorage.setItem('tb_immichPersonId', data.immichPersonId);
+              if (data.immichPersonName) localStorage.setItem('tb_immichPersonName', data.immichPersonName);
+              if (data.email !== undefined) localStorage.setItem('tb_email', data.email || '');
+            } else {
+              sessionStorage.setItem('tb_session_isAdmin', data.isAdmin ? '1' : '0');
+              if (data.profilePicture) sessionStorage.setItem('tb_session_profilePicture', data.profilePicture);
+              if (data.displayName) sessionStorage.setItem('tb_session_displayName', data.displayName);
+              if (data.immichPersonId) sessionStorage.setItem('tb_session_immichPersonId', data.immichPersonId);
+              if (data.immichPersonName) sessionStorage.setItem('tb_session_immichPersonName', data.immichPersonName);
+              if (data.email !== undefined) sessionStorage.setItem('tb_session_email', data.email || '');
+            }
           }
           if (data.config) {
             if (data.config.default_landing_page) {
@@ -1044,9 +1166,12 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (user?.token) {
-      fetchUserConfig(user.token);
-    }
+    if (!user?.token) return undefined;
+    return schedulePostPaint(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        fetchUserConfig(user.token);
+      }
+    });
   }, [user?.token]);
 
   useEffect(() => {
@@ -1140,9 +1265,22 @@ export default function App() {
       if (data.profilePicture) {
         localStorage.setItem('tb_profilePicture', data.profilePicture);
       }
+      if (data.displayName) localStorage.setItem('tb_displayName', data.displayName);
+      if (data.immichPersonId) localStorage.setItem('tb_immichPersonId', data.immichPersonId);
+      if (data.immichPersonName) localStorage.setItem('tb_immichPersonName', data.immichPersonName);
+      if (data.email !== undefined) localStorage.setItem('tb_email', data.email || '');
     } else {
-      // Just temporarily keep token in state
+      // Keep session strictly tab-scoped in sessionStorage (survives offline refresh, clears on tab close)
       sessionStorage.setItem('tb_session_token', data.token);
+      if (data.username) sessionStorage.setItem('tb_session_username', data.username);
+      if (data.userId) sessionStorage.setItem('tb_session_userId', String(data.userId));
+      sessionStorage.setItem('tb_session_isAdmin', data.isAdmin ? '1' : '0');
+      if (data.owntracksKey) sessionStorage.setItem('tb_session_owntracksKey', data.owntracksKey);
+      if (data.profilePicture) sessionStorage.setItem('tb_session_profilePicture', data.profilePicture);
+      if (data.displayName) sessionStorage.setItem('tb_session_displayName', data.displayName);
+      if (data.immichPersonId) sessionStorage.setItem('tb_session_immichPersonId', data.immichPersonId);
+      if (data.immichPersonName) sessionStorage.setItem('tb_session_immichPersonName', data.immichPersonName);
+      if (data.email !== undefined) sessionStorage.setItem('tb_session_email', data.email || '');
     }
 
     if (data.isNewUser) {
@@ -1154,10 +1292,6 @@ export default function App() {
       setShowOnboardingChecklist(true);
       setTimeout(() => setShowOnboardingTour(true), 600);
     }
-
-    if (data.displayName) localStorage.setItem('tb_displayName', data.displayName);
-    if (data.immichPersonId) localStorage.setItem('tb_immichPersonId', data.immichPersonId);
-    if (data.immichPersonName) localStorage.setItem('tb_immichPersonName', data.immichPersonName);
 
     setUser(data);
     
@@ -1203,6 +1337,7 @@ export default function App() {
 
   const handleLogout = async () => {
     disconnectWebSocket();
+    bootSyncStartedRef.current = false;
     localStorage.removeItem('tb_token');
     localStorage.removeItem('tb_username');
     localStorage.removeItem('tb_userId');
@@ -1213,7 +1348,24 @@ export default function App() {
     localStorage.removeItem('tb_immichPersonId');
     localStorage.removeItem('tb_immichPersonName');
     localStorage.removeItem('tb_email');
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('tb_home_summary_v1_')) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch (_) {}
     sessionStorage.removeItem('tb_session_token');
+    sessionStorage.removeItem('tb_session_username');
+    sessionStorage.removeItem('tb_session_userId');
+    sessionStorage.removeItem('tb_session_isAdmin');
+    sessionStorage.removeItem('tb_session_owntracksKey');
+    sessionStorage.removeItem('tb_session_profilePicture');
+    sessionStorage.removeItem('tb_session_displayName');
+    sessionStorage.removeItem('tb_session_immichPersonId');
+    sessionStorage.removeItem('tb_session_immichPersonName');
+    sessionStorage.removeItem('tb_session_email');
     
     await clearLocalDb();
     setUser(null);
@@ -1253,6 +1405,7 @@ export default function App() {
   const handleTouchStart = (e) => {
     if (
       showCommandPalette ||
+      showNotificationsModal ||
       showWhatsNewModal ||
       showFeedbackModal ||
       showAccountModal ||
@@ -1302,20 +1455,27 @@ export default function App() {
     setCurrentY(0);
   };
 
-  if (isInitializing) {
+  if (publicShareToken) {
+    const isLightResolved =
+      theme === 'light' ||
+      (theme === 'system' && typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches);
     return (
-      <div style={{
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'center',
-        alignItems: 'center',
-        height: '100vh',
-        background: 'var(--bg-app)',
-        color: 'var(--text-secondary)'
-      }}>
-        <RefreshCw className="sync-spinner" size={40} style={{ color: 'var(--accent-primary)', marginBottom: '16px' }} />
-        <p style={{ fontFamily: 'var(--font-brand)', fontSize: '1.1rem' }}>Loading TravelBuff...</p>
-      </div>
+      <ChunkErrorBoundary>
+        <Suspense fallback={<RouteSkeleton />}>
+          <PublicTripView
+            shareToken={publicShareToken}
+            isAuthenticated={Boolean(user)}
+            onBackToApp={() => {
+              const target = getDefaultLandingTab();
+              setPublicShareToken(null);
+              setActiveTab(target);
+              navigateToHash(buildHash(target));
+            }}
+            resolvedIsLightTheme={isLightResolved}
+            onToggleTheme={() => setTheme(isLightResolved ? 'dark' : 'light')}
+          />
+        </Suspense>
+      </ChunkErrorBoundary>
     );
   }
 
@@ -1500,6 +1660,19 @@ export default function App() {
             </div>
           )}
 
+          {/* Option 2A Background Update Ready Pill */}
+          {swUpdateReady && (
+            <button
+              type="button"
+              className="tb-sw-update-pill no-print"
+              onClick={() => window.location.reload()}
+              title="A new version of TravelBuff is cached and ready"
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              <span>Update ready · Reload</span>
+            </button>
+          )}
+
           {/* Quiet Sync Status Indicator with Instant Hover/Focus Tooltip */}
           <div className="tb-sync-tooltip-wrap">
             <div
@@ -1547,13 +1720,13 @@ export default function App() {
                 className={`tb-bell-btn ${attentionBellOpen ? 'is-open' : ''}`}
                 onClick={() => setAttentionBellOpen((prev) => !prev)}
                 aria-expanded={attentionBellOpen}
-                aria-label={`Trip notifications (${globalAttentionItems.length} pending)`}
+                aria-label={`Trip notifications (${globalTotalAttentionCount} pending)`}
                 title="Needs Attention"
               >
                 <Bell size={16} aria-hidden="true" />
-                {globalAttentionItems.length > 0 && (
+                {globalTotalAttentionCount > 0 && (
                   <span className="tb-bell-badge" aria-hidden="true">
-                    {globalAttentionItems.length > 9 ? '9+' : globalAttentionItems.length}
+                    {globalTotalAttentionCount > 9 ? '9+' : globalTotalAttentionCount}
                   </span>
                 )}
               </button>
@@ -1561,13 +1734,29 @@ export default function App() {
               {attentionBellOpen && (
                 <div className="tb-bell-popover" role="region" aria-label="Needs Attention inbox">
                   <div className="tb-bell-popover-head">
-                    <strong>Needs Attention</strong>
-                    {globalAttentionItems.length > 0 ? (
-                      <span className="tb-attention-count-pill">{globalAttentionItems.length}</span>
-                    ) : (
-                      <span className="tb-attention-all-clear">
-                        <CheckCircle2 size={13} aria-hidden="true" /> All clear
-                      </span>
+                    <div className="tb-attention-title-wrap">
+                      <strong>Needs Attention</strong>
+                      {globalTotalAttentionCount > 0 ? (
+                        <span className="tb-attention-count-pill">{globalTotalAttentionCount}</span>
+                      ) : (
+                        <span className="tb-attention-all-clear">
+                          <CheckCircle2 size={13} aria-hidden="true" /> All clear
+                        </span>
+                      )}
+                    </div>
+                    {(globalTotalAttentionCount > 0 || globalHiddenAttentionItems.length > 0) && (
+                      <button
+                        type="button"
+                        className="tb-attention-view-all-btn"
+                        onPointerEnter={loadNotificationsModal}
+                        onFocus={loadNotificationsModal}
+                        onClick={() => {
+                          setAttentionBellOpen(false);
+                          setShowNotificationsModal(true);
+                        }}
+                      >
+                        View all
+                      </button>
                     )}
                   </div>
 
@@ -1578,10 +1767,12 @@ export default function App() {
                         return (
                           <div key={item.id} className="tb-attention-item-wrap">
                             <div className="tb-attention-row is-compact">
-                              <span className={`tb-attention-dot is-${item.tone || 'violet'}`} aria-hidden="true" />
-                              <div className="tb-attention-body">
-                                <strong>{item.title}</strong>
-                                {item.subtitle && <span>{item.subtitle}</span>}
+                              <div className="tb-attention-row-main">
+                                <span className={`tb-attention-dot is-${item.tone || 'violet'}`} aria-hidden="true" />
+                                <div className="tb-attention-body">
+                                  <strong>{item.title}</strong>
+                                  {item.subtitle && <span>{item.subtitle}</span>}
+                                </div>
                               </div>
                               <div className="tb-attention-actions">
                                 {item.kind === 'owntracks_checkin' ? (
@@ -1694,6 +1885,21 @@ export default function App() {
                     <p className="tb-bell-empty">
                       No overdue trips or missing itinerary items right now.
                     </p>
+                  )}
+
+                  {globalTotalAttentionCount > globalAttentionItems.length && (
+                    <button
+                      type="button"
+                      className="tb-attention-footer-more"
+                      onPointerEnter={loadNotificationsModal}
+                      onFocus={loadNotificationsModal}
+                      onClick={() => {
+                        setAttentionBellOpen(false);
+                        setShowNotificationsModal(true);
+                      }}
+                    >
+                      View all {globalTotalAttentionCount} notifications →
+                    </button>
                   )}
 
                   {globalHiddenAttentionItems.length > 0 && (
@@ -2073,7 +2279,7 @@ export default function App() {
                 token={user.token}
                 syncStatus={syncStatus}
                 aiConfigured={aiConfigured}
-                attentionCount={globalAttentionItems.length}
+                attentionCount={globalTotalAttentionCount}
                 resolvedIsLightTheme={
                   theme === 'light' ||
                   (theme === 'system' &&
@@ -2099,7 +2305,8 @@ export default function App() {
                 }}
                 onOpenNotifications={() => {
                   setActiveMode('planning');
-                  requestAnimationFrame(() => setAttentionBellOpen(true));
+                  setAttentionBellOpen(false);
+                  setShowNotificationsModal(true);
                 }}
                 onOpenAccount={() => setShowAccountModal(true)}
                 onOpenFeedback={() => setShowFeedbackModal(true)}
@@ -2117,6 +2324,30 @@ export default function App() {
                   setShowAiImport(true);
                 }}
                 onAskAiOnHome={handleAskAiFromPalette}
+              />
+            </Suspense>
+          )}
+
+          {showNotificationsModal && (
+            <Suspense fallback={null}>
+              <NotificationsModal
+                isOpen={showNotificationsModal}
+                onClose={() => setShowNotificationsModal(false)}
+                activeItems={globalAllAttentionItems}
+                hiddenItems={globalHiddenAttentionItems}
+                userId={user?.userId}
+                token={user?.token}
+                onMarkCheckinVisited={async (item) => {
+                  await markPlaceVisitedFromInbox(item.placeId, item.locationId);
+                  setOwnTracksCheckinItems((prev) =>
+                    prev.filter((c) => String(c.placeId) !== String(item.placeId))
+                  );
+                }}
+                onMarkTripCompleted={async (tripId) => {
+                  await markTripCompletedFromInbox(tripId);
+                }}
+                onOpenTripTab={(tripId, tab) => handleOpenTripTabFromHome(tripId, tab)}
+                onOpenAiReview={() => setShowAiReview(true)}
               />
             </Suspense>
           )}
@@ -2236,7 +2467,10 @@ export default function App() {
                     onOpenAiReview={() => setShowAiReview(true)}
                     onOpenAccount={() => setShowAccountModal(true)}
                     onOpenFeedback={() => setShowFeedbackModal(true)}
-                    onOpenNotifications={() => requestAnimationFrame(() => setAttentionBellOpen(true))}
+                    onOpenNotifications={() => {
+                      setAttentionBellOpen(false);
+                      setShowNotificationsModal(true);
+                    }}
                     onLaunchTripWizardWithPrompt={handleLaunchTripWizardFromHome}
                     onLaunchNewTrip={handleLaunchNewTripFromHome}
                   />

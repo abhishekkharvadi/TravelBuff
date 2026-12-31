@@ -37,7 +37,13 @@
   - When disconnected (`syncStatus === 'offline'` or `navigator.onLine === false`), these views must render graceful "Server Not Connected" fallback states with a 1-click shortcut to switch into **Trip Mode**.
 - **PWA Caching & Version Freshness**:
   - The Service Worker cache name must align with `APP_VERSION`.
-  - Express serves `sw.js` and `index.html` with `Cache-Control: no-cache, no-store, must-revalidate` so online clients always receive fresh UI bundles immediately upon app update.
+  - Express serves `sw.js`, `index.html`, and `precache-manifest.json` with `Cache-Control: no-cache, no-store, must-revalidate`, while serving `/fonts/*` and Vite hashed `/assets/*` with `Cache-Control: public, max-age=31536000, immutable` (and pre-compressed `.br`/`.gz` variants when available).
+  - Under the **Option 2A Instant Cache-First Shell**, the Service Worker serves cached `index.html` immediately (`< 5 ms`) and revalidates in the background, signaling `"Update ready · Reload"` whenever a new bundle is deployed.
+- **Startup & Loading Performance Guardrail (Strict)**:
+  - **NEVER introduce any feature, dependency, eager import, blocking network/API/DB call, external CDN/font/script request, or render-blocking asset that degrades or increases the initial loading time of the Home Page (`#/home`) or Trip Mode (`TripMode`) — whether online or offline.**
+  - All new non-critical features, heavy datasets, and secondary routes/modals must be lazy-loaded (`React.lazy()` / dynamic `import()`) and deferred past initial paint (`requestIdleCallback` / post-paint effects).
+  - Zero external third-party internet calls (fonts, scripts, stylesheets, CDN assets) are allowed on initial app startup.
+  - **Mandatory Rule Enforcement**: If a requested feature or change would unavoidably reduce or slow down Home Page or Trip Mode loading time, you **MUST STOP and inform the user** before implementing that it violates this Startup & Loading Performance Guardrail rule and therefore cannot be implemented unless the user explicitly updates or changes the rules in `GEMINI.md`.
 
 ## Testing & Verification
 - Test all API endpoints or UI changes after modifying code.

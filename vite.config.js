@@ -1,14 +1,17 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 /**
  * Emits `dist/precache-manifest.json` containing the exact hashed JS/CSS chunks
- * required for cold-start boot AND offline-first Trip Mode (excluding heavy
- * on-demand datasets like airports-data and atlas-geo).
+ * required for cold-start boot, instant HomePage launch, AND offline-first Trip Mode
+ * (excluding heavy on-demand datasets like airports-data and atlas-geo).
  */
-function tripModePrecachePlugin() {
+function appShellPrecachePlugin() {
   return {
-    name: 'travelbuff-tripmode-precache-manifest',
+    name: 'travelbuff-precache-manifest',
     apply: 'build',
     generateBundle(_options, bundle) {
       const assets = new Set();
@@ -19,6 +22,11 @@ function tripModePrecachePlugin() {
         visited.add(fileName);
         const item = bundle[fileName];
         if (!item) return;
+
+        // Never bloat cold-start precache with heavy on-demand geo/airport datasets
+        if (fileName.includes('atlas-geo-') || fileName.includes('airports-data-')) {
+          return;
+        }
 
         assets.add(`/${fileName}`);
 
@@ -41,13 +49,14 @@ function tripModePrecachePlugin() {
         const facade = String(item.facadeModuleId || '').replace(/\\/g, '/');
         if (
           item.isEntry ||
-          facade.endsWith('/src/components/TripMode.jsx')
+          facade.endsWith('/src/components/TripMode.jsx') ||
+          facade.endsWith('/src/components/HomePage.jsx')
         ) {
           collectChunkDeps(fileName);
         }
       }
 
-      // Also include root CSS bundles emitted in dist/assets
+      // Include root CSS bundles emitted in dist/assets
       for (const [fileName, item] of Object.entries(bundle)) {
         if (item.type === 'asset' && fileName.endsWith('.css')) {
           assets.add(`/${fileName}`);
@@ -68,8 +77,47 @@ function tripModePrecachePlugin() {
   };
 }
 
+/**
+ * Zero-dependency build-time Brotli (.br) and Gzip (.gz) sidecar compressor
+ * for static assets inside `dist/assets/` (>= 1 KB).
+ */
+function staticCompressionPlugin() {
+  return {
+    name: 'travelbuff-static-compression',
+    apply: 'build',
+    closeBundle() {
+      const assetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+      if (!fs.existsSync(assetsDir)) return;
+      const compressibleExts = new Set(['.js', '.css', '.svg', '.json']);
+      const entries = fs.readdirSync(assetsDir);
+
+      for (const name of entries) {
+        const ext = path.extname(name).toLowerCase();
+        if (!compressibleExts.has(ext)) continue;
+        const fullPath = path.join(assetsDir, name);
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile() || stat.size < 1024) continue;
+
+        const raw = fs.readFileSync(fullPath);
+        const br = zlib.brotliCompressSync(raw, {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 6
+          }
+        });
+        if (br.length < raw.length) {
+          fs.writeFileSync(`${fullPath}.br`, br);
+        }
+        const gz = zlib.gzipSync(raw, { level: 9 });
+        if (gz.length < raw.length) {
+          fs.writeFileSync(`${fullPath}.gz`, gz);
+        }
+      }
+    }
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tripModePrecachePlugin()],
+  plugins: [react(), appShellPrecachePlugin(), staticCompressionPlugin()],
   server: {
     port: 3000,
     host: true,

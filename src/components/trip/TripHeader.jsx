@@ -64,6 +64,7 @@ export default function TripHeader({
   onOpenMapWorkspace,
   onStartTripMode,
   onOpenShareModal,
+  hasActivePublicLink = false,
   onOpenLinkAlbum,
   onOpenPrintOptions,
   onExportTrip,
@@ -571,20 +572,42 @@ export default function TripHeader({
               </button>
             )}
 
-            <button
-              type="button"
-              className="trip-hero-btn mobile-icon-btn"
-              onClick={() => onOpenShareModal(currentTrip)}
-              aria-label={isTripOwner ? 'Share Trip' : 'Shared Info'}
-              title="Share Trip with Local Users or Manage Collaborators"
-            >
-              <Share2 size={15} style={{ color: '#67e8f9' }} aria-hidden="true" />
-              <span className="mobile-btn-label">
-                {isTripOwner
-                  ? `Share${Array.isArray(currentTrip.collaborators) && currentTrip.collaborators.length > 0 ? ` (${currentTrip.collaborators.length})` : ''}`
-                  : 'Shared Info'}
-              </span>
-            </button>
+            {(() => {
+              const collabCount = Array.isArray(currentTrip.collaborators) ? currentTrip.collaborators.length : 0;
+              const isActivelyShared = isTripOwner && (collabCount > 0 || hasActivePublicLink);
+              const shareLabel = !isTripOwner
+                ? 'Shared Info'
+                : isActivelyShared
+                  ? (collabCount > 0 ? `Shared (${collabCount})` : 'Shared')
+                  : 'Share';
+              const shareTitle = !isTripOwner
+                ? 'View sharing details for this trip'
+                : collabCount > 0 && hasActivePublicLink
+                  ? `Shared with ${collabCount} ${collabCount === 1 ? 'collaborator' : 'collaborators'} + active public link — click to manage or revoke`
+                  : hasActivePublicLink
+                    ? 'Active public read-only link — click to manage or revoke'
+                    : collabCount > 0
+                      ? `Shared with ${collabCount} ${collabCount === 1 ? 'collaborator' : 'collaborators'} — click to manage`
+                      : 'Share trip with local users or create a public read-only link';
+
+              return (
+                <button
+                  type="button"
+                  className={`trip-hero-btn mobile-icon-btn${isActivelyShared ? ' is-shared-active' : ''}`}
+                  onClick={() => onOpenShareModal(currentTrip)}
+                  aria-label={isTripOwner ? (isActivelyShared ? 'Manage Shared Trip' : 'Share Trip') : 'Shared Info'}
+                  title={shareTitle}
+                >
+                  <Share2
+                    size={15}
+                    style={{ color: isActivelyShared ? '#34d399' : '#67e8f9' }}
+                    aria-hidden="true"
+                  />
+                  {isActivelyShared && <span className="trip-hero-shared-dot" aria-hidden="true" />}
+                  <span className="mobile-btn-label">{shareLabel}</span>
+                </button>
+              );
+            })()}
 
             {/* Native Popover Overflow Menu Trigger */}
             <button

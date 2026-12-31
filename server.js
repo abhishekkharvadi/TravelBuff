@@ -49,6 +49,8 @@ import {
 import { computeAtlasSummary } from './utils/atlasService.js';
 import { getCountryByIso2 } from './utils/countryMatcher.js';
 import { getPointWeather, getTripDaysWeather } from './utils/weatherService.js';
+import { sanitizeTripPayloadForPublic } from './utils/publicTripSanitizer.js';
+import { fetchLiveFxRates } from './utils/fxService.js';
 import {
   TRAVEL_ONLY_REFUSAL_MESSAGE,
   buildTripDayWeatherRequests,
@@ -1089,9 +1091,11 @@ app.delete('/api/admin/users/:userId', authenticateAdminToken, async (req, res) 
       await db.run(`DELETE FROM expenses WHERE trip_id IN (${placeholders})`, tripIds);
       await db.run(`DELETE FROM trip_notes WHERE trip_id IN (${placeholders})`, tripIds);
       await db.run(`DELETE FROM trip_currency_rates WHERE trip_id IN (${placeholders})`, tripIds);
+      await db.run(`DELETE FROM trip_public_links WHERE trip_id IN (${placeholders})`, tripIds);
     }
 
     // 6. Delete user-owned tables & account
+    await db.run('DELETE FROM trip_public_links WHERE owner_user_id = ?', [userId]);
     await db.run('DELETE FROM locations WHERE user_id = ?', [userId]);
     await db.run('DELETE FROM collections WHERE user_id = ?', [userId]);
     await db.run('DELETE FROM trips WHERE user_id = ?', [userId]);
@@ -6738,6 +6742,7 @@ app.delete('/api/trips/:id', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'Only the trip owner can delete this trip.' });
     }
     const shares = await db.all('SELECT shared_with_user_id FROM trip_shares WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ?', [String(id), id]);
+    await db.run('DELETE FROM trip_public_links WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ?', [String(id), id]);
     await db.run('DELETE FROM trips WHERE id = ? AND user_id = ?', [id, req.user.id]);
     shares.forEach(s => { if (s.shared_with_user_id) notifyUserClients(s.shared_with_user_id); });
     res.json({ success: true });
@@ -6932,6 +6937,381 @@ app.delete('/api/trips/:id/shares/:shareUserId', authenticateToken, async (req, 
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// Public Read-Only Shareable Trip Links API (v8.3.0)
+// ==========================================
+const PUBLIC_TRIP_RATE_LIMIT_MAX = 60;
+const PUBLIC_TRIP_RATE_WINDOW_MS = 60 * 1000;
+const PUBLIC_VIEW_DEDUPE_MS = 5 * 60 * 1000;
+const publicTripRateMap = new Map();
+const publicTripViewDedupeMap = new Map();
+
+function checkPublicTripRateLimit(ip) {
+  const now = Date.now();
+  const key = String(ip || 'unknown');
+  const prev = (publicTripRateMap.get(key) || []).filter((ts) => now - ts < PUBLIC_TRIP_RATE_WINDOW_MS);
+  if (prev.length >= PUBLIC_TRIP_RATE_LIMIT_MAX) {
+    publicTripRateMap.set(key, prev);
+    return false;
+  }
+  prev.push(now);
+  publicTripRateMap.set(key, prev);
+  if (publicTripRateMap.size > 2000) {
+    for (const [k, list] of publicTripRateMap.entries()) {
+      if (!list.length || now - list[list.length - 1] >= PUBLIC_TRIP_RATE_WINDOW_MS) {
+        publicTripRateMap.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
+function shouldCountPublicTripView(ip, token) {
+  const now = Date.now();
+  const key = `${String(ip || 'unknown')}:${token}`;
+  const last = publicTripViewDedupeMap.get(key) || 0;
+  if (now - last < PUBLIC_VIEW_DEDUPE_MS) return false;
+  publicTripViewDedupeMap.set(key, now);
+  if (publicTripViewDedupeMap.size > 5000) {
+    for (const [k, ts] of publicTripViewDedupeMap.entries()) {
+      if (now - ts >= PUBLIC_VIEW_DEDUPE_MS) publicTripViewDedupeMap.delete(k);
+    }
+  }
+  return true;
+}
+
+function resolvePublicLinkExpiryIso(expiresInDays, explicitExpiresAt) {
+  if (explicitExpiresAt === null || expiresInDays === null || expiresInDays === '' || expiresInDays === 'never') {
+    return null;
+  }
+  if (expiresInDays !== undefined) {
+    const days = Number(expiresInDays);
+    if (Number.isFinite(days) && days > 0 && days <= 3650) {
+      return new Date(Date.now() + days * 86400000).toISOString();
+    }
+    return null;
+  }
+  if (typeof explicitExpiresAt === 'string' && explicitExpiresAt.trim()) {
+    const parsed = new Date(explicitExpiresAt.trim());
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  return null;
+}
+
+function formatPublicLinkMeta(row) {
+  if (!row) return { active: false };
+  const isExpired = Boolean(row.expires_at && new Date(row.expires_at).getTime() <= Date.now());
+  return {
+    active: !row.revoked_at && !isExpired,
+    expired: isExpired,
+    id: row.id,
+    trip_id: row.trip_id,
+    share_token: row.share_token,
+    include_notes: Boolean(Number(row.include_notes)),
+    include_reservations: Boolean(Number(row.include_reservations)),
+    include_weather: row.include_weather === undefined || row.include_weather === null ? true : Boolean(Number(row.include_weather)),
+    expires_at: row.expires_at || null,
+    revoked_at: row.revoked_at || null,
+    view_count: Number(row.view_count) || 0,
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null
+  };
+}
+
+app.get('/api/trips/:tripId/public-link', authenticateToken, async (req, res) => {
+  try {
+    const access = await getTripAccess(req.params.tripId, req.user.id);
+    if (!access.isOwner) {
+      return res.status(403).json({ error: 'Only the trip owner can manage public links.' });
+    }
+    const row = await db.get(
+      `SELECT * FROM trip_public_links
+       WHERE (CAST(trip_id AS TEXT) = ? OR trip_id = ?) AND owner_user_id = ? AND revoked_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [String(req.params.tripId), req.params.tripId, req.user.id]
+    );
+    return res.json(formatPublicLinkMeta(row));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/trips/:tripId/public-link', authenticateToken, async (req, res) => {
+  try {
+    const access = await getTripAccess(req.params.tripId, req.user.id);
+    if (!access.isOwner || !access.trip) {
+      return res.status(403).json({ error: 'Only the trip owner can create a public link.' });
+    }
+    const includeNotes = req.body?.include_notes ? 1 : 0;
+    const includeReservations = req.body?.include_reservations ? 1 : 0;
+    const includeWeather = req.body?.include_weather === false || req.body?.include_weather === 0 ? 0 : 1;
+    const expiresAt = resolvePublicLinkExpiryIso(req.body?.expiresInDays, req.body?.expires_at);
+    const nowIso = new Date().toISOString();
+
+    // Revoke any previous active link for this trip so only one active link exists at a time
+    await db.run(
+      `UPDATE trip_public_links SET revoked_at = ?, updated_at = ?
+       WHERE (CAST(trip_id AS TEXT) = ? OR trip_id = ?) AND owner_user_id = ? AND revoked_at IS NULL`,
+      [nowIso, nowIso, String(req.params.tripId), req.params.tripId, req.user.id]
+    );
+
+    const id = randomUUID();
+    const shareToken = crypto.randomBytes(24).toString('base64url');
+    await db.run(
+      `INSERT INTO trip_public_links
+       (id, trip_id, owner_user_id, share_token, include_notes, include_reservations, include_weather, expires_at, revoked_at, view_count, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+      [id, String(access.trip.id), req.user.id, shareToken, includeNotes, includeReservations, includeWeather, expiresAt, nowIso, nowIso]
+    );
+
+    const created = await db.get('SELECT * FROM trip_public_links WHERE id = ?', [id]);
+    return res.status(201).json(formatPublicLinkMeta(created));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/trips/:tripId/public-link', authenticateToken, async (req, res) => {
+  try {
+    const access = await getTripAccess(req.params.tripId, req.user.id);
+    if (!access.isOwner) {
+      return res.status(403).json({ error: 'Only the trip owner can update this public link.' });
+    }
+    const existing = await db.get(
+      `SELECT * FROM trip_public_links
+       WHERE (CAST(trip_id AS TEXT) = ? OR trip_id = ?) AND owner_user_id = ? AND revoked_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [String(req.params.tripId), req.params.tripId, req.user.id]
+    );
+    if (!existing) {
+      return res.status(404).json({ error: 'No active public link found for this trip.' });
+    }
+
+    const nextIncludeNotes =
+      req.body?.include_notes !== undefined ? (req.body.include_notes ? 1 : 0) : existing.include_notes;
+    const nextIncludeReservations =
+      req.body?.include_reservations !== undefined ? (req.body.include_reservations ? 1 : 0) : existing.include_reservations;
+    const nextIncludeWeather =
+      req.body?.include_weather !== undefined ? (req.body.include_weather ? 1 : 0) : existing.include_weather;
+    const nextExpiresAt =
+      req.body?.expiresInDays !== undefined || req.body?.expires_at !== undefined
+        ? resolvePublicLinkExpiryIso(req.body?.expiresInDays, req.body?.expires_at)
+        : existing.expires_at;
+    const nextToken = req.body?.regenerate
+      ? crypto.randomBytes(24).toString('base64url')
+      : existing.share_token;
+    const nowIso = new Date().toISOString();
+
+    await db.run(
+      `UPDATE trip_public_links
+       SET share_token = ?, include_notes = ?, include_reservations = ?, include_weather = ?, expires_at = ?, revoked_at = NULL, updated_at = ?
+       WHERE id = ?`,
+      [nextToken, nextIncludeNotes, nextIncludeReservations, nextIncludeWeather, nextExpiresAt, nowIso, existing.id]
+    );
+
+    const updated = await db.get('SELECT * FROM trip_public_links WHERE id = ?', [existing.id]);
+    return res.json(formatPublicLinkMeta(updated));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/trips/:tripId/public-link', authenticateToken, async (req, res) => {
+  try {
+    const access = await getTripAccess(req.params.tripId, req.user.id);
+    if (!access.isOwner) {
+      return res.status(403).json({ error: 'Only the trip owner can revoke this public link.' });
+    }
+    const nowIso = new Date().toISOString();
+    await db.run(
+      `UPDATE trip_public_links SET revoked_at = ?, updated_at = ?
+       WHERE (CAST(trip_id AS TEXT) = ? OR trip_id = ?) AND owner_user_id = ? AND revoked_at IS NULL`,
+      [nowIso, nowIso, String(req.params.tripId), req.params.tripId, req.user.id]
+    );
+    return res.json({ success: true, active: false });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/public/trips/:token', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+  if (!checkPublicTripRateLimit(clientIp)) {
+    return res.status(429).json({ error: 'Too many requests. Please try again in a minute.' });
+  }
+
+  const rawToken = String(req.params.token || '').trim();
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(rawToken)) {
+    return res.status(404).json({ error: 'Shared trip link is unavailable or has expired.' });
+  }
+
+  try {
+    const link = await db.get(
+      'SELECT * FROM trip_public_links WHERE share_token = ? AND revoked_at IS NULL LIMIT 1',
+      [rawToken]
+    );
+    if (!link) {
+      return res.status(404).json({ error: 'Shared trip link is unavailable or has expired.' });
+    }
+    if (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()) {
+      return res.status(404).json({ error: 'Shared trip link is unavailable or has expired.' });
+    }
+
+    const trip = await db.get(
+      'SELECT id, name, start_date, end_date, length, notes FROM trips WHERE CAST(id AS TEXT) = ? OR id = ? LIMIT 1',
+      [String(link.trip_id), link.trip_id]
+    );
+    if (!trip) {
+      return res.status(404).json({ error: 'Shared trip link is unavailable or has expired.' });
+    }
+
+    if (shouldCountPublicTripView(clientIp, rawToken)) {
+      await db.run(
+        'UPDATE trip_public_links SET view_count = COALESCE(view_count, 0) + 1 WHERE id = ?',
+        [link.id]
+      ).catch(() => {});
+    }
+
+    const strTripId = String(trip.id);
+    const itineraryItems = await db.all(
+      `SELECT id, trip_id, date, place_id, location_id, notes, sequence_order, distance_from_prev, duration_from_prev, custom_name, custom_category, custom_lat, custom_lng
+       FROM itinerary_items
+       WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ?
+       ORDER BY date ASC, sequence_order ASC`,
+      [strTripId, trip.id]
+    );
+
+    // Collect only location_ids & place_ids referenced by this trip (never query unrelated owner rows or user_addresses)
+    const locIdSet = new Set();
+    const placeIdSet = new Set();
+    let parsedTripNotes = {};
+    try {
+      parsedTripNotes = typeof trip.notes === 'string' && trip.notes ? JSON.parse(trip.notes) : (trip.notes || {});
+    } catch (_) {}
+
+    if (Array.isArray(parsedTripNotes.locationIds)) {
+      parsedTripNotes.locationIds.forEach((lid) => { if (lid) locIdSet.add(String(lid)); });
+    }
+    if (parsedTripNotes.dayLocations && typeof parsedTripNotes.dayLocations === 'object') {
+      Object.values(parsedTripNotes.dayLocations).forEach((val) => {
+        if (Array.isArray(val)) val.forEach((lid) => { if (lid) locIdSet.add(String(lid)); });
+        else if (val) locIdSet.add(String(val));
+      });
+    }
+    if (parsedTripNotes.hotels && typeof parsedTripNotes.hotels === 'object') {
+      Object.values(parsedTripNotes.hotels).forEach((pid) => {
+        if (pid && !String(pid).startsWith('home_')) placeIdSet.add(String(pid));
+      });
+    }
+    for (const it of itineraryItems) {
+      if (it.location_id) locIdSet.add(String(it.location_id));
+      if (it.place_id && !String(it.place_id).startsWith('home_')) placeIdSet.add(String(it.place_id));
+    }
+
+    const placeIds = Array.from(placeIdSet);
+    let places = [];
+    if (placeIds.length > 0) {
+      const ph = placeIds.map(() => '?').join(',');
+      places = await db.all(
+        `SELECT id, location_id, name, category, address, latitude, longitude, notes, local_file_data
+         FROM places WHERE CAST(id AS TEXT) IN (${ph})`,
+        placeIds
+      );
+      places.forEach((p) => { if (p.location_id) locIdSet.add(String(p.location_id)); });
+    }
+
+    const locIds = Array.from(locIdSet);
+    let locations = [];
+    if (locIds.length > 0) {
+      const lh = locIds.map(() => '?').join(',');
+      locations = await db.all(
+        `SELECT id, name, state, country, latitude, longitude, local_file_data
+         FROM locations WHERE CAST(id AS TEXT) IN (${lh})`,
+        locIds
+      );
+    }
+
+    const entityIds = [...locIds, ...placeIds];
+    let photos = [];
+    if (entityIds.length > 0) {
+      const eh = entityIds.map(() => '?').join(',');
+      photos = await db.all(
+        `SELECT id, entity_id, file_path, is_featured FROM entity_photos WHERE CAST(entity_id AS TEXT) IN (${eh})`,
+        entityIds
+      );
+    }
+
+    // Conditionally fetch ONLY opted-in tables (never query expenses, gps_logs, user_addresses, people, users)
+    const reservations = Number(link.include_reservations) === 1
+      ? await db.all(
+          'SELECT id, type, title, details FROM reservations WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ? ORDER BY created_at ASC',
+          [strTripId, trip.id]
+        )
+      : [];
+
+    const tripNotes = Number(link.include_notes) === 1
+      ? await db.all(
+          'SELECT id, title, content, category, note_date FROM trip_notes WHERE CAST(trip_id AS TEXT) = ? OR trip_id = ? ORDER BY created_at ASC',
+          [strTripId, trip.id]
+        )
+      : [];
+
+    // Optional Open-Meteo weather (non-blocking, graceful fallback)
+    let weatherByDate = {};
+    if (Number(link.include_weather ?? 1) === 1 && trip.start_date) {
+      try {
+        const { requests: dayRequests } = await buildTripDayWeatherRequests({
+          db,
+          tripId: trip.id,
+          userId: link.owner_user_id
+        });
+        if (Array.isArray(dayRequests) && dayRequests.length > 0) {
+          weatherByDate = await getTripDaysWeather(dayRequests);
+        }
+      } catch (_) {
+        weatherByDate = {};
+      }
+    }
+
+    const payload = sanitizeTripPayloadForPublic({
+      trip,
+      link,
+      itineraryItems,
+      locations,
+      places,
+      photos,
+      reservations,
+      tripNotes,
+      weatherByDate
+    });
+
+    return res.json(payload);
+  } catch (err) {
+    console.error('[Public Trip Link Error]', err);
+    return res.status(500).json({ error: 'Unable to load shared trip right now.' });
+  }
+});
+
+// ==========================================
+// Live Currency Exchange Rates Proxy (v8.3.0 — Zero API Key)
+// ==========================================
+app.get('/api/fx/rates', authenticateToken, async (req, res) => {
+  try {
+    let base = req.query.base ? String(req.query.base).trim().toUpperCase() : '';
+    if (!base) {
+      const cfg = await db.get('SELECT base_currency FROM user_configs WHERE user_id = ?', [req.user.id]);
+      base = (cfg?.base_currency || 'USD').toUpperCase();
+    }
+    const symbols = req.query.symbols ? String(req.query.symbols) : null;
+    const result = await fetchLiveFxRates({ base, symbols });
+    return res.json(result);
+  } catch (err) {
+    const status = err?.statusCode || 503;
+    return res.status(status).json({ error: err.message || 'Unable to fetch live exchange rates.' });
   }
 });
 
@@ -8929,7 +9309,8 @@ app.get('/api/backup/export', authenticateToken, async (req, res) => {
       'trip_notes',
       'reservations',
       'itinerary_items',
-      'expenses'
+      'expenses',
+      'trip_public_links'
     ];
 
     for (const table of tripDependentTables) {
@@ -9088,6 +9469,7 @@ app.post('/api/backup/restore/metadata', async (req, res) => {
     'reservations',
     'itinerary_items',
     'expenses',
+    'trip_public_links',
     'gps_logs',
     'ai_imports',
     'saved_markdowns',
@@ -9101,9 +9483,18 @@ app.post('/api/backup/restore/metadata', async (req, res) => {
 
     for (const row of rows) {
       try {
-        // Explicitly assign user_id to currentUserId for user-owned records
+        // Explicitly assign user_id / owner_user_id to currentUserId for user-owned records
         if (currentUserId && row.user_id !== undefined) {
           row.user_id = currentUserId;
+        }
+        if (currentUserId && table === 'trip_public_links' && row.owner_user_id !== undefined) {
+          row.owner_user_id = currentUserId;
+        }
+        if (table === 'trip_public_links' && row.share_token) {
+          const tokenExists = await db.get('SELECT 1 FROM trip_public_links WHERE share_token = ?', [row.share_token]);
+          if (tokenExists) {
+            row.share_token = crypto.randomBytes(24).toString('base64url');
+          }
         }
 
         const pkCol = (table === 'user_configs') ? 'user_id' : 'id';
@@ -9368,6 +9759,7 @@ app.post('/api/backup/restore', async (req, res) => {
     'reservations',
     'itinerary_items',
     'expenses',
+    'trip_public_links',
     'gps_logs',
     'ai_imports',
     'saved_markdowns',
@@ -9383,6 +9775,15 @@ app.post('/api/backup/restore', async (req, res) => {
         try {
           if (currentUserId && row.user_id !== undefined) {
             row.user_id = currentUserId;
+          }
+          if (currentUserId && table === 'trip_public_links' && row.owner_user_id !== undefined) {
+            row.owner_user_id = currentUserId;
+          }
+          if (table === 'trip_public_links' && row.share_token) {
+            const tokenExists = await db.get('SELECT 1 FROM trip_public_links WHERE share_token = ?', [row.share_token]);
+            if (tokenExists) {
+              row.share_token = crypto.randomBytes(24).toString('base64url');
+            }
           }
 
           const pkCol = (table === 'user_configs') ? 'user_id' : 'id';
@@ -9555,7 +9956,46 @@ app.post('/api/backup/restore', async (req, res) => {
 // ==========================================
 // Static Assets & SPA Fallback Route
 // ==========================================
-app.use(express.static(join(__dirname, 'dist'), {
+const PRECOMPRESSED_MIME_MAP = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.json': 'application/json; charset=utf-8'
+};
+const DIST_DIR = join(__dirname, 'dist');
+
+// Serve build-time pre-compressed Brotli (.br) / Gzip (.gz) sidecars for hashed /assets/*
+app.use('/assets', (req, res, next) => {
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.includes('..')) {
+    return next();
+  }
+  const ext = extname(req.path).toLowerCase();
+  const mime = PRECOMPRESSED_MIME_MAP[ext];
+  if (!mime) return next();
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  const baseFile = join(DIST_DIR, 'assets', req.path.replace(/^\/+/, ''));
+  const candidates = [];
+  if (acceptEncoding.includes('br')) {
+    candidates.push({ file: `${baseFile}.br`, encoding: 'br' });
+  }
+  if (acceptEncoding.includes('gzip')) {
+    candidates.push({ file: `${baseFile}.gz`, encoding: 'gzip' });
+  }
+
+  for (const cand of candidates) {
+    if (fs.existsSync(cand.file)) {
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Encoding', cand.encoding);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      return res.sendFile(cand.file);
+    }
+  }
+  return next();
+});
+
+app.use(express.static(DIST_DIR, {
   setHeaders: (res, filePath) => {
     if (
       filePath.endsWith('sw.js') ||
@@ -9563,14 +10003,25 @@ app.use(express.static(join(__dirname, 'dist'), {
       filePath.endsWith('precache-manifest.json')
     ) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (
+      filePath.includes(`${path.sep}fonts${path.sep}`) ||
+      filePath.includes(`${path.sep}assets${path.sep}`)
+    ) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     }
   }
 }));
 app.get('*', (req, res, next) => {
   // If request begins with /api, let express route handler handle it
   if (req.path.startsWith('/api')) return next();
-  // If request is for an asset or static file extension, return 404 Not Found instead of index.html
-  if (req.path.startsWith('/assets') || /\.(js|css|png|jpg|jpeg|gif|svg|ico|json|woff|woff2|ttf|eot)$/i.test(req.path)) {
+  // If request is for an asset, Vite dev module, or static file extension, return 404 Not Found instead of index.html
+  if (
+    req.path.startsWith('/assets') ||
+    req.path.startsWith('/src/') ||
+    req.path.startsWith('/@vite') ||
+    req.path.startsWith('/@react-refresh') ||
+    /\.(js|jsx|mjs|cjs|ts|tsx|css|png|jpg|jpeg|gif|svg|ico|json|woff|woff2|ttf|eot)$/i.test(req.path)
+  ) {
     return res.status(404).send('Asset not found');
   }
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');

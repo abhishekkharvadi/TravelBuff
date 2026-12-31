@@ -3,11 +3,16 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, queueSyncAction, generateUUID } from '../clientDb.js';
 import { loadGoogleMaps } from '../utils/googleMapsLoader.js';
 import { 
-  Calendar, Check, Plus, DollarSign, Image as ImageIcon, 
+  AlertCircle, Calendar, Check, Plus, DollarSign, Image as ImageIcon, 
   MapPin, RefreshCw, Sparkles, Navigation, X, ShieldAlert,
   Utensils, FileText, Star, Compass, Coffee, Trash2, Edit, Download,
   ChevronDown, Ticket, Wallet
 } from 'lucide-react';
+import {
+  evaluateFxRefreshEligibility,
+  formatFxFetchedTimestamp
+} from '../utils/fxEligibility.js';
+import { validateTripNoteInput } from '../utils/noteValidation.js';
 import ExpandableNotes from './common/ExpandableNotes.jsx';
 import ChecklistRenderer, { ChecklistTemplatePicker } from './common/ChecklistRenderer.jsx';
 import { hasChecklistItems, sortNotesChecklistsFirst } from '../utils/checklistUtils.js';
@@ -143,6 +148,25 @@ export default function TripMode({ token, userId = null }) {
   const [expIsSplit, setExpIsSplit] = useState(false);
   const [expPaidBy, setExpPaidBy] = useState('self');
   const [expForMember, setExpForMember] = useState(null);
+  const [confirmDeleteExpenseId, setConfirmDeleteExpenseId] = useState(null);
+
+  // Live FX refresh & network status in Trip Mode (v8.3.0 — C3)
+  const [tmFxLoading, setTmFxLoading] = useState(false);
+  const [tmFxStatusMsg, setTmFxStatusMsg] = useState('');
+  const [isBrowserOnline, setIsBrowserOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsBrowserOnline(true);
+    const onOffline = () => setIsBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     const fetchSettingsCurrency = async () => {
@@ -180,12 +204,22 @@ export default function TripMode({ token, userId = null }) {
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
   const [noteDate, setNoteDate] = useState('');
+  const [noteFieldErrors, setNoteFieldErrors] = useState({});
+  const [noteFormError, setNoteFormError] = useState('');
+  const [isSavingTripNote, setIsSavingTripNote] = useState(false);
+  const addNoteTitleRef = useRef(null);
+  const addNoteContentRef = useRef(null);
   const [noteCategoryFilter, setNoteCategoryFilter] = useState('All');
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [editNoteTitle, setEditNoteTitle] = useState('');
   const [editNoteCategory, setEditNoteCategory] = useState('General');
   const [editNoteContent, setEditNoteContent] = useState('');
   const [editNoteDate, setEditNoteDate] = useState('');
+  const [editNoteFieldErrors, setEditNoteFieldErrors] = useState({});
+  const [editNoteFormError, setEditNoteFormError] = useState('');
+  const [isSavingEditNote, setIsSavingEditNote] = useState(false);
+  const editNoteTitleRef = useRef(null);
+  const editNoteContentRef = useRef(null);
   const [todayNotesExpanded, setTodayNotesExpanded] = useState(true);
 
   // 3-Pill Sub-Navigation State (v8.1.0)
@@ -496,7 +530,7 @@ export default function TripMode({ token, userId = null }) {
     const newExpense = {
       id: generateUUID(),
       trip_id: activeTrip.id,
-      date: currentDayStr,
+      date: displayDayStr || currentDayStr,
       amount: parseFloat(expAmount),
       currency: expCurrency,
       category: expCategory,
@@ -505,7 +539,8 @@ export default function TripMode({ token, userId = null }) {
       is_planned: 0, // Actual
       is_split: expIsSplit ? 1 : 0,
       paid_by: expPaidBy || 'self',
-      for_member: expIsSplit ? null : (expForMember && String(expForMember) !== String(expPaidBy || 'self') ? String(expForMember) : null)
+      for_member: expIsSplit ? null : (expForMember && String(expForMember) !== String(expPaidBy || 'self') ? String(expForMember) : null),
+      created_at: new Date().toISOString()
     };
 
     await queueSyncAction('expenses', 'insert', newExpense);
@@ -518,30 +553,153 @@ export default function TripMode({ token, userId = null }) {
     setExpPaidBy('self');
     setExpForMember(null);
     setShowExpenseModal(false);
+    showToast('Expense logged');
+  };
+
+  const handleDeleteTripModeExpense = async (expenseId) => {
+    if (isReadOnlyTrip || !expenseId) return;
+    await queueSyncAction('expenses', 'delete', { id: expenseId });
+    setConfirmDeleteExpenseId(null);
+    showToast('Expense removed');
+  };
+
+  const handleRefreshTripModeFxRates = async (tripObj, baseCur, coveredSymbols) => {
+    if (!tripObj || isReadOnlyTrip || !Array.isArray(coveredSymbols) || coveredSymbols.length === 0) return;
+    if (!isBrowserOnline) {
+      setTmFxStatusMsg('Offline — connect to internet to refresh rates.');
+      return;
+    }
+
+    setTmFxLoading(true);
+    setTmFxStatusMsg('');
+    try {
+      const qs = new URLSearchParams({
+        base: baseCur,
+        symbols: coveredSymbols.join(',')
+      });
+      const res = await fetch(`/api/fx/rates?${qs.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      const data = await res.json().catch(() => ({}));
+      const rateMap = data?.ratesToBase || data?.rates;
+      if (!res.ok || !rateMap || typeof rateMap !== 'object') {
+        throw new Error(data?.error || 'Live exchange rate service is temporarily unavailable.');
+      }
+
+      const fetchedAt = data.fetchedAt || new Date().toISOString();
+      const sourceLabel = data.source || 'Live FX';
+      const tripRates = rates.filter((r) => String(r.trip_id) === String(tripObj.id));
+      const existingNotes = safeParseNotes(tripObj.notes);
+      const prevFxMeta = existingNotes.fxMeta && typeof existingNotes.fxMeta === 'object' ? existingNotes.fxMeta : {};
+      const nextByCur = {
+        ...(prevFxMeta.byCurrency && typeof prevFxMeta.byCurrency === 'object' ? prevFxMeta.byCurrency : {})
+      };
+
+      let updatedCount = 0;
+      for (const [curCode, rateVal] of Object.entries(rateMap)) {
+        const normCur = String(curCode || '').trim().toUpperCase();
+        const parsedRate = Number(rateVal);
+        if (!normCur || !Number.isFinite(parsedRate) || parsedRate <= 0) continue;
+
+        const existingRow = tripRates.find((r) => String(r.currency || '').toUpperCase() === normCur);
+        if (existingRow) {
+          await queueSyncAction('trip_currency_rates', 'update', {
+            ...existingRow,
+            currency: normCur,
+            rate: parsedRate
+          });
+        } else {
+          await queueSyncAction('trip_currency_rates', 'insert', {
+            id: generateUUID(),
+            trip_id: tripObj.id,
+            currency: normCur,
+            rate: parsedRate
+          });
+        }
+        nextByCur[normCur] = {
+          rate: parsedRate,
+          fetchedAt,
+          rateDate: data.dateByCurrency?.[normCur] || data.date || null,
+          source: data.sourceByCurrency?.[normCur] || sourceLabel,
+          isManual: false
+        };
+        updatedCount += 1;
+      }
+
+      if (updatedCount > 0) {
+        const updatedTrip = {
+          ...tripObj,
+          notes: JSON.stringify({
+            ...existingNotes,
+            fxMeta: {
+              ...prevFxMeta,
+              baseCurrency: data.base || baseCur,
+              lastFetchedAt: fetchedAt,
+              rateDate: data.date || null,
+              source: sourceLabel,
+              byCurrency: nextByCur
+            }
+          })
+        };
+        await queueSyncAction('trips', 'update', updatedTrip);
+        setActiveTrip(updatedTrip);
+        const formattedStamp = formatFxFetchedTimestamp(fetchedAt);
+        setTmFxStatusMsg(`Updated ${updatedCount} ${updatedCount === 1 ? 'rate' : 'rates'} · ${formattedStamp}`);
+        showToast('Exchange rates updated');
+      }
+    } catch (err) {
+      setTmFxStatusMsg(err?.message || 'Unable to refresh live rates right now.');
+    } finally {
+      setTmFxLoading(false);
+    }
   };
 
   const handleAddTripNote = async (e) => {
     e.preventDefault();
-    if (!noteContent.trim() || !activeTrip) return;
+    const validation = validateTripNoteInput({
+      title: noteTitle,
+      content: noteContent,
+      hasTrip: Boolean(activeTrip),
+      isReadOnly: isReadOnlyTrip
+    });
+    if (!validation.valid) {
+      setNoteFieldErrors(validation.fieldErrors || {});
+      setNoteFormError(validation.formError || '');
+      if (validation.fieldErrors?.title) {
+        addNoteTitleRef.current?.focus();
+      } else if (validation.fieldErrors?.content) {
+        addNoteContentRef.current?.focus();
+      }
+      return;
+    }
 
-    const newNote = {
-      id: generateUUID(),
-      trip_id: activeTrip.id,
-      title: noteTitle.trim() || 'Trip Note',
-      content: noteContent.trim(),
-      category: noteCategory,
-      note_date: noteDate ? String(noteDate).trim() : null,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
+    setNoteFieldErrors({});
+    setNoteFormError('');
+    setIsSavingTripNote(true);
+    try {
+      const newNote = {
+        id: generateUUID(),
+        trip_id: activeTrip.id,
+        title: validation.normalizedTitle,
+        content: validation.normalizedContent,
+        category: noteCategory,
+        note_date: noteDate ? String(noteDate).trim() : null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
 
-    await queueSyncAction('trip_notes', 'insert', newNote);
-    setNoteTitle('');
-    setNoteContent('');
-    setNoteCategory('General');
-    setNoteDate('');
-    setShowTripNoteModal(false);
-    showToast('Trip note saved');
+      await queueSyncAction('trip_notes', 'insert', newNote);
+      setNoteTitle('');
+      setNoteContent('');
+      setNoteCategory('General');
+      setNoteDate('');
+      setShowTripNoteModal(false);
+      showToast('Trip note saved');
+    } catch (err) {
+      setNoteFormError(err?.message || 'Unable to save this trip note right now. Please try again.');
+    } finally {
+      setIsSavingTripNote(false);
+    }
   };
 
   const handleDeleteTripNote = async (id) => {
@@ -549,6 +707,8 @@ export default function TripMode({ token, userId = null }) {
     await queueSyncAction('trip_notes', 'delete', { id });
     if (editingNoteId === id) {
       setEditingNoteId(null);
+      setEditNoteFieldErrors({});
+      setEditNoteFormError('');
     }
     showToast('Trip note removed');
   };
@@ -560,21 +720,48 @@ export default function TripMode({ token, userId = null }) {
     setEditNoteCategory(note.category || 'General');
     setEditNoteContent(note.content || '');
     setEditNoteDate(note.note_date || '');
+    setEditNoteFieldErrors({});
+    setEditNoteFormError('');
   };
 
   const handleSaveEditTripNote = async (note) => {
-    if (isReadOnlyTrip || !editNoteContent.trim()) return;
-    const updatedNote = {
-      ...note,
-      title: editNoteTitle.trim() || 'Trip Note',
-      category: editNoteCategory || 'General',
-      content: editNoteContent.trim(),
-      note_date: editNoteDate ? String(editNoteDate).trim() : null,
-      updated_at: new Date().toISOString()
-    };
-    await queueSyncAction('trip_notes', 'update', updatedNote);
-    setEditingNoteId(null);
-    showToast('Trip note updated');
+    const validation = validateTripNoteInput({
+      title: editNoteTitle,
+      content: editNoteContent,
+      hasTrip: Boolean(activeTrip || currentTrip),
+      isReadOnly: isReadOnlyTrip
+    });
+    if (!validation.valid) {
+      setEditNoteFieldErrors(validation.fieldErrors || {});
+      setEditNoteFormError(validation.formError || '');
+      if (validation.fieldErrors?.title) {
+        editNoteTitleRef.current?.focus();
+      } else if (validation.fieldErrors?.content) {
+        editNoteContentRef.current?.focus();
+      }
+      return;
+    }
+
+    setEditNoteFieldErrors({});
+    setEditNoteFormError('');
+    setIsSavingEditNote(true);
+    try {
+      const updatedNote = {
+        ...note,
+        title: validation.normalizedTitle,
+        category: editNoteCategory || 'General',
+        content: validation.normalizedContent,
+        note_date: editNoteDate ? String(editNoteDate).trim() : null,
+        updated_at: new Date().toISOString()
+      };
+      await queueSyncAction('trip_notes', 'update', updatedNote);
+      setEditingNoteId(null);
+      showToast('Trip note updated');
+    } catch (err) {
+      setEditNoteFormError(err?.message || 'Unable to update this trip note right now. Please try again.');
+    } finally {
+      setIsSavingEditNote(false);
+    }
   };
 
   const handleQuickCreateChecklist = async ({ title, content, category = 'Packing' }) => {
@@ -2774,10 +2961,53 @@ export default function TripMode({ token, userId = null }) {
               {/* Budget Progress & Group Split */}
               {(() => {
                 const tripExps = expenses.filter(e => String(e.trip_id) === String(currentTrip.id));
+                const tripRates = rates.filter(r => String(r.trip_id) === String(currentTrip.id));
                 const baseCur = expenseSplitSummary.baseCur;
                 const mySpent = expenseSplitSummary.myTotalTripSpend;
                 const groupTotal = expenseSplitSummary.totalAllExpenses;
                 const showSplitDetails = tripSplitConfig.isSplitConfigured || expenseSplitSummary.totalSplitExpenses > 0 || Math.abs(groupTotal - mySpent) > 0.01;
+
+                const tmFxEligibility = evaluateFxRefreshEligibility({
+                  trip: currentTrip,
+                  baseCurrency: baseCur,
+                  savedCurrencies: tripRates.map((r) => r.currency),
+                  expenseCurrencies: tripExps.map((e) => e.currency),
+                  isReadOnlyTrip
+                });
+
+                // C5: Active Day's Transactions (100% offline-first from Dexie)
+                const activeDayNumLabel = activeDayObj ? `Day ${activeDayObj.dayNumber}` : '';
+                const dayExpenses = tripExps
+                  .map((exp, originalIndex) => ({ exp, originalIndex }))
+                  .filter(({ exp }) => {
+                    if (!displayDayStr) return false;
+                    const expDateStr = String(exp.date || '').trim();
+                    if (expDateStr === displayDayStr) return true;
+                    if (activeDayObj?.label && expDateStr === activeDayObj.label) return true;
+                    if (activeDayNumLabel && expDateStr === activeDayNumLabel) return true;
+                    return false;
+                  })
+                  .sort((a, b) => {
+                    const ta = a.exp.created_at ? Date.parse(a.exp.created_at) : 0;
+                    const tb = b.exp.created_at ? Date.parse(b.exp.created_at) : 0;
+                    if (ta !== tb) return tb - ta;
+                    return b.originalIndex - a.originalIndex;
+                  })
+                  .map(({ exp }) => {
+                    const origAmt = parseFloat(exp.amount) || 0;
+                    const cur = exp.currency || baseCur;
+                    let rateVal = 1;
+                    if (cur !== baseCur) {
+                      const rateRow = tripRates.find((r) => String(r.currency || '').toUpperCase() === String(cur).toUpperCase());
+                      if (rateRow && Number(rateRow.rate) > 0) {
+                        rateVal = Number(rateRow.rate);
+                      }
+                    }
+                    const convertedBase = origAmt * rateVal;
+                    return { exp, origAmt, cur, convertedBase, isForeign: cur !== baseCur };
+                  });
+
+                const daySubtotalBase = dayExpenses.reduce((sum, item) => sum + item.convertedBase, 0);
 
                 let plannedBudget = 0;
                 if (currentTrip.notes) {
@@ -2841,6 +3071,180 @@ export default function TripMode({ token, userId = null }) {
                         )}
                       </div>
                     </div>
+
+                    {/* C5: Active Day's Transactions (100% Offline-First, prevents duplicates) */}
+                    <div className="tb-tm-panel-card tb-tm-txn-card">
+                      <div className="tb-tm-txn-head">
+                        <div className="tb-tm-txn-title-group">
+                          <h3 style={{ margin: 0, fontSize: '0.94rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                            <DollarSign size={15} style={{ color: 'var(--accent-secondary)' }} aria-hidden="true" />
+                            <span>Day&apos;s Transactions</span>
+                          </h3>
+                          <span className="tb-tm-txn-subtotal">
+                            {dayExpenses.length} {dayExpenses.length === 1 ? 'item' : 'items'}
+                            {dayExpenses.length > 0 ? ` · ${daySubtotalBase.toFixed(2)} ${baseCur}` : ''}
+                          </span>
+                        </div>
+
+                        {itineraryDays.length > 1 && (
+                          <select
+                            className="form-control tb-tm-txn-day-select"
+                            value={displayDayStr}
+                            onChange={(e) => {
+                              setCurrentDayStr(e.target.value);
+                              setConfirmDeleteExpenseId(null);
+                            }}
+                            aria-label="Filter day's transactions by trip day"
+                          >
+                            {itineraryDays.map((d) => (
+                              <option key={d.date} value={d.date}>
+                                Day {d.dayNumber} · {formatAppDate(d.date)}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+
+                      {dayExpenses.length === 0 ? (
+                        <div className="tb-tm-txn-empty">
+                          <span>No expenses logged for {formatAppDate(displayDayStr) || 'this day'} yet.</span>
+                        </div>
+                      ) : (
+                        <div className="tb-tm-txn-list">
+                          {dayExpenses.map(({ exp, origAmt, cur, convertedBase, isForeign }) => {
+                            const isSplit = Number(exp.is_split) === 1;
+                            const payerId = exp.paid_by ? String(exp.paid_by) : 'self';
+                            const payerName = getMemberName(payerId);
+                            const forId = (!isSplit && exp.for_member && String(exp.for_member) !== payerId) ? String(exp.for_member) : null;
+                            const splitCue = isSplit
+                              ? `Split ${tripSplitConfig.splitCount}-way · Paid by ${payerName}`
+                              : forId
+                                ? `For ${getMemberName(forId)} · Paid by ${payerName}`
+                                : `Personal · ${payerName}`;
+                            const isConfirmingDel = confirmDeleteExpenseId === exp.id;
+
+                            return (
+                              <div key={exp.id} className="tb-tm-txn-row">
+                                <div className="tb-tm-txn-main">
+                                  <div className="tb-tm-txn-topline">
+                                    <span className="tb-tm-txn-cat">{exp.category || 'Expense'}</span>
+                                    <strong className="tb-tm-txn-notes">{exp.notes || 'Quick log'}</strong>
+                                  </div>
+                                  <div className="tb-tm-txn-meta">
+                                    <span>{splitCue}</span>
+                                    {exp.receipt_path && (
+                                      <button
+                                        type="button"
+                                        className="tb-tm-txn-receipt-btn"
+                                        onClick={() => setActivePdfUrl(exp.receipt_path)}
+                                      >
+                                        <FileText size={11} aria-hidden="true" /> Receipt
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="tb-tm-txn-right">
+                                  <div className="tb-tm-txn-amounts">
+                                    <strong>{origAmt.toFixed(2)} {cur}</strong>
+                                    {isForeign && (
+                                      <span className="tb-tm-txn-conv">≈ {convertedBase.toFixed(2)} {baseCur}</span>
+                                    )}
+                                  </div>
+
+                                  {!isReadOnlyTrip && (
+                                    isConfirmingDel ? (
+                                      <div className="tb-tm-txn-confirm">
+                                        <button
+                                          type="button"
+                                          className="tb-tm-txn-confirm-del"
+                                          onClick={() => handleDeleteTripModeExpense(exp.id)}
+                                        >
+                                          Delete
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="tb-tm-txn-confirm-cancel"
+                                          onClick={() => setConfirmDeleteExpenseId(null)}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="tb-tm-txn-del-btn"
+                                        onClick={() => setConfirmDeleteExpenseId(exp.id)}
+                                        aria-label={`Delete ${exp.notes || exp.category} expense`}
+                                        title="Delete expense"
+                                      >
+                                        <Trash2 size={14} aria-hidden="true" />
+                                      </button>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* C3: International Exchange Rates Strip (Offline-readable + Live Refresh only when eligible) */}
+                    {tmFxEligibility.isInternational && (tripRates.length > 0 || tmFxEligibility.canShowLiveRefresh) && (
+                      <details className="tb-tm-disclosure" open={tripRates.length <= 3}>
+                        <summary>
+                          <span>
+                            💱 Exchange Rates ({baseCur})
+                            {tmFxEligibility.isFrozenHistorical ? ' · Historical' : ''}
+                          </span>
+                          <ChevronDown size={15} aria-hidden="true" />
+                        </summary>
+                        <div className="tb-tm-disclosure-body">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                            <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                              {tmFxEligibility.formattedLastFetchedAt
+                                ? `Last fetched: ${tmFxEligibility.formattedLastFetchedAt}${tmFxEligibility.fxMeta?.source ? ` · ${tmFxEligibility.fxMeta.source}` : ''}`
+                                : (tmFxEligibility.isFrozenHistorical ? 'Trip ended · Saved rates shown' : 'Saved conversion rates')}
+                            </span>
+                            {tmFxEligibility.canShowLiveRefresh && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary tb-fx-fetch-btn"
+                                onClick={() => handleRefreshTripModeFxRates(currentTrip, baseCur, tmFxEligibility.coveredCurrencies)}
+                                disabled={tmFxLoading || !isBrowserOnline}
+                                title={!isBrowserOnline ? 'Requires internet connection' : 'Refresh live exchange rates'}
+                              >
+                                <RefreshCw size={12} className={tmFxLoading ? 'spin' : ''} aria-hidden="true" />
+                                <span>{tmFxLoading ? 'Refreshing...' : (!isBrowserOnline ? 'Offline' : 'Refresh Live Rates')}</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {tripRates.length > 0 && (
+                            <div className="tb-fx-chips">
+                              {tripRates.map((r) => {
+                                const curCode = String(r.currency || '').toUpperCase();
+                                const curMeta = tmFxEligibility.metaByCurrency[curCode];
+                                const stamp = curMeta?.fetchedAt ? formatFxFetchedTimestamp(curMeta.fetchedAt) : '';
+                                return (
+                                  <div key={r.id} className="tb-fx-chip is-static">
+                                    <span className="tb-fx-chip-rate">1 {curCode} = {r.rate} {baseCur}</span>
+                                    <span className="tb-fx-chip-meta">
+                                      {stamp ? `Fetched ${stamp}` : (curMeta?.isManual ? 'Manual' : 'Saved')}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {tmFxStatusMsg && (
+                            <p className="tb-fx-status-msg" role="status">{tmFxStatusMsg}</p>
+                          )}
+                        </div>
+                      </details>
+                    )}
 
                     {showSplitDetails && (
                       <details className="tb-tm-disclosure">
@@ -2976,17 +3380,46 @@ export default function TripMode({ token, userId = null }) {
                             return (
                               <div key={note.id} style={{ background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-glass)', borderRadius: '10px', padding: '12px 14px' }}>
                                 {isEditingThis ? (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                  <form
+                                    noValidate
+                                    onSubmit={(e) => {
+                                      e.preventDefault();
+                                      handleSaveEditTripNote(note);
+                                    }}
+                                    style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+                                  >
+                                    {editNoteFormError && (
+                                      <div className="tb-form-error-banner" role="alert">
+                                        <AlertCircle size={14} role="img" aria-label="Error" />
+                                        <span>{editNoteFormError}</span>
+                                      </div>
+                                    )}
                                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                                      <input
-                                        type="text"
-                                        className="form-control"
-                                        value={editNoteTitle}
-                                        onChange={(e) => setEditNoteTitle(e.target.value)}
-                                        placeholder="Note title"
-                                        aria-label="Edit note title"
-                                        style={{ flex: 2, minWidth: '140px', fontSize: '0.84rem' }}
-                                      />
+                                      <div style={{ flex: 2, minWidth: '140px' }}>
+                                        <input
+                                          ref={editNoteTitleRef}
+                                          type="text"
+                                          className={`form-control${editNoteFieldErrors.title ? ' tb-input-invalid' : ''}`}
+                                          value={editNoteTitle}
+                                          aria-invalid={editNoteFieldErrors.title ? 'true' : 'false'}
+                                          aria-describedby={editNoteFieldErrors.title ? `tb-tm-edit-title-err-${note.id}` : undefined}
+                                          onChange={(e) => {
+                                            setEditNoteTitle(e.target.value);
+                                            if (editNoteFieldErrors.title) {
+                                              setEditNoteFieldErrors((prev) => ({ ...prev, title: undefined }));
+                                            }
+                                          }}
+                                          placeholder="Note title (optional)"
+                                          aria-label="Edit note title"
+                                          style={{ fontSize: '0.84rem' }}
+                                        />
+                                        {editNoteFieldErrors.title && (
+                                          <p id={`tb-tm-edit-title-err-${note.id}`} className="tb-field-error" role="alert">
+                                            <AlertCircle size={13} role="img" aria-label="Error" />
+                                            <span>{editNoteFieldErrors.title}</span>
+                                          </p>
+                                        )}
+                                      </div>
                                       <select
                                         className="form-control"
                                         value={editNoteCategory}
@@ -3016,34 +3449,60 @@ export default function TripMode({ token, userId = null }) {
                                         ))}
                                       </select>
                                     )}
-                                    <textarea
-                                      className="form-control"
-                                      rows="4"
-                                      value={editNoteContent}
-                                      onChange={(e) => setEditNoteContent(e.target.value)}
-                                      aria-label="Edit note content"
-                                      style={{ fontSize: '0.84rem', resize: 'vertical' }}
-                                    />
+                                    <div>
+                                      <textarea
+                                        ref={editNoteContentRef}
+                                        className={`form-control${editNoteFieldErrors.content ? ' tb-input-invalid' : ''}`}
+                                        rows="4"
+                                        value={editNoteContent}
+                                        aria-invalid={editNoteFieldErrors.content ? 'true' : 'false'}
+                                        aria-describedby={editNoteFieldErrors.content ? `tb-tm-edit-content-err-${note.id}` : undefined}
+                                        onChange={(e) => {
+                                          setEditNoteContent(e.target.value);
+                                          if (editNoteFieldErrors.content) {
+                                            setEditNoteFieldErrors((prev) => ({ ...prev, content: undefined }));
+                                          }
+                                          if (editNoteFormError) setEditNoteFormError('');
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                            e.preventDefault();
+                                            handleSaveEditTripNote(note);
+                                          }
+                                        }}
+                                        aria-label="Edit note content"
+                                        style={{ fontSize: '0.84rem', resize: 'vertical' }}
+                                      />
+                                      {editNoteFieldErrors.content && (
+                                        <p id={`tb-tm-edit-content-err-${note.id}`} className="tb-field-error" role="alert">
+                                          <AlertCircle size={13} role="img" aria-label="Error" />
+                                          <span>{editNoteFieldErrors.content}</span>
+                                        </p>
+                                      )}
+                                    </div>
                                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
                                       <button
                                         type="button"
                                         className="btn btn-secondary"
                                         style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem' }}
-                                        onClick={() => setEditingNoteId(null)}
+                                        onClick={() => {
+                                          setEditingNoteId(null);
+                                          setEditNoteFieldErrors({});
+                                          setEditNoteFormError('');
+                                        }}
                                       >
                                         Cancel
                                       </button>
                                       <button
-                                        type="button"
+                                        type="submit"
                                         className="btn btn-primary"
                                         style={{ width: 'auto', padding: '5px 12px', fontSize: '0.76rem' }}
-                                        disabled={!editNoteContent.trim()}
-                                        onClick={() => handleSaveEditTripNote(note)}
+                                        disabled={isSavingEditNote}
                                       >
-                                        Save
+                                        {isSavingEditNote ? 'Saving...' : 'Save'}
                                       </button>
                                     </div>
-                                  </div>
+                                  </form>
                                 ) : (
                                   <>
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
@@ -3399,7 +3858,7 @@ export default function TripMode({ token, userId = null }) {
                             await queueSyncAction('itinerary_items', 'insert', {
                               id: generateUUID(),
                               trip_id: currentTrip.id,
-                              date: currentDayStr || 'Day 1',
+                              date: displayDayStr || currentDayStr || 'Day 1',
                               place_id: newPlaceId,
                               sequence_order: (itineraries.filter(i => String(i.trip_id) === String(currentTrip.id)).length + 1)
                             });
@@ -3430,20 +3889,52 @@ export default function TripMode({ token, userId = null }) {
               <h3 style={{ margin: 0, fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <FileText size={18} style={{ color: 'var(--accent-primary)' }} /> Add Trip Note
               </h3>
-              <X size={20} style={{ cursor: 'pointer' }} onClick={() => setShowTripNoteModal(false)} />
+              <X
+                size={20}
+                style={{ cursor: 'pointer' }}
+                onClick={() => {
+                  setShowTripNoteModal(false);
+                  setNoteFieldErrors({});
+                  setNoteFormError('');
+                }}
+              />
             </div>
 
-            <form onSubmit={handleAddTripNote} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <form noValidate onSubmit={handleAddTripNote} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {noteFormError && (
+                <div className="tb-form-error-banner" role="alert">
+                  <AlertCircle size={15} role="img" aria-label="Error" />
+                  <span>{noteFormError}</span>
+                </div>
+              )}
+
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Title</label>
+                <label htmlFor="tb-tm-note-title" style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Title <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(optional — defaults to &ldquo;Trip Note&rdquo;)</span>
+                </label>
                 <input
+                  ref={addNoteTitleRef}
+                  id="tb-tm-note-title"
                   type="text"
-                  className="form-control"
+                  className={`form-control${noteFieldErrors.title ? ' tb-input-invalid' : ''}`}
                   placeholder="e.g. Flight Info, Hotel Check-in..."
                   value={noteTitle}
-                  onChange={(e) => setNoteTitle(e.target.value)}
+                  aria-invalid={noteFieldErrors.title ? 'true' : 'false'}
+                  aria-describedby={noteFieldErrors.title ? 'tb-tm-note-title-error' : undefined}
+                  onChange={(e) => {
+                    setNoteTitle(e.target.value);
+                    if (noteFieldErrors.title) {
+                      setNoteFieldErrors((prev) => ({ ...prev, title: undefined }));
+                    }
+                  }}
                   autoFocus
                 />
+                {noteFieldErrors.title && (
+                  <p id="tb-tm-note-title-error" className="tb-field-error" role="alert">
+                    <AlertCircle size={13} role="img" aria-label="Error" />
+                    <span>{noteFieldErrors.title}</span>
+                  </p>
+                )}
               </div>
 
               <div className="form-group">
@@ -3482,23 +3973,46 @@ export default function TripMode({ token, userId = null }) {
               )}
 
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>
+                <label htmlFor="tb-tm-note-content" style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>
                 <textarea
-                  className="form-control"
+                  ref={addNoteContentRef}
+                  id="tb-tm-note-content"
+                  className={`form-control${noteFieldErrors.content ? ' tb-input-invalid' : ''}`}
                   rows="4"
-                  required
                   placeholder="Write notes, hotel instructions, or travel journal reflections..."
                   value={noteContent}
-                  onChange={(e) => setNoteContent(e.target.value)}
+                  aria-invalid={noteFieldErrors.content ? 'true' : 'false'}
+                  aria-describedby={noteFieldErrors.content ? 'tb-tm-note-content-error' : undefined}
+                  onChange={(e) => {
+                    setNoteContent(e.target.value);
+                    if (noteFieldErrors.content) {
+                      setNoteFieldErrors((prev) => ({ ...prev, content: undefined }));
+                    }
+                    if (noteFormError) setNoteFormError('');
+                  }}
                 />
+                {noteFieldErrors.content && (
+                  <p id="tb-tm-note-content-error" className="tb-field-error" role="alert">
+                    <AlertCircle size={13} role="img" aria-label="Error" />
+                    <span>{noteFieldErrors.content}</span>
+                  </p>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowTripNoteModal(false)}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowTripNoteModal(false);
+                    setNoteFieldErrors({});
+                    setNoteFormError('');
+                  }}
+                >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={!noteContent.trim()}>
-                  Save Note
+                <button type="submit" className="btn btn-primary" disabled={isSavingTripNote}>
+                  {isSavingTripNote ? 'Saving...' : 'Save Note'}
                 </button>
               </div>
             </form>

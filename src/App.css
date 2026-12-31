@@ -2,6 +2,8 @@
    TravelBuff CSS Stylesheet & Core Design System
    ========================================================================== */
 
+/* Self-Hosted Variable WOFF2 Fonts are declared inline in index.html for instant first-paint matching */
+
 /* Design Tokens & Variables */
 :root {
   --font-brand: 'Outfit', 'Inter', system-ui, sans-serif;
@@ -82,6 +84,7 @@ body {
   background-color: var(--bg-app);
   color: var(--text-primary);
   font-family: var(--font-ui);
+  font-size-adjust: from-font;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
@@ -90,6 +93,7 @@ body {
 
 h1, h2, h3, h4, h5, h6 {
   font-family: var(--font-brand);
+  font-size-adjust: from-font;
   font-weight: 700;
   color: #ffffff;
   letter-spacing: -0.02em;
@@ -358,7 +362,7 @@ button, input, select, textarea {
   color: #ffffff;
 }
 
-.btn-primary:hover {
+.btn-primary:hover:not(:disabled) {
   background: var(--accent-primary-hover);
   box-shadow: var(--shadow-glow);
   transform: translateY(-1px);
@@ -370,9 +374,17 @@ button, input, select, textarea {
   border: 1px solid var(--border-glass);
 }
 
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.1);
   transform: translateY(-1px);
+}
+
+.btn:disabled,
+.btn[disabled] {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
 }
 
 .btn-danger {
@@ -4671,6 +4683,26 @@ body.light-theme .trip-avatar-ring {
 .trip-hero-btn:hover {
   background: rgba(12, 15, 26, 0.84);
   border-color: rgba(255, 255, 255, 0.5);
+}
+
+.trip-hero-btn.is-shared-active {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #ecfdf5;
+}
+
+.trip-hero-btn.is-shared-active:hover {
+  background: rgba(16, 185, 129, 0.36);
+  border-color: rgba(110, 231, 183, 0.85);
+}
+
+.trip-hero-shared-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.85);
+  flex-shrink: 0;
 }
 
 .trip-hero-btn-primary {
@@ -9534,8 +9566,8 @@ body.light-theme .tb-optimize-toast {
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  width: min(370px, 92vw);
-  max-height: 420px;
+  width: min(440px, calc(100vw - 24px));
+  max-height: min(72vh, 560px);
   overflow-y: auto;
   border-radius: 14px;
   background: var(--bg-surface);
@@ -9543,6 +9575,17 @@ body.light-theme .tb-optimize-toast {
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
   padding: 14px;
   z-index: 1250;
+}
+
+@media (max-width: 640px) {
+  .tb-bell-popover {
+    position: fixed;
+    top: 60px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-height: calc(100dvh - 80px);
+  }
 }
 
 .tb-bell-popover-head {
@@ -9607,16 +9650,24 @@ body.light-theme .tb-optimize-toast {
 
 .tb-attention-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 11px 13px;
   border-radius: 11px;
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-glass);
 }
 
 .tb-attention-row.is-compact {
-  padding: 9px 10px;
+  padding: 10px 12px;
+}
+
+.tb-attention-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
 }
 
 .tb-attention-dot {
@@ -9624,6 +9675,7 @@ body.light-theme .tb-optimize-toast {
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
+  margin-top: 5px;
 }
 
 .tb-attention-dot.is-amber {
@@ -9651,23 +9703,29 @@ body.light-theme .tb-optimize-toast {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .tb-attention-body strong {
-  font-size: 0.82rem;
+  font-size: 0.84rem;
+  line-height: 1.38;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .tb-attention-body span {
-  font-size: 0.73rem;
+  font-size: 0.75rem;
+  line-height: 1.4;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .tb-attention-cta {
@@ -9709,10 +9767,49 @@ body.light-theme .tb-optimize-toast {
 }
 
 .tb-attention-actions {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 17px;
+}
+
+.tb-attention-view-all-btn {
+  background: transparent;
+  border: 1px solid var(--border-glass);
+  border-radius: 8px;
+  padding: 3px 9px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--accent-primary-hover);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.tb-attention-view-all-btn:hover {
+  background: rgba(139, 92, 246, 0.14);
+  border-color: rgba(139, 92, 246, 0.45);
+}
+
+.tb-attention-footer-more {
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-glass);
+  background: transparent;
+  color: var(--accent-primary-hover);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.tb-attention-footer-more:hover {
+  background: rgba(139, 92, 246, 0.1);
+  border-color: rgba(139, 92, 246, 0.45);
 }
 
 .tb-attention-icon-btn {
@@ -13200,4 +13297,1239 @@ body.light-theme .tb-skeleton-card {
   .tb-trip-note-card .tb-notes-more-btn {
     display: none !important;
   }
+}
+
+/* ==========================================================================
+   TravelBuff v8.3.0 — Instant-First Update Pill, Public Share View, Editorial Print
+   ========================================================================== */
+
+/* Option 2A Background Update Notification Pill */
+.tb-sw-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+}
+
+.tb-sw-update-pill:hover {
+  background: rgba(16, 185, 129, 0.28);
+  border-color: rgba(16, 185, 129, 0.75);
+  transform: translateY(-1px);
+}
+
+body.light-theme .tb-sw-update-pill {
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.4);
+  color: #047857;
+}
+
+/* Print-only helpers hidden on screen */
+.tb-print-only-masthead {
+  display: none;
+}
+
+.tb-print-reveal-detail {
+  display: none;
+}
+
+.tb-checklist-body.is-collapsed-body {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   C1: Standalone Public Read-Only Trip View (`#/share/:token`)
+   -------------------------------------------------------------------------- */
+.tb-public-shell {
+  min-height: 100vh;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+}
+
+.tb-public-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 22px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-glass);
+  backdrop-filter: blur(12px);
+}
+
+.tb-public-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-heading, 'Outfit', sans-serif);
+  font-weight: 700;
+  font-size: 1rem;
+  color: var(--text-primary);
+}
+
+.tb-public-badge {
+  font-family: var(--font-sans, 'Inter', sans-serif);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.16);
+  border: 1px solid rgba(139, 92, 246, 0.32);
+  color: var(--accent-primary-hover);
+}
+
+.tb-public-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tb-public-top-btn {
+  width: auto !important;
+  padding: 6px 12px !important;
+  font-size: 0.78rem !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tb-public-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.tb-public-icon-btn:hover {
+  background: rgba(139, 92, 246, 0.14);
+  color: var(--text-primary);
+}
+
+.tb-public-state-card {
+  max-width: 520px;
+  width: calc(100% - 32px);
+  margin: 72px auto;
+  padding: 36px 24px;
+  text-align: center;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+}
+
+.tb-public-hero {
+  position: relative;
+  min-height: 220px;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-glass);
+}
+
+.tb-public-hero-img,
+.tb-public-hero-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tb-public-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(11, 14, 20, 0.25) 0%, rgba(11, 14, 20, 0.84) 100%);
+}
+
+.tb-public-hero-content {
+  position: relative;
+  z-index: 2;
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 28px 24px 24px;
+  color: #ffffff;
+}
+
+.tb-public-hero-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.tb-public-hero-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  backdrop-filter: blur(8px);
+}
+
+.tb-public-hero-title {
+  margin: 0 0 6px;
+  font-family: var(--font-heading, 'Outfit', sans-serif);
+  font-size: clamp(1.5rem, 3.2vw, 2.25rem);
+  line-height: 1.16;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  text-wrap: balance;
+}
+
+.tb-public-hero-dests {
+  margin: 0 0 4px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: rgba(248, 250, 252, 0.9);
+}
+
+.tb-public-hero-desc {
+  margin: 4px 0 0;
+  max-width: 72ch;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, 0.86);
+}
+
+.tb-public-main {
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+  flex: 1;
+}
+
+.tb-public-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+
+.tb-public-day-chips {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.tb-public-mobile-toggle {
+  display: none;
+  gap: 6px;
+}
+
+.tb-public-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(320px, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.tb-public-split.is-single-col {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.tb-public-itinerary-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tb-public-map-col {
+  position: sticky;
+  top: 72px;
+}
+
+.tb-public-map-card {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface);
+  height: min(68vh, 620px);
+}
+
+.tb-public-leaflet {
+  width: 100%;
+  height: 100%;
+}
+
+.tb-public-empty-day {
+  margin: 8px 0 4px;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.tb-hier-stops-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.tb-hier-transit-connector {
+  padding: 2px 0 2px 24px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.tb-hier-stop-row {
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.tb-hier-stop-row.is-highlighted {
+  border-color: var(--accent-primary);
+}
+
+.tb-hier-stop-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.tb-hier-stop-cat {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+.tb-public-extra-section {
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid var(--border-glass);
+}
+
+.tb-public-section-title {
+  margin: 0 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tb-public-privacy-note {
+  margin: 0 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.tb-public-res-table-wrap {
+  overflow-x: auto;
+  border-radius: 12px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface);
+}
+
+.tb-public-res-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.tb-public-res-table th,
+.tb-public-res-table td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-glass);
+}
+
+.tb-public-res-table th {
+  font-size: 0.73rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--bg-surface-elevated);
+}
+
+.tb-public-res-table tr:last-child td {
+  border-bottom: none;
+}
+
+.tb-public-note-cat {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.14);
+  color: var(--accent-primary-hover);
+}
+
+.tb-public-footer {
+  margin-top: 36px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-glass);
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+@media (max-width: 960px) {
+  .tb-public-topbar {
+    padding: 10px 14px;
+  }
+  .tb-public-main {
+    padding: 16px 14px 36px;
+  }
+  .tb-public-mobile-toggle {
+    display: inline-flex;
+  }
+  .tb-public-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tb-public-map-col {
+    position: static;
+  }
+  .tb-public-map-card {
+    height: 60vh;
+  }
+  .tb-public-itinerary-col.is-mobile-hidden,
+  .tb-public-map-col.is-mobile-hidden {
+    display: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   C2: Magazine-Grade Editorial Print / PDF Redesign
+   -------------------------------------------------------------------------- */
+@page {
+  margin: 14mm 12mm;
+}
+
+@media print {
+  :root,
+  body,
+  body.light-theme,
+  .tb-public-shell {
+    --bg-app: #ffffff !important;
+    --bg-surface: #ffffff !important;
+    --bg-surface-elevated: #f8fafc !important;
+    --bg-input: #ffffff !important;
+    --text-primary: #0f172a !important;
+    --text-secondary: #334155 !important;
+    --text-muted: #64748b !important;
+    --border-glass: #cbd5e1 !important;
+    --accent-primary: #4f46e5 !important;
+    --accent-primary-hover: #4338ca !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 10pt;
+    line-height: 1.45;
+  }
+
+  .tb-sw-update-pill,
+  .tb-trip-workspace-map-col,
+  .tb-public-map-col,
+  .tb-public-topbar,
+  .tb-public-hero,
+  .tb-public-toolbar,
+  .tb-public-footer,
+  .tb-hier-chevron,
+  .tb-hier-stop-caret,
+  .tb-hier-optimize-btn,
+  .tb-hier-weather-popover,
+  .tb-checklist-controls,
+  .tb-checklist-add-form,
+  .tb-checklist-remove-btn {
+    display: none !important;
+  }
+
+  .tb-public-split {
+    display: block !important;
+  }
+
+  .tb-public-itinerary-col.is-mobile-hidden {
+    display: block !important;
+  }
+
+  .tb-public-main {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Editorial Print Masthead */
+  .tb-print-only-masthead {
+    display: block !important;
+    margin: 0 0 18pt 0;
+    padding: 0 0 12pt 0;
+    border-bottom: 2px solid #0f172a;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .tb-print-masthead-top {
+    display: flex !important;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16pt;
+  }
+
+  .tb-print-masthead-copy {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .tb-print-masthead-eyebrow {
+    display: flex;
+    align-items: center;
+    gap: 12pt;
+    font-size: 7.5pt;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #475569;
+    margin-bottom: 4pt;
+  }
+
+  .tb-print-masthead-title {
+    margin: 0 0 5pt 0 !important;
+    font-family: var(--font-heading, 'Outfit', sans-serif);
+    font-size: 20pt !important;
+    font-weight: 800 !important;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: #0f172a !important;
+    text-wrap: balance;
+  }
+
+  .tb-print-masthead-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6pt 14pt;
+    font-size: 9.5pt;
+    font-weight: 600;
+    color: #1e293b;
+  }
+
+  .tb-print-masthead-travelers {
+    margin-top: 4pt;
+    font-size: 8.5pt;
+    color: #334155;
+  }
+
+  .tb-print-masthead-desc {
+    margin: 6pt 0 0 0;
+    font-size: 9pt;
+    color: #475569;
+    max-width: 72ch;
+  }
+
+  .tb-print-masthead-qr {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3pt;
+    padding: 5pt;
+    border: 1px solid #cbd5e1;
+    border-radius: 6pt;
+    background: #ffffff !important;
+  }
+
+  .tb-print-qr-caption {
+    font-size: 6.5pt;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #475569;
+  }
+
+  .tb-print-masthead-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10pt 22pt;
+    margin-top: 10pt;
+    padding-top: 8pt;
+    border-top: 1px solid #e2e8f0;
+  }
+
+  .tb-print-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 1pt;
+  }
+
+  .tb-print-stat span {
+    font-size: 7pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #64748b;
+  }
+
+  .tb-print-stat strong {
+    font-size: 10pt;
+    font-weight: 700;
+    color: #0f172a;
+  }
+
+  /* Editorial Hierarchical Day Cards */
+  .tb-hier-day {
+    border: 1px solid #cbd5e1 !important;
+    border-left: 4px solid var(--day-accent, var(--day-accent-color, #4f46e5)) !important;
+    border-radius: 6px !important;
+    padding: 10pt 12pt !important;
+    margin-bottom: 12pt !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
+  .tb-hier-day-header {
+    padding-bottom: 6pt !important;
+    margin-bottom: 6pt !important;
+    border-bottom: 1px solid #e2e8f0 !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .tb-hier-day-title,
+  .tb-hier-day-num,
+  .tb-hier-day-loc,
+  .tb-hier-day-date {
+    color: #0f172a !important;
+  }
+
+  .tb-hier-day-body.is-collapsed-body,
+  .tb-checklist-body.is-collapsed-body,
+  .tb-print-reveal-detail {
+    display: block !important;
+  }
+
+  .tb-hier-stop-card,
+  .tb-hier-stop-row,
+  .tb-hier-booking-strip,
+  .tb-trip-note-card {
+    background: #ffffff !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .tb-hier-stop-detail {
+    padding: 4pt 10pt 6pt 26pt !important;
+    border-top: 1px dashed #e2e8f0 !important;
+    background: transparent !important;
+  }
+
+  .tb-hier-stop-address,
+  .tb-hier-stop-lib-desc,
+  .tb-hier-stop-trip-note {
+    color: #334155 !important;
+    margin: 2pt 0 !important;
+    font-size: 8.5pt !important;
+  }
+
+  .tb-hier-stop-thumb {
+    width: 56px !important;
+    height: 44px !important;
+    border-radius: 4px !important;
+  }
+
+  /* Bookings Summary Table & Notes */
+  .trip-reservations-desktop-table {
+    display: block !important;
+    overflow: visible !important;
+  }
+
+  .reservations-table,
+  .tb-public-res-table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 8.5pt !important;
+  }
+
+  .reservations-table thead,
+  .tb-public-res-table thead {
+    display: table-header-group;
+  }
+
+  .reservations-table th,
+  .reservations-table td,
+  .tb-public-res-table th,
+  .tb-public-res-table td {
+    padding: 5pt 7pt !important;
+    border-bottom: 1px solid #cbd5e1 !important;
+    color: #0f172a !important;
+  }
+
+  .reservations-table tr,
+  .tb-public-res-table tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  /* Crisp Print Checklists */
+  .tb-checklist-checkbox {
+    border: 1.25px solid #334155 !important;
+    background: #ffffff !important;
+    width: 11px !important;
+    height: 11px !important;
+  }
+
+  .tb-checklist-checkbox:checked {
+    background: #0f172a !important;
+    border-color: #0f172a !important;
+  }
+
+  .tb-checklist-text {
+    color: #0f172a !important;
+    font-size: 8.8pt !important;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   C3: Live FX Exchange Rates Strip & C5: Trip Mode Day Transactions List
+   -------------------------------------------------------------------------- */
+.tb-fx-strip {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-glass);
+}
+
+.tb-fx-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tb-fx-strip-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tb-fx-strip-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tb-fx-frozen-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: var(--text-secondary);
+}
+
+.tb-fx-timestamp {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.tb-fx-fetch-btn {
+  width: auto !important;
+  padding: 5px 11px !important;
+  font-size: 0.75rem !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+}
+
+.tb-fx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.tb-fx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+}
+
+.tb-fx-chip.is-static {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.tb-fx-chip-main {
+  background: none;
+  border: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tb-fx-chip-main:disabled {
+  cursor: default;
+}
+
+.tb-fx-chip-rate {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tb-fx-chip-meta {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+.tb-fx-chip-del {
+  background: none;
+  border: none;
+  padding: 3px;
+  color: var(--text-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tb-fx-chip-del:hover {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.tb-fx-status-msg {
+  margin: 8px 0 0;
+  font-size: 0.74rem;
+  color: var(--accent-primary-hover);
+}
+
+/* C5: Trip Mode Day Transactions List */
+.tb-tm-txn-card {
+  margin-top: 12px;
+}
+
+.tb-tm-txn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.tb-tm-txn-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tb-tm-txn-subtotal {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tb-tm-txn-day-select {
+  width: auto !important;
+  min-width: 145px;
+  max-width: 210px;
+  height: 32px !important;
+  padding: 3px 10px !important;
+  font-size: 0.76rem !important;
+}
+
+.tb-tm-txn-empty {
+  padding: 14px 10px;
+  text-align: center;
+  border-radius: 8px;
+  border: 1px dashed var(--border-glass);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.tb-tm-txn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tb-tm-txn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-glass);
+}
+
+.tb-tm-txn-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tb-tm-txn-topline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.tb-tm-txn-cat {
+  font-size: 0.67rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.16);
+  color: var(--accent-primary-hover);
+  flex-shrink: 0;
+}
+
+.tb-tm-txn-notes {
+  font-size: 0.84rem;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.tb-tm-txn-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.tb-tm-txn-receipt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: rgba(6, 182, 212, 0.12);
+  border: 1px solid rgba(6, 182, 212, 0.3);
+  color: var(--accent-secondary);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tb-tm-txn-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tb-tm-txn-amounts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  text-align: right;
+  font-size: 0.86rem;
+  color: var(--text-primary);
+}
+
+.tb-tm-txn-conv {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+}
+
+.tb-tm-txn-del-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.tb-tm-txn-del-btn:hover {
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+}
+
+.tb-tm-txn-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tb-tm-txn-confirm-del {
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tb-tm-txn-confirm-cancel {
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+body.light-theme .tb-tm-txn-confirm-del {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+/* --------------------------------------------------------------------------
+   Fix 1: Native <dialog> Full-View Notifications Modal
+   -------------------------------------------------------------------------- */
+dialog.tb-notif-modal {
+  padding: 0;
+  margin: auto;
+  width: min(640px, calc(100vw - 24px));
+  max-height: min(86vh, 760px);
+  border: 1px solid var(--border-glass);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+dialog.tb-notif-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.tb-notif-modal:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.tb-notif-modal::backdrop {
+  background: rgba(7, 10, 18, 0.68);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+body.light-theme dialog.tb-notif-modal {
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+
+body.light-theme dialog.tb-notif-modal::backdrop {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.tb-notif-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-glass);
+}
+
+.tb-notif-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.tb-notif-modal-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+.tb-notif-modal-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tb-notif-modal-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.tb-notif-modal-filters {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 11px 20px;
+  border-bottom: 1px solid var(--border-glass);
+  background: var(--bg-surface-elevated);
+}
+
+.tb-notif-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.tb-notif-filter-chip.is-active {
+  background: rgba(139, 92, 246, 0.18);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+.tb-notif-filter-count {
+  font-size: 0.69rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+}
+
+.tb-notif-modal-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.tb-notif-modal-empty {
+  text-align: center;
+  padding: 36px 16px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.tb-notif-modal-empty p {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+/* --------------------------------------------------------------------------
+   Fix 2: Accessible Inline Form Validation Errors (Trip Notes & Global)
+   -------------------------------------------------------------------------- */
+.form-control.tb-input-invalid {
+  border-color: #ef4444 !important;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22);
+}
+
+.tb-field-error {
+  margin: 5px 0 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #f87171;
+}
+
+.tb-field-error svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.tb-form-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+  font-size: 0.79rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.tb-form-error-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+body.light-theme .tb-field-error {
+  color: #dc2626;
+}
+
+body.light-theme .tb-form-error-banner {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #b91c1c;
 }

@@ -348,6 +348,25 @@ export async function initDatabase() {
       UNIQUE(trip_id, shared_with_user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS trip_public_links (
+      id TEXT PRIMARY KEY,
+      trip_id TEXT NOT NULL,
+      owner_user_id TEXT NOT NULL,
+      share_token TEXT NOT NULL UNIQUE,
+      include_notes INTEGER DEFAULT 0,
+      include_reservations INTEGER DEFAULT 0,
+      include_weather INTEGER DEFAULT 1,
+      expires_at TEXT,
+      revoked_at TEXT,
+      view_count INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (trip_id) REFERENCES trips(id) ON DELETE CASCADE,
+      FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_trip_public_links_trip ON trip_public_links(trip_id);
+
     CREATE TABLE IF NOT EXISTS feedback_submissions (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,

@@ -1,8 +1,43 @@
 import React, { useEffect } from 'react';
-import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass, Home, Globe, Sun, Layers, Search, CheckSquare, Zap } from 'lucide-react';
+import { X, Sparkles, MapPin, ArrowUpDown, Trash2, Cloud, Navigation, Users, ShieldCheck, MessageSquarePlus, Share2, Mail, Smartphone, Camera, Compass, Home, Globe, Sun, Layers, Search, CheckSquare, Zap, Printer, DollarSign, Bell, FileText } from 'lucide-react';
 import { APP_VERSION } from '../version.js';
 
 const FEATURES = [
+  {
+    icon: <Share2 size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Public Read-Only Shareable Trip Links (Privacy-Hardened)',
+    badge: 'v8.3.0',
+    badgeColor: '#7c3aed',
+    desc: 'Generate a revocable, unauthenticated read-only link (#/share/<token>) from any owned trip\'s Share modal to share itineraries with family and friends without creating accounts. Strict server-side allowlist sanitization strips private expenses, booking confirmation numbers, ticket PDFs, GPS tracks, home addresses, and traveler contacts—with optional owner toggles for sanitized bookings, trip notes, and expiration dates, plus full Backup & Restore support.'
+  },
+  {
+    icon: <Printer size={22} style={{ color: '#06b6d4' }} />,
+    title: 'Editorial Print / PDF Itinerary Dossier & Offline SVG QR Code',
+    badge: 'v8.3.0',
+    badgeColor: '#0891b2',
+    desc: 'Rebuilt printable itineraries across both Trip Plans and Public Shared Views into a magazine-grade light-paper dossier with a dedicated print masthead, an offline zero-dependency vector QR code linking back to active public itineraries, automatically expanded stop details and collapsed checklists, crisp full-width bookings tables, and clean multi-page pagination.'
+  },
+  {
+    icon: <DollarSign size={22} style={{ color: '#10b981' }} />,
+    title: '1-Click Live Exchange Rates & Trip Mode Day Transactions',
+    badge: 'v8.3.0',
+    badgeColor: '#059669',
+    desc: 'Refresh live exchange rates in one click (zero API keys via Frankfurter/ECB with automatic 160+ currency fallback) strictly on active editable International trips with covered currencies—automatically hiding refresh controls once a trip is Completed or past its End Date while permanently displaying the last fetched rate and exact date/time fetched. Plus, Trip Mode\'s Tickets & Budget tab now shows an offline-first Day\'s Transactions list with day switcher, converted base totals, receipt preview, and 2-tap delete to prevent duplicate entries.'
+  },
+  {
+    icon: <Zap size={22} style={{ color: '#f59e0b' }} />,
+    title: 'Instant-First Fast-Boot Architecture & Zero-External Startup',
+    badge: 'v8.3.0',
+    badgeColor: '#d97706',
+    desc: 'Self-hosted variable Inter & Outfit WOFF2 fonts pre-cached locally, removed all external Google Fonts and CDN Leaflet startup calls, added build-time Brotli/Gzip asset pre-compression with immutable caching, instant HTML shell paint, synchronous session hydration, Option 2A Cache-First Service Worker boot (< 5 ms) with a calm "Update ready · Reload" pill, deferred post-paint sync/network checks, and per-user Home instant snapshots.'
+  },
+  {
+    icon: <Bell size={22} style={{ color: '#8b5cf6' }} />,
+    title: 'Full-View Notifications Modal & Clear Trip Note Validation Errors',
+    badge: 'v8.3.0',
+    badgeColor: '#7c3aed',
+    desc: 'Removed single-line text truncation across the 🔔 Bell Popover and Home Needs Attention inbox so every notification reads completely on desktop and mobile, and added a full-view "View all" native modal with category filters and Snoozed & Ignored restore. Also fixed silent save failures in Planning Mode and Trip Mode trip notes with clear, accessible inline validation messages and visible disabled button styles.'
+  },
   {
     icon: <Search size={22} style={{ color: '#8b5cf6' }} />,
     title: 'Global ⌘K / Ctrl+K Command Palette (Planning Mode)',

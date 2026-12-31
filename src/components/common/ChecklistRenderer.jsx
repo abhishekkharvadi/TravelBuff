@@ -174,9 +174,8 @@ export default function ChecklistRenderer({
         />
       </div>
 
-      {/* Checklist Items & Preserved Prose */}
-      {!isCollapsed && (
-        <div id={listPanelId} className="tb-checklist-body">
+      {/* Checklist Items & Preserved Prose (kept mounted when collapsed so @media print reveals all items) */}
+      <div id={listPanelId} className={`tb-checklist-body${isCollapsed ? ' is-collapsed-body' : ''}`}>
           {filterMode === 'remaining' && parsed.remainingCount === 0 ? (
             <div className="tb-checklist-all-done">
               <span>✅ All {parsed.totalCount} items checked off!</span>
@@ -253,8 +252,7 @@ export default function ChecklistRenderer({
               </button>
             </form>
           )}
-        </div>
-      )}
+      </div>
     </div>
   );
 }

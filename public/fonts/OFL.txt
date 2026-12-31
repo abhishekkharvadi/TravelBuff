@@ -1,0 +1,8 @@
+Self-Hosted Variable Fonts (TravelBuff v8.3.0)
+
+This directory contains Latin variable WOFF2 builds of:
+- Inter (Copyright 2020 The Inter Project Authors, https://github.com/rsms/inter)
+- Outfit (Copyright 2021 The Outfit Project Authors, https://github.com/Outfitio/Outfit-Fonts)
+
+Both typefaces are licensed under the SIL Open Font License, Version 1.1
+(https://openfontlicense.org / https://scripts.sil.org/OFL).

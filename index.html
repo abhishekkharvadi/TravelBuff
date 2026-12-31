@@ -4,15 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TravelBuff - Log, Plan & Travel</title>
-  
-  <!-- Google Fonts: Outfit (Brand/Titles) & Inter (UI/Text) -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-  
-  <!-- Leaflet Map CSS (Offline cacheable) -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  
+
+  <!-- Self-Hosted Variable Fonts (Zero external CDN calls on startup) -->
+  <link rel="preload" href="/fonts/inter-var-latin.woff2" as="font" type="font/woff2" crossorigin />
+
   <!-- PWA Manifest & Meta -->
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -22,29 +17,81 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="theme-color" content="#8b5cf6" />
+
+  <!-- Inline Critical App-Shell Paint & Local @font-face (prevents FOUT & preload warnings) -->
+  <style>
+    @font-face {
+      font-family: 'Inter';
+      src: url('/fonts/inter-var-latin.woff2') format('woff2');
+      font-weight: 300 700;
+      font-style: normal;
+      font-display: swap;
+      font-size-adjust: from-font;
+    }
+    @font-face {
+      font-family: 'Outfit';
+      src: url('/fonts/outfit-var-latin.woff2') format('woff2');
+      font-weight: 300 800;
+      font-style: normal;
+      font-display: swap;
+      font-size-adjust: from-font;
+    }
+    html, body { margin: 0; padding: 0; background: #0d0d11; color: #f3f4f6; font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    body.light-theme { background: #f8fafc; color: #0f172a; }
+    .tb-boot-shell { min-height: 100vh; display: flex; flex-direction: column; }
+    .tb-boot-header { height: 64px; border-bottom: 1px solid rgba(255,255,255,0.08); background: rgba(20,20,29,0.85); display: flex; align-items: center; justify-content: space-between; padding: 0 20px; }
+    body.light-theme .tb-boot-header { border-bottom-color: rgba(15,23,42,0.08); background: rgba(255,255,255,0.92); }
+    .tb-boot-brand { font-family: 'Outfit', 'Inter', system-ui, sans-serif; font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; opacity: 0.9; }
+    .tb-boot-pills { display: flex; gap: 10px; }
+    .tb-boot-pill { width: 58px; height: 22px; border-radius: 999px; background: rgba(255,255,255,0.06); }
+    body.light-theme .tb-boot-pill { background: rgba(15,23,42,0.06); }
+    .tb-boot-main { max-width: 1120px; width: 100%; margin: 28px auto; padding: 0 20px; box-sizing: border-box; display: flex; flex-direction: column; gap: 18px; }
+    .tb-boot-bar { height: 28px; width: 240px; max-width: 65%; border-radius: 10px; background: rgba(255,255,255,0.06); }
+    .tb-boot-card { height: 150px; border-radius: 16px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06); }
+    body.light-theme .tb-boot-bar { background: rgba(15,23,42,0.06); }
+    body.light-theme .tb-boot-card { background: #ffffff; border-color: rgba(15,23,42,0.08); }
+  </style>
 </head>
 <body>
-  <div id="root"></div>
-
-  <!-- Leaflet Map JS (Offline cacheable) -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  
-  <!-- Application Entry -->
-  <script type="module" src="/src/main.jsx"></script>
-  
-  <!-- Service Worker Bootstrapper -->
-  <script type="module">
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js')
-          .then((reg) => {
-            console.log('[PWA] Service Worker registered successfully', reg.scope);
-            // Check for service worker updates periodically or on registration
-            reg.update().catch(() => {});
-          })
-          .catch((err) => console.error('[PWA] Service Worker registration failed', err));
-      });
-    }
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('tb_theme') || 'system';
+        var isLight = t === 'light' || (t === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        if (isLight) document.body.classList.add('light-theme');
+      } catch (_) {}
+    })();
   </script>
+  <div id="root">
+    <div id="tb-boot-shell" class="tb-boot-shell" aria-hidden="true">
+      <div class="tb-boot-header">
+        <span class="tb-boot-brand">TravelBuff</span>
+        <div class="tb-boot-pills">
+          <span class="tb-boot-pill"></span>
+          <span class="tb-boot-pill"></span>
+          <span class="tb-boot-pill"></span>
+        </div>
+      </div>
+      <div class="tb-boot-main">
+        <div class="tb-boot-bar"></div>
+        <div class="tb-boot-card"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      try {
+        var h = window.location.hash || '';
+        var hasSession = Boolean(localStorage.getItem('tb_token') || sessionStorage.getItem('tb_session_token'));
+        if (!hasSession || h.indexOf('#/share/') === 0) {
+          var s = document.getElementById('tb-boot-shell');
+          if (s) s.style.display = 'none';
+        }
+      } catch (_) {}
+    })();
+  </script>
+
+  <!-- Application Entry (Service Worker registered in src/main.jsx for production builds only) -->
+  <script type="module" src="/src/main.jsx"></script>
 </body>
 </html>

@@ -312,7 +312,7 @@ export default function TripReservationsTab({
                     <th style={{ padding: '8px 10px' }}>Date</th>
                     <th style={{ padding: '8px 10px' }}>Details</th>
                     <th style={{ padding: '8px 10px' }}>Cost</th>
-                    <th style={{ padding: '8px 10px' }}>Doc</th>
+                    <th className="no-print" style={{ padding: '8px 10px' }}>Doc</th>
                     <th className="no-print" style={{ padding: '8px 10px' }}>Done</th>
                     {!tripModeActive && !isReadOnlyTrip && <th className="no-print" style={{ padding: '8px 10px' }}>Action</th>}
                   </tr>
@@ -352,7 +352,7 @@ export default function TripReservationsTab({
                       <td style={{ padding: '10px', whiteSpace: 'nowrap', fontWeight: 600, color: 'var(--text-primary)' }}>
                         {res.linkedCost || '—'}
                       </td>
-                      <td style={{ padding: '10px' }}>
+                      <td className="no-print" style={{ padding: '10px' }}>
                         {res.file_path ? (
                           <button
                             type="button"

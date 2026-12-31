@@ -2,10 +2,10 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks';
 import { 
   Calendar, MapPin, Plus, Trash2, Tag, Receipt, 
-  ChevronRight, ChevronDown, Printer, AlertTriangle, FileText, 
+  ChevronRight, ChevronDown, Printer, AlertTriangle, AlertCircle, FileText, 
   Map, Edit, CheckSquare, X, DollarSign, RefreshCw, Star, Compass,
   Search, Folder, Download, Upload, CheckCircle2, FileUp, Share2, Users, Mail, Copy, Sparkles, Lock, Navigation,
-  Camera, Image, ExternalLink
+  Camera, Image, ExternalLink, Globe, Link2, ShieldCheck
 } from 'lucide-react';
 import { db, queueSyncAction, generateUUID, populateLocalDb } from '../clientDb.js';
 import { trackApiCall, trackAiTierCall } from '../utils/apiTracker.js';
@@ -33,6 +33,13 @@ import TripMapTab from './trip/TripMapTab.jsx';
 import TripMediaNotesTab from './trip/TripMediaNotesTab.jsx';
 import TripsDashboardView from './trip/TripsDashboardView.jsx';
 import TripCoverPickerModal from './trip/TripCoverPickerModal.jsx';
+import TripPrintMasthead from './trip/TripPrintMasthead.jsx';
+import {
+  evaluateFxRefreshEligibility,
+  formatFxFetchedTimestamp,
+  isFxCurrencyCovered
+} from '../utils/fxEligibility.js';
+import { validateTripNoteInput } from '../utils/noteValidation.js';
 import {
   buildTripDateChangePatch,
   buildTripItineraryDays,
@@ -556,6 +563,19 @@ export default function TripPlanning({
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState('General');
   const [noteDate, setNoteDate] = useState('');
+  const [noteFieldErrors, setNoteFieldErrors] = useState({});
+  const [noteFormError, setNoteFormError] = useState('');
+  const [isSavingTripNote, setIsSavingTripNote] = useState(false);
+  const noteTitleRef = useRef(null);
+  const noteContentRef = useRef(null);
+
+  const handleCloseTripNoteModal = () => {
+    setShowTripNoteModal(false);
+    setEditingTripNoteId(null);
+    setNoteFieldErrors({});
+    setNoteFormError('');
+    setIsSavingTripNote(false);
+  };
 
   const handleOpenAddTripNote = () => {
     setEditingTripNoteId(null);
@@ -563,6 +583,8 @@ export default function TripPlanning({
     setNoteContent('');
     setNoteCategory('General');
     setNoteDate('');
+    setNoteFieldErrors({});
+    setNoteFormError('');
     setShowTripNoteModal(true);
   };
 
@@ -573,46 +595,72 @@ export default function TripPlanning({
     setNoteContent(note.content || '');
     setNoteCategory(note.category || 'General');
     setNoteDate(note.note_date || '');
+    setNoteFieldErrors({});
+    setNoteFormError('');
     setShowTripNoteModal(true);
   };
 
   const handleAddTripNote = async (e) => {
     e.preventDefault();
-    if (!noteContent.trim() || !selectedTrip) return;
-
-    const normalizedNoteDate = noteDate ? String(noteDate).trim() : null;
-
-    if (editingTripNoteId) {
-      const existing = notesList.find(n => String(n.id) === String(editingTripNoteId));
-      const updatedNote = {
-        ...(existing || { id: editingTripNoteId, trip_id: selectedTrip.id }),
-        title: noteTitle.trim() || 'Trip Note',
-        content: noteContent.trim(),
-        category: noteCategory,
-        note_date: normalizedNoteDate,
-        updated_at: new Date().toISOString()
-      };
-      await queueSyncAction('trip_notes', 'update', updatedNote);
-    } else {
-      const newNote = {
-        id: generateUUID(),
-        trip_id: selectedTrip.id,
-        title: noteTitle.trim() || 'Trip Note',
-        content: noteContent.trim(),
-        category: noteCategory,
-        note_date: normalizedNoteDate,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      };
-      await queueSyncAction('trip_notes', 'insert', newNote);
+    const validation = validateTripNoteInput({
+      title: noteTitle,
+      content: noteContent,
+      hasTrip: Boolean(selectedTrip),
+      isReadOnly: isReadOnlyTrip
+    });
+    if (!validation.valid) {
+      setNoteFieldErrors(validation.fieldErrors || {});
+      setNoteFormError(validation.formError || '');
+      if (validation.fieldErrors?.title) {
+        noteTitleRef.current?.focus();
+      } else if (validation.fieldErrors?.content) {
+        noteContentRef.current?.focus();
+      }
+      return;
     }
 
-    setEditingTripNoteId(null);
-    setNoteTitle('');
-    setNoteContent('');
-    setNoteCategory('General');
-    setNoteDate('');
-    setShowTripNoteModal(false);
+    setNoteFieldErrors({});
+    setNoteFormError('');
+    setIsSavingTripNote(true);
+    const normalizedNoteDate = noteDate ? String(noteDate).trim() : null;
+
+    try {
+      if (editingTripNoteId) {
+        const existing = notesList.find(n => String(n.id) === String(editingTripNoteId));
+        const updatedNote = {
+          ...(existing || { id: editingTripNoteId, trip_id: selectedTrip.id }),
+          title: validation.normalizedTitle,
+          content: validation.normalizedContent,
+          category: noteCategory,
+          note_date: normalizedNoteDate,
+          updated_at: new Date().toISOString()
+        };
+        await queueSyncAction('trip_notes', 'update', updatedNote);
+      } else {
+        const newNote = {
+          id: generateUUID(),
+          trip_id: selectedTrip.id,
+          title: validation.normalizedTitle,
+          content: validation.normalizedContent,
+          category: noteCategory,
+          note_date: normalizedNoteDate,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+        await queueSyncAction('trip_notes', 'insert', newNote);
+      }
+
+      setEditingTripNoteId(null);
+      setNoteTitle('');
+      setNoteContent('');
+      setNoteCategory('General');
+      setNoteDate('');
+      setShowTripNoteModal(false);
+    } catch (err) {
+      setNoteFormError(err?.message || 'Unable to save this trip note right now. Please try again.');
+    } finally {
+      setIsSavingTripNote(false);
+    }
   };
 
   const handleDeleteTripNote = async (id) => {
@@ -674,6 +722,41 @@ export default function TripPlanning({
   const [shareSendEmail, setShareSendEmail] = useState(true);
   const [shareLoading, setShareLoading] = useState(false);
   const [shareMsg, setShareMsg] = useState(null);
+
+  // Public Read-Only Shareable Link states (v8.3.0 C1)
+  const [publicLinkMeta, setPublicLinkMeta] = useState(null);
+  const [publicLinkLoading, setPublicLinkLoading] = useState(false);
+  const [publicLinkCopied, setPublicLinkCopied] = useState(false);
+  const [publicLinkIncludeNotes, setPublicLinkIncludeNotes] = useState(false);
+  const [publicLinkIncludeReservations, setPublicLinkIncludeReservations] = useState(false);
+  const [publicLinkIncludeWeather, setPublicLinkIncludeWeather] = useState(true);
+  const [publicLinkExpiryDays, setPublicLinkExpiryDays] = useState('30');
+
+  // Load active public share link metadata silently when opening an owned trip (also powers C2 print QR)
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentTrip?.id || !isTripOwner || !token || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setPublicLinkMeta(null);
+      return undefined;
+    }
+    fetch(`/api/trips/${currentTrip.id}/public-link`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        setPublicLinkMeta(data);
+        if (data.active) {
+          setPublicLinkIncludeNotes(Boolean(data.include_notes));
+          setPublicLinkIncludeReservations(Boolean(data.include_reservations));
+          setPublicLinkIncludeWeather(data.include_weather !== false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrip?.id, isTripOwner, token]);
 
   // Email Trip Summary & Settlement states
   const [emailSummaryRecipient, setEmailSummaryRecipient] = useState(userEmail || '');
@@ -1559,6 +1642,12 @@ export default function TripPlanning({
   // Custom Exchange rates inside Trip Editing
   const [targetCur, setTargetCur] = useState('');
   const [curRate, setCurRate] = useState('');
+  const [fxLoading, setFxLoading] = useState(false);
+  const [fxStatusMsg, setFxStatusMsg] = useState('');
+
+  useEffect(() => {
+    setFxStatusMsg('');
+  }, [selectedTrip?.id]);
 
   // Active planning sub-section toggle
   const [planSubTab, setPlanSubTab] = useState('itinerary'); // 'itinerary', 'budget'
@@ -3728,10 +3817,14 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     setShareMsg(null);
     setShareLoading(true);
     try {
-      const [dirRes, sharesRes] = await Promise.all([
+      const isOwnerNow = !targetTrip.shared_permission || targetTrip.shared_permission === 'owner';
+      const [dirRes, sharesRes, pubLinkRes] = await Promise.all([
         fetch('/api/users/directory', { headers: { Authorization: `Bearer ${token}` } }),
-        (!targetTrip.shared_permission || targetTrip.shared_permission === 'owner')
+        isOwnerNow
           ? fetch(`/api/trips/${targetTrip.id}/shares`, { headers: { Authorization: `Bearer ${token}` } })
+          : Promise.resolve(null),
+        isOwnerNow
+          ? fetch(`/api/trips/${targetTrip.id}/public-link`, { headers: { Authorization: `Bearer ${token}` } })
           : Promise.resolve(null)
       ]);
       if (dirRes && dirRes.ok) {
@@ -3745,10 +3838,115 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
           : (Array.isArray(sharesData?.shares) ? sharesData.shares : []);
         setTripSharesList(resolvedShares);
       }
+      if (pubLinkRes && pubLinkRes.ok) {
+        const pubData = await pubLinkRes.json();
+        setPublicLinkMeta(pubData);
+        if (pubData?.active) {
+          setPublicLinkIncludeNotes(Boolean(pubData.include_notes));
+          setPublicLinkIncludeReservations(Boolean(pubData.include_reservations));
+          setPublicLinkIncludeWeather(pubData.include_weather !== false);
+        }
+      }
     } catch (err) {
       console.error('Failed to load sharing directory:', err);
     } finally {
       setShareLoading(false);
+    }
+  };
+
+  const buildPublicShareFullUrl = (shareToken) => {
+    if (!shareToken || typeof window === 'undefined') return '';
+    return `${window.location.origin}/#/share/${encodeURIComponent(shareToken)}`;
+  };
+
+  const handleCreatePublicLink = async () => {
+    if (!currentTrip || !isTripOwner) return;
+    setPublicLinkLoading(true);
+    setShareMsg(null);
+    try {
+      const expiresInDays = publicLinkExpiryDays === 'never' ? null : Number(publicLinkExpiryDays);
+      const res = await fetch(`/api/trips/${currentTrip.id}/public-link`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          include_notes: publicLinkIncludeNotes,
+          include_reservations: publicLinkIncludeReservations,
+          include_weather: publicLinkIncludeWeather,
+          expiresInDays
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create public link');
+      setPublicLinkMeta(data);
+      setShareMsg({ type: 'success', text: 'Public read-only link created.' });
+    } catch (err) {
+      setShareMsg({ type: 'error', text: err.message });
+    } finally {
+      setPublicLinkLoading(false);
+    }
+  };
+
+  const handleUpdatePublicLink = async (patch) => {
+    if (!currentTrip || !isTripOwner || !publicLinkMeta?.active) return;
+    setPublicLinkLoading(true);
+    setShareMsg(null);
+    try {
+      const res = await fetch(`/api/trips/${currentTrip.id}/public-link`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify(patch)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update public link');
+      setPublicLinkMeta(data);
+      setPublicLinkIncludeNotes(Boolean(data.include_notes));
+      setPublicLinkIncludeReservations(Boolean(data.include_reservations));
+      setPublicLinkIncludeWeather(data.include_weather !== false);
+      if (patch.regenerate) {
+        setShareMsg({ type: 'success', text: 'Public link regenerated. The previous URL is now invalid.' });
+      }
+    } catch (err) {
+      setShareMsg({ type: 'error', text: err.message });
+    } finally {
+      setPublicLinkLoading(false);
+    }
+  };
+
+  const handleRevokePublicLink = async () => {
+    if (!currentTrip || !isTripOwner) return;
+    setPublicLinkLoading(true);
+    setShareMsg(null);
+    try {
+      const res = await fetch(`/api/trips/${currentTrip.id}/public-link`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to revoke public link');
+      setPublicLinkMeta({ active: false });
+      setShareMsg({ type: 'success', text: 'Public link revoked immediately.' });
+    } catch (err) {
+      setShareMsg({ type: 'error', text: err.message });
+    } finally {
+      setPublicLinkLoading(false);
+    }
+  };
+
+  const handleCopyPublicLink = async () => {
+    const url = buildPublicShareFullUrl(publicLinkMeta?.share_token);
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      setPublicLinkCopied(true);
+      setTimeout(() => setPublicLinkCopied(false), 2000);
+    } catch (_) {
+      window.prompt('Copy public trip link:', url);
     }
   };
 
@@ -4760,21 +4958,169 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
     setShowMainTravelForm(true);
   };
 
-  // Add Custom Exchange Rate
+  // Add or Update Custom Exchange Rate (in-place upsert + manual metadata)
   const handleAddRate = async (e) => {
     e.preventDefault();
     if (!targetCur || !curRate || !selectedTrip) return;
 
-    const newRate = {
-      id: generateUUID(),
-      trip_id: selectedTrip.id,
-      currency: targetCur.toUpperCase(),
-      rate: parseFloat(curRate)
-    };
+    const normCur = String(targetCur).trim().toUpperCase();
+    const numericRate = parseFloat(curRate);
+    if (!normCur || !Number.isFinite(numericRate) || numericRate <= 0) return;
 
-    await queueSyncAction('trip_currency_rates', 'insert', newRate);
+    const existingRate = rates.find(
+      (r) => String(r.trip_id) === String(selectedTrip.id) && String(r.currency || '').toUpperCase() === normCur
+    );
+
+    if (existingRate) {
+      await queueSyncAction('trip_currency_rates', 'update', {
+        ...existingRate,
+        currency: normCur,
+        rate: numericRate
+      });
+    } else {
+      await queueSyncAction('trip_currency_rates', 'insert', {
+        id: generateUUID(),
+        trip_id: selectedTrip.id,
+        currency: normCur,
+        rate: numericRate
+      });
+    }
+
+    const existingNotes = safeParseNotes(selectedTrip.notes);
+    const prevFxMeta = existingNotes.fxMeta && typeof existingNotes.fxMeta === 'object' ? existingNotes.fxMeta : {};
+    const prevByCur = prevFxMeta.byCurrency && typeof prevFxMeta.byCurrency === 'object' ? prevFxMeta.byCurrency : {};
+
+    await handleUpdateTripConfig({
+      fxMeta: {
+        ...prevFxMeta,
+        baseCurrency,
+        byCurrency: {
+          ...prevByCur,
+          [normCur]: {
+            rate: numericRate,
+            fetchedAt: null,
+            source: 'Manual',
+            isManual: true
+          }
+        }
+      }
+    });
+
     setTargetCur('');
     setCurRate('');
+    setFxStatusMsg(`Saved manual rate: 1 ${normCur} = ${numericRate} ${baseCurrency}`);
+  };
+
+  // 1-Click Live Currency Exchange Rate Refresh (v8.3.0 — C3)
+  const handleFetchLiveFxRates = async (explicitSymbols = null) => {
+    if (!selectedTrip || isReadOnlyTrip) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setFxStatusMsg('You are offline — connect to the internet to fetch live exchange rates.');
+      return;
+    }
+
+    const tripSavedRates = rates.filter((r) => String(r.trip_id) === String(selectedTrip.id));
+    const eligibility = evaluateFxRefreshEligibility({
+      trip: selectedTrip,
+      baseCurrency,
+      savedCurrencies: tripSavedRates.map((r) => r.currency),
+      expenseCurrencies: tripExpensesList.map((e) => e.currency),
+      selectedCurrency: targetCur,
+      isReadOnlyTrip
+    });
+
+    if (!eligibility.canShowLiveRefresh) return;
+    const symbols = Array.isArray(explicitSymbols) && explicitSymbols.length > 0
+      ? explicitSymbols
+      : eligibility.coveredCurrencies;
+    if (symbols.length === 0) return;
+
+    setFxLoading(true);
+    setFxStatusMsg('');
+    try {
+      const qs = new URLSearchParams({
+        base: baseCurrency,
+        symbols: symbols.join(',')
+      });
+      const res = await fetch(`/api/fx/rates?${qs.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      const data = await res.json().catch(() => ({}));
+      const rateMap = data?.ratesToBase || data?.rates;
+      if (!res.ok || !rateMap || typeof rateMap !== 'object') {
+        throw new Error(data?.error || 'Live exchange rate service is temporarily unavailable.');
+      }
+
+      const fetchedAt = data.fetchedAt || new Date().toISOString();
+      const sourceLabel = data.source || 'Live FX';
+      const existingNotes = safeParseNotes(selectedTrip.notes);
+      const prevFxMeta = existingNotes.fxMeta && typeof existingNotes.fxMeta === 'object' ? existingNotes.fxMeta : {};
+      const nextByCur = {
+        ...(prevFxMeta.byCurrency && typeof prevFxMeta.byCurrency === 'object' ? prevFxMeta.byCurrency : {})
+      };
+
+      let updatedCount = 0;
+      for (const [curCode, rateNum] of Object.entries(rateMap)) {
+        const normCur = String(curCode || '').trim().toUpperCase();
+        const parsedRate = Number(rateNum);
+        if (!normCur || !Number.isFinite(parsedRate) || parsedRate <= 0) continue;
+
+        const existingRow = tripSavedRates.find(
+          (r) => String(r.currency || '').toUpperCase() === normCur
+        );
+        if (existingRow) {
+          await queueSyncAction('trip_currency_rates', 'update', {
+            ...existingRow,
+            currency: normCur,
+            rate: parsedRate
+          });
+        } else {
+          await queueSyncAction('trip_currency_rates', 'insert', {
+            id: generateUUID(),
+            trip_id: selectedTrip.id,
+            currency: normCur,
+            rate: parsedRate
+          });
+        }
+        nextByCur[normCur] = {
+          rate: parsedRate,
+          fetchedAt,
+          rateDate: data.dateByCurrency?.[normCur] || data.date || null,
+          source: data.sourceByCurrency?.[normCur] || sourceLabel,
+          isManual: false
+        };
+        updatedCount += 1;
+      }
+
+      if (updatedCount > 0) {
+        await handleUpdateTripConfig({
+          fxMeta: {
+            ...prevFxMeta,
+            baseCurrency: data.base || baseCurrency,
+            lastFetchedAt: fetchedAt,
+            rateDate: data.date || null,
+            source: sourceLabel,
+            byCurrency: nextByCur
+          }
+        });
+
+        const normTarget = String(targetCur || '').trim().toUpperCase();
+        if (normTarget && rateMap[normTarget] !== undefined) {
+          setCurRate(String(rateMap[normTarget]));
+        }
+
+        const formattedTime = formatFxFetchedTimestamp(fetchedAt);
+        setFxStatusMsg(
+          `Updated ${updatedCount} ${updatedCount === 1 ? 'rate' : 'rates'} (${sourceLabel}) · ${formattedTime}`
+        );
+      } else {
+        setFxStatusMsg('No covered currency rates were returned for the selected currencies.');
+      }
+    } catch (err) {
+      setFxStatusMsg(err?.message || 'Failed to fetch live exchange rates.');
+    } finally {
+      setFxLoading(false);
+    }
   };
 
   // Sanitize for_member so literal "null" strings or self-references are treated as null
@@ -7410,6 +7756,7 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               onOpenMapWorkspace={() => setShow3ColumnWorkspace(true)}
               onStartTripMode={onStartTripMode ? handleLaunchTripModeForTrip : undefined}
               onOpenShareModal={openShareModal}
+              hasActivePublicLink={Boolean(publicLinkMeta?.active)}
               onOpenLinkAlbum={() => {
                 setEditingTripAlbum(null);
                 setShowTripImmichModal(true);
@@ -7439,31 +7786,29 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               />
             </div>
 
-            {/* Print Header (Visible only when printing) */}
-            <div className="print-only" style={{ display: 'none', padding: '24px', borderBottom: '2px solid #000' }}>
-              <h1 style={{ color: '#000', margin: '0 0 6px 0' }}>{currentTrip.name}</h1>
-              <p style={{ margin: '0 0 4px 0', color: '#222' }}>
-                Trip Duration: {formatStartDate(currentTrip.start_date)} ({currentTrip.length || 1} {currentTrip.length === 1 ? 'day' : 'days'})
-              </p>
-              {(() => {
+            {/* Editorial Magazine-Grade Print / PDF Masthead (Visible only when printing) */}
+            <TripPrintMasthead
+              title={currentTrip.name}
+              description={getTripNotesDescription(currentTrip)}
+              startDate={currentTrip.start_date}
+              endDate={currentTrip.end_date}
+              lengthDays={currentTrip.length || itineraryDays.length || 1}
+              destinations={currentTripDestinationNames}
+              travelers={(() => {
                 const compIds = safeParseArray(currentTrip?.companions);
-                const matched = people.filter(p => safeIncludes(compIds, p.id));
-                if (matched.length === 0 && !tripSplitConfig.isSplitConfigured) return null;
-                return (
-                  <p style={{ margin: '4px 0 0 0', fontSize: '0.85rem', color: '#333' }}>
-                    {matched.length > 0 && (
-                      <span><b>Travelers:</b> Me, {matched.map(p => p.name).join(', ')}</span>
-                    )}
-                    {tripSplitConfig.isSplitConfigured && (
-                      <span style={{ marginLeft: matched.length > 0 ? '16px' : 0 }}>
-                        <b>Expense Split ({tripSplitConfig.splitCount}-way Main Members):</b> {tripSplitConfig.mainMemberIds.map(id => getMemberName(id)).join(', ')}
-                      </span>
-                    )}
-                  </p>
-                );
+                const matched = people.filter(p => safeIncludes(compIds, p.id)).map(p => p.name);
+                return tripSplitConfig.includeOwner ? ['Me', ...matched] : matched;
               })()}
-              <hr style={{ margin: '12px 0 0 0' }} />
-            </div>
+              stopsCount={itineraries.filter(i => String(i.trip_id) === String(selectedTrip.id)).length}
+              plannedKm={tripFullPlannedRouteDistanceKm}
+              bookingsCount={reservations.filter(r => String(r.trip_id) === String(selectedTrip.id)).length}
+              publicShareUrl={
+                publicLinkMeta?.active && publicLinkMeta?.share_token
+                  ? buildPublicShareFullUrl(publicLinkMeta.share_token)
+                  : null
+              }
+              isPublicView={false}
+            />
 
             {/* Tabbed Hybrid Workspace Stage */}
             <div className="dialog-body trip-tab-panels-stage" style={{ flexGrow: 1, padding: 0, maxHeight: 'none', overflowY: 'visible' }}>
@@ -7854,35 +8199,173 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                     </div>
                   )}
 
-                  {showRatesForm && getTripIsInternational(selectedTrip) && (
-                    <div className="no-print" style={{ background: 'rgba(255,255,255,0.02)', padding: '16px', borderRadius: '4px', border: '1px solid var(--border-glass)', marginTop: '16px' }}>
-                      <h4 style={{ marginBottom: '8px', fontSize: '0.9rem' }}>Convert Currencies manually (Base: {baseCurrency})</h4>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
-                        {rates.filter(r => r.trip_id === selectedTrip.id).map(r => (
-                          <span key={r.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: 'rgba(255,255,255,0.05)', padding: '2px 8px', borderRadius: '4px', fontSize: '0.8rem' }}>
-                            1 {r.currency} = {r.rate} {baseCurrency}
-                            <X size={12} style={{ cursor: 'pointer' }} onClick={() => queueSyncAction('trip_currency_rates', 'delete', { id: r.id })} />
-                          </span>
-                        ))}
+                  {/* International Exchange Rates Summary Strip (Visible even when Completed / Past End Date) */}
+                  {(() => {
+                    const tripSavedRates = rates.filter((r) => String(r.trip_id) === String(selectedTrip.id));
+                    const fxEligibility = evaluateFxRefreshEligibility({
+                      trip: selectedTrip,
+                      baseCurrency,
+                      savedCurrencies: tripSavedRates.map((r) => r.currency),
+                      expenseCurrencies: tripExpensesList.map((e) => e.currency),
+                      selectedCurrency: showRatesForm ? targetCur : '',
+                      isReadOnlyTrip
+                    });
+                    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+                    if (!fxEligibility.isInternational) return null;
+                    if (tripSavedRates.length === 0 && !fxEligibility.canShowLiveRefresh && !showRatesForm) return null;
+
+                    return (
+                      <div className="tb-fx-strip no-print">
+                        <div className="tb-fx-strip-head">
+                          <div className="tb-fx-strip-title-wrap">
+                            <span className="tb-fx-strip-title">
+                              💱 Exchange Rates (Base: {baseCurrency})
+                            </span>
+                            {fxEligibility.isFrozenHistorical && (
+                              <span className="tb-fx-frozen-badge">
+                                {fxEligibility.isCompleted ? 'Trip Completed · Historical Rate' : 'Past End Date · Historical Rate'}
+                              </span>
+                            )}
+                            {fxEligibility.formattedLastFetchedAt && (
+                              <span className="tb-fx-timestamp">
+                                Last fetched: {fxEligibility.formattedLastFetchedAt}
+                                {fxEligibility.fxMeta?.source ? ` · ${fxEligibility.fxMeta.source}` : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {fxEligibility.canShowLiveRefresh && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary tb-fx-fetch-btn"
+                              onClick={() => handleFetchLiveFxRates()}
+                              disabled={fxLoading || isOfflineNow}
+                              title={
+                                isOfflineNow
+                                  ? 'Requires internet connection'
+                                  : `Fetch live rates for ${fxEligibility.coveredCurrencies.join(', ')}`
+                              }
+                            >
+                              <RefreshCw size={13} className={fxLoading ? 'spin' : ''} aria-hidden="true" />
+                              <span>{fxLoading ? 'Fetching...' : 'Fetch Live Rates'}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {tripSavedRates.length > 0 && (
+                          <div className="tb-fx-chips">
+                            {tripSavedRates.map((r) => {
+                              const curCode = String(r.currency || '').toUpperCase();
+                              const curMeta = fxEligibility.metaByCurrency[curCode];
+                              const fetchedStamp = curMeta?.fetchedAt ? formatFxFetchedTimestamp(curMeta.fetchedAt) : '';
+                              return (
+                                <div key={r.id} className="tb-fx-chip">
+                                  <button
+                                    type="button"
+                                    className="tb-fx-chip-main"
+                                    disabled={isReadOnlyTrip}
+                                    onClick={() => {
+                                      if (isReadOnlyTrip) return;
+                                      setTargetCur(curCode);
+                                      setCurRate(String(r.rate));
+                                      setShowRatesForm(true);
+                                      setShowBudgetLimitForm(false);
+                                      setShowAddExpenseForm(false);
+                                    }}
+                                    title={isReadOnlyTrip ? undefined : 'Click to edit manual rate'}
+                                  >
+                                    <span className="tb-fx-chip-rate">
+                                      1 {curCode} = {r.rate} {baseCurrency}
+                                    </span>
+                                    <span className="tb-fx-chip-meta">
+                                      {fetchedStamp
+                                        ? `Fetched ${fetchedStamp}`
+                                        : (curMeta?.isManual ? 'Manual' : 'Saved')}
+                                    </span>
+                                  </button>
+                                  {!isReadOnlyTrip && !fxEligibility.isFrozenHistorical && (
+                                    <button
+                                      type="button"
+                                      className="tb-fx-chip-del"
+                                      onClick={() => queueSyncAction('trip_currency_rates', 'delete', { id: r.id })}
+                                      aria-label={`Remove ${curCode} exchange rate`}
+                                    >
+                                      <X size={12} aria-hidden="true" />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {fxStatusMsg && (
+                          <p className="tb-fx-status-msg" role="status">{fxStatusMsg}</p>
+                        )}
                       </div>
-                      <form onSubmit={(e) => { handleAddRate(e); setShowRatesForm(false); }} style={{ display: 'flex', gap: '8px', alignItems: 'flex-end' }}>
-                        <div style={{ flex: 1 }}>
-                          <label style={{ fontSize: '0.75rem' }}>Currency</label>
-                          <SearchableSelect
-                            options={getBrowserCurrencies()}
-                            value={targetCur}
-                            onChange={(val) => setTargetCur(val)}
-                            placeholder="Select currency..."
-                          />
+                    );
+                  })()}
+
+                  {showRatesForm && getTripIsInternational(selectedTrip) && (() => {
+                    const tripSavedRates = rates.filter((r) => String(r.trip_id) === String(selectedTrip.id));
+                    const formFxEligibility = evaluateFxRefreshEligibility({
+                      trip: selectedTrip,
+                      baseCurrency,
+                      savedCurrencies: tripSavedRates.map((r) => r.currency),
+                      expenseCurrencies: tripExpensesList.map((e) => e.currency),
+                      selectedCurrency: targetCur,
+                      isReadOnlyTrip
+                    });
+                    const normTarget = String(targetCur || '').trim().toUpperCase();
+                    const selectedNotCovered = Boolean(normTarget && normTarget !== baseCurrency && !isFxCurrencyCovered(normTarget));
+                    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+                    return (
+                      <div className="no-print" style={{ background: 'rgba(255,255,255,0.02)', padding: '16px', borderRadius: '8px', border: '1px solid var(--border-glass)', marginTop: '14px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                          <h4 style={{ margin: 0, fontSize: '0.9rem' }}>Add or Override Exchange Rate (Base: {baseCurrency})</h4>
+                          {formFxEligibility.canShowLiveRefresh && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary tb-fx-fetch-btn"
+                              onClick={() => handleFetchLiveFxRates(
+                                normTarget && isFxCurrencyCovered(normTarget) && normTarget !== baseCurrency
+                                  ? [normTarget, ...formFxEligibility.coveredCurrencies.filter((c) => c !== normTarget)]
+                                  : formFxEligibility.coveredCurrencies
+                              )}
+                              disabled={fxLoading || isOfflineNow}
+                              title={isOfflineNow ? 'Requires internet connection' : 'Fetch live exchange rate'}
+                            >
+                              <RefreshCw size={13} className={fxLoading ? 'spin' : ''} aria-hidden="true" />
+                              <span>{fxLoading ? 'Fetching...' : 'Fetch Live Rates'}</span>
+                            </button>
+                          )}
                         </div>
-                        <div style={{ flex: 1 }}>
-                          <label style={{ fontSize: '0.75rem' }}>Conversion Rate (to {baseCurrency})</label>
-                          <input type="number" step="any" className="form-control" placeholder="e.g. 1.08" value={curRate} onChange={(e) => setCurRate(e.target.value)} required />
-                        </div>
-                        <button type="submit" className="btn btn-primary" style={{ width: 'auto', padding: '10px 16px' }}>Add Rate</button>
-                      </form>
-                    </div>
-                  )}
+                        {selectedNotCovered && (
+                          <p style={{ margin: '0 0 10px', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                            Live rates are not available for {normTarget} in this version — enter the conversion rate manually below.
+                          </p>
+                        )}
+                        <form onSubmit={(e) => { handleAddRate(e); setShowRatesForm(false); }} style={{ display: 'flex', gap: '8px', alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                          <div style={{ flex: '1 1 180px' }}>
+                            <label style={{ fontSize: '0.75rem' }}>Currency</label>
+                            <SearchableSelect
+                              options={getBrowserCurrencies()}
+                              value={targetCur}
+                              onChange={(val) => setTargetCur(val)}
+                              placeholder="Select currency..."
+                            />
+                          </div>
+                          <div style={{ flex: '1 1 160px' }}>
+                            <label style={{ fontSize: '0.75rem' }}>Conversion Rate (1 Foreign = ? {baseCurrency})</label>
+                            <input type="number" step="any" className="form-control" placeholder="e.g. 1.08" value={curRate} onChange={(e) => setCurRate(e.target.value)} required />
+                          </div>
+                          <button type="submit" className="btn btn-primary" style={{ width: 'auto', padding: '10px 16px' }}>Save Rate</button>
+                        </form>
+                      </div>
+                    );
+                  })()}
 
                   {showAddExpenseForm && (
                     <div className="no-print" style={{ background: 'rgba(255,255,255,0.02)', padding: '16px', borderRadius: '4px', border: '1px solid var(--border-glass)', marginTop: '16px' }}>
@@ -8796,20 +9279,44 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               <h3 style={{ margin: 0, fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <FileText size={18} style={{ color: 'var(--accent-primary)' }} /> {editingTripNoteId ? 'Edit Trip Note' : 'Add Trip Note'}
               </h3>
-              <X size={20} style={{ cursor: 'pointer' }} onClick={() => { setShowTripNoteModal(false); setEditingTripNoteId(null); }} />
+              <X size={20} style={{ cursor: 'pointer' }} onClick={handleCloseTripNoteModal} />
             </div>
 
-            <form onSubmit={handleAddTripNote} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <form noValidate onSubmit={handleAddTripNote} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {noteFormError && (
+                <div className="tb-form-error-banner" role="alert">
+                  <AlertCircle size={15} role="img" aria-label="Error" />
+                  <span>{noteFormError}</span>
+                </div>
+              )}
+
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Title</label>
+                <label htmlFor="tb-plan-note-title" style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Title <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(optional — defaults to &ldquo;Trip Note&rdquo;)</span>
+                </label>
                 <input
+                  ref={noteTitleRef}
+                  id="tb-plan-note-title"
                   type="text"
-                  className="form-control"
+                  className={`form-control${noteFieldErrors.title ? ' tb-input-invalid' : ''}`}
                   placeholder="e.g. Flight Info, Packing List..."
                   value={noteTitle}
-                  onChange={(e) => setNoteTitle(e.target.value)}
+                  aria-invalid={noteFieldErrors.title ? 'true' : 'false'}
+                  aria-describedby={noteFieldErrors.title ? 'tb-plan-note-title-error' : undefined}
+                  onChange={(e) => {
+                    setNoteTitle(e.target.value);
+                    if (noteFieldErrors.title) {
+                      setNoteFieldErrors((prev) => ({ ...prev, title: undefined }));
+                    }
+                  }}
                   autoFocus
                 />
+                {noteFieldErrors.title && (
+                  <p id="tb-plan-note-title-error" className="tb-field-error" role="alert">
+                    <AlertCircle size={13} role="img" aria-label="Error" />
+                    <span>{noteFieldErrors.title}</span>
+                  </p>
+                )}
               </div>
 
               <div className="form-group">
@@ -8848,23 +9355,38 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
               )}
 
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>
+                <label htmlFor="tb-plan-note-content" style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Note Details *</label>
                 <textarea
-                  className="form-control"
+                  ref={noteContentRef}
+                  id="tb-plan-note-content"
+                  className={`form-control${noteFieldErrors.content ? ' tb-input-invalid' : ''}`}
                   rows="4"
-                  required
                   placeholder="Write your travel notes, flight booking numbers, or reflections here..."
                   value={noteContent}
-                  onChange={(e) => setNoteContent(e.target.value)}
+                  aria-invalid={noteFieldErrors.content ? 'true' : 'false'}
+                  aria-describedby={noteFieldErrors.content ? 'tb-plan-note-content-error' : undefined}
+                  onChange={(e) => {
+                    setNoteContent(e.target.value);
+                    if (noteFieldErrors.content) {
+                      setNoteFieldErrors((prev) => ({ ...prev, content: undefined }));
+                    }
+                    if (noteFormError) setNoteFormError('');
+                  }}
                 />
+                {noteFieldErrors.content && (
+                  <p id="tb-plan-note-content-error" className="tb-field-error" role="alert">
+                    <AlertCircle size={13} role="img" aria-label="Error" />
+                    <span>{noteFieldErrors.content}</span>
+                  </p>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => { setShowTripNoteModal(false); setEditingTripNoteId(null); }}>
+                <button type="button" className="btn btn-secondary" onClick={handleCloseTripNoteModal}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={!noteContent.trim()}>
-                  {editingTripNoteId ? 'Update Note' : 'Save Note'}
+                <button type="submit" className="btn btn-primary" disabled={isSavingTripNote}>
+                  {isSavingTripNote ? 'Saving...' : (editingTripNoteId ? 'Update Note' : 'Save Note')}
                 </button>
               </div>
             </form>
@@ -9156,6 +9678,176 @@ Preferences / Interests (Optional): Sightseeing, iconic landmarks, local food, a
                       })}
                     </div>
                   )}
+                </div>
+
+                {/* Public Read-Only Shareable Link Section (v8.3.0 C1) */}
+                <div style={{
+                  marginTop: '20px',
+                  paddingTop: '18px',
+                  borderTop: '1px solid var(--border-glass)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Globe size={15} style={{ color: 'var(--accent-primary)' }} aria-hidden="true" />
+                      Public Read-Only Link (No Account Required)
+                    </div>
+                    {publicLinkMeta?.active && (
+                      <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(16, 185, 129, 0.14)', color: 'var(--accent-emerald-text)', fontWeight: 600 }}>
+                        Active · {publicLinkMeta.view_count || 0} {publicLinkMeta.view_count === 1 ? 'view' : 'views'}
+                      </span>
+                    )}
+                  </div>
+
+                  <p style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', margin: '0 0 12px 0', lineHeight: 1.45, display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
+                    <ShieldCheck size={14} style={{ color: '#10b981', flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
+                    <span>
+                      Share a clean read-only itinerary &amp; map with friends or family. Home addresses, expenses, splits, GPS tracks, private Immich URLs, ticket files, and confirmation #s are always stripped.
+                    </span>
+                  </p>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', background: 'var(--bg-app)', borderRadius: '8px', border: '1px solid var(--border-glass)' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: 'var(--text-primary)', cursor: 'pointer', margin: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={publicLinkIncludeWeather}
+                        disabled={publicLinkLoading}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setPublicLinkIncludeWeather(next);
+                          if (publicLinkMeta?.active) handleUpdatePublicLink({ include_weather: next });
+                        }}
+                      />
+                      <span>Include weather forecast / seasonal averages</span>
+                    </label>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: 'var(--text-primary)', cursor: 'pointer', margin: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={publicLinkIncludeNotes}
+                        disabled={publicLinkLoading}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setPublicLinkIncludeNotes(next);
+                          if (publicLinkMeta?.active) handleUpdatePublicLink({ include_notes: next });
+                        }}
+                      />
+                      <span>Include Trip Notes &amp; Checklists</span>
+                    </label>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: 'var(--text-primary)', cursor: 'pointer', margin: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={publicLinkIncludeReservations}
+                        disabled={publicLinkLoading}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setPublicLinkIncludeReservations(next);
+                          if (publicLinkMeta?.active) handleUpdatePublicLink({ include_reservations: next });
+                        }}
+                      />
+                      <span>Include Bookings Summary (files &amp; confirmation #s always hidden)</span>
+                    </label>
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
+                      <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', margin: 0 }}>
+                        <span>Link Expiry:</span>
+                        <select
+                          className="form-control"
+                          value={publicLinkExpiryDays}
+                          disabled={publicLinkLoading}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPublicLinkExpiryDays(val);
+                            if (publicLinkMeta?.active) {
+                              handleUpdatePublicLink({ expiresInDays: val === 'never' ? null : Number(val) });
+                            }
+                          }}
+                          style={{ width: 'auto', height: '28px', padding: '2px 8px', fontSize: '0.75rem' }}
+                        >
+                          <option value="7">7 days</option>
+                          <option value="30">30 days</option>
+                          <option value="90">90 days</option>
+                          <option value="never">Never</option>
+                        </select>
+                      </label>
+
+                      {!publicLinkMeta?.active && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={publicLinkLoading}
+                          onClick={handleCreatePublicLink}
+                          style={{ width: 'auto', padding: '6px 14px', fontSize: '0.78rem', height: '32px' }}
+                        >
+                          <Link2 size={13} aria-hidden="true" />
+                          <span>{publicLinkLoading ? 'Creating...' : 'Create Public Link'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {publicLinkMeta?.active && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px', paddingTop: '10px', borderTop: '1px solid var(--border-glass)' }}>
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                          <input
+                            type="text"
+                            readOnly
+                            className="form-control"
+                            value={buildPublicShareFullUrl(publicLinkMeta.share_token)}
+                            onFocus={(e) => e.target.select()}
+                            aria-label="Public shareable link URL"
+                            style={{ flex: 1, fontSize: '0.75rem', height: '32px', padding: '4px 8px' }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={handleCopyPublicLink}
+                            style={{ width: 'auto', padding: '5px 10px', fontSize: '0.75rem', height: '32px', whiteSpace: 'nowrap' }}
+                          >
+                            <Copy size={13} aria-hidden="true" />
+                            <span>{publicLinkCopied ? 'Copied!' : 'Copy'}</span>
+                          </button>
+                        </div>
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                            {publicLinkMeta.expires_at
+                              ? `Expires ${formatAppDate(publicLinkMeta.expires_at.slice(0, 10))}`
+                              : 'Does not expire until revoked'}
+                          </span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                            <a
+                              href={buildPublicShareFullUrl(publicLinkMeta.share_token)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn btn-secondary"
+                              style={{ width: 'auto', padding: '4px 9px', fontSize: '0.73rem', textDecoration: 'none' }}
+                            >
+                              <ExternalLink size={12} aria-hidden="true" /> Preview
+                            </a>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              disabled={publicLinkLoading}
+                              onClick={() => handleUpdatePublicLink({ regenerate: true })}
+                              style={{ width: 'auto', padding: '4px 9px', fontSize: '0.73rem' }}
+                              title="Generate a new token and invalidate the old link"
+                            >
+                              <RefreshCw size={12} aria-hidden="true" /> Regenerate
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger"
+                              disabled={publicLinkLoading}
+                              onClick={handleRevokePublicLink}
+                              style={{ width: 'auto', padding: '4px 9px', fontSize: '0.73rem' }}
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </>
             ) : (

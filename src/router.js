@@ -37,7 +37,8 @@ export function parseRoute() {
     tripSlug: null,
     tripMode: false,
     guideSlug: null,
-    subTab: null
+    subTab: null,
+    shareToken: null
   };
 
   if (parts.length === 0) {
@@ -45,6 +46,13 @@ export function parseRoute() {
   }
 
   const primary = parts[0].toLowerCase();
+
+  if (primary === 'share' && parts[1]) {
+    route.tab = 'public_share';
+    // Preserve exact case-sensitive base64url token (never slugify)
+    route.shareToken = decodeURIComponent(parts[1]);
+    return route;
+  }
 
   if (primary === 'home') {
     route.tab = 'home';
@@ -88,6 +96,10 @@ export function parseRoute() {
 }
 
 export function buildHash(tab, { type = null, name = null } = {}) {
+  if (tab === 'public_share' && name) {
+    return `#/share/${encodeURIComponent(String(name))}`;
+  }
+
   const slug = slugify(name);
 
   if (tab === 'home') {

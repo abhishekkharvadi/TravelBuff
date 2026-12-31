@@ -475,8 +475,8 @@ export default function TripItineraryHierarchyView({
                         </span>
                       </button>
 
-                      {/* Smooth In-Place Expanded Detail Panel */}
-                      {isExpanded && (
+                      {/* Smooth In-Place Expanded Detail Panel (auto-revealed in @media print) */}
+                      {isExpanded ? (
                         <div className="tb-hier-stop-detail">
                           <div className="tb-hier-stop-detail-top">
                             {stopPhoto && (
@@ -623,7 +623,19 @@ export default function TripItineraryHierarchyView({
                             )}
                           </div>
                         </div>
-                      )}
+                      ) : (place?.address || place?.notes || el.itemObj?.notes) ? (
+                        <div className="tb-hier-stop-detail tb-print-reveal-detail">
+                          <div className="tb-hier-stop-detail-copy">
+                            {place?.address && (
+                              <p className="tb-hier-stop-address">{place.address}</p>
+                            )}
+                            {place?.notes && <p className="tb-hier-stop-lib-desc">{place.notes}</p>}
+                            {el.itemObj?.notes && (
+                              <p className="tb-hier-stop-trip-note">Note: {el.itemObj.notes}</p>
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   )}
                 </li>

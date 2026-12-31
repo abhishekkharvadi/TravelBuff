@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import { trackApiCall } from '../utils/apiTracker.js';
 import { getDayColor } from '../utils/dayColors.js';
 import { calculateGpsOffRouteStatus } from '../utils/geoUtils.js';
@@ -266,7 +268,7 @@ export default function MapView({
       return !isNaN(lat) && !isNaN(lng);
     });
 
-    if (mapInstanceRef.current && window.L) {
+    if (mapInstanceRef.current && L) {
       try {
         mapInstanceRef.current.invalidateSize();
         const markerArray = Object.values(leafletMarkersRef.current);
@@ -278,7 +280,7 @@ export default function MapView({
               mapInstanceRef.current.setView([lat, lng], 13);
             }
           } else {
-            const group = new window.L.featureGroup(markerArray);
+            const group = new L.featureGroup(markerArray);
             if (group.getBounds().isValid()) {
               mapInstanceRef.current.fitBounds(group.getBounds().pad(0.12));
             }
@@ -746,7 +748,6 @@ export default function MapView({
 
       // Initialize Leaflet if not created yet
       if (!mapInstanceRef.current && mapContainerRef.current) {
-        const L = window.L;
         if (!L) return;
 
         const map = L.map(mapContainerRef.current).setView([20, 0], 2);
@@ -762,7 +763,6 @@ export default function MapView({
       }
 
       const map = mapInstanceRef.current;
-      const L = window.L;
       
       if (!map || !L) return;
 

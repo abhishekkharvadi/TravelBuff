@@ -1,4 +1,4 @@
-const CACHE_NAME = 'travelbuff-v8.2.0';
+const CACHE_NAME = 'travelbuff-v8.3.0-1';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -6,22 +6,38 @@ const ASSETS_TO_CACHE = [
   '/favicon.svg',
   '/icon-192.png',
   '/icon-512.png',
-  'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap',
-  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
-  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
+  '/fonts/inter-var-latin.woff2',
+  '/fonts/outfit-var-latin.woff2'
 ];
 
-// Helper to extract and cache Vite assets from index.html
-async function cacheAssetsFromHtml(cache, htmlText) {
+// Guard against ever caching Vite dev-server HTML documents (prevents dev/prod cache poisoning on :3000)
+function isViteDevHtml(htmlText) {
+  return typeof htmlText === 'string' && (
+    htmlText.includes('/@vite/client') ||
+    htmlText.includes('/@react-refresh') ||
+    htmlText.includes('/src/main.jsx')
+  );
+}
+
+// Extract hashed Vite asset URLs referenced in index.html
+function extractAssetsFromHtml(htmlText) {
   const assetRegex = /(?:src|href)=["'](\/assets\/[^"']+)["']/g;
   let match;
   const assetUrls = [];
   while ((match = assetRegex.exec(htmlText)) !== null) {
     assetUrls.push(match[1]);
   }
+  return Array.from(new Set(assetUrls)).sort();
+}
+
+// Helper to extract and cache Vite assets from index.html
+async function cacheAssetsFromHtml(cache, htmlText) {
+  const assetUrls = extractAssetsFromHtml(htmlText);
   await Promise.allSettled(
     assetUrls.map(async (assetUrl) => {
       try {
+        const existing = await cache.match(assetUrl);
+        if (existing) return;
         const res = await fetch(assetUrl);
         if (res && res.status === 200) {
           await cache.put(assetUrl, res);
@@ -33,11 +49,13 @@ async function cacheAssetsFromHtml(cache, htmlText) {
   );
 }
 
-// Helper to pre-cache critical entry + offline Trip Mode lazy chunks from build manifest
+// Helper to pre-cache critical entry + HomePage + offline TripMode lazy chunks from build manifest
 async function cacheAssetsFromPrecacheManifest(cache) {
   try {
     const manifestRes = await fetch('/precache-manifest.json', { cache: 'no-store' });
     if (!manifestRes || manifestRes.status !== 200) return;
+    const contentType = String(manifestRes.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) return;
     const manifest = await manifestRes.json();
     const assetUrls = Array.isArray(manifest?.assets) ? manifest.assets : [];
     await Promise.allSettled(
@@ -59,21 +77,67 @@ async function cacheAssetsFromPrecacheManifest(cache) {
   }
 }
 
-// Install Event - Pre-cache core app shell & bundled JS/CSS with resilient error handling
+// Notify controlled window clients when a newer app shell bundle is ready
+async function notifyClientsUpdateReady() {
+  try {
+    const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windowClients) {
+      client.postMessage({ type: 'TB_APP_UPDATE_READY' });
+    }
+  } catch (_) {}
+}
+
+// Background revalidation for Option 2A Instant Cache-First HTML Shell
+async function revalidateHtmlShell(cachedHtmlResponse) {
+  try {
+    const networkResponse = await fetch('/index.html', { cache: 'no-store' });
+    if (!networkResponse || networkResponse.status !== 200) return;
+
+    const freshCloneForText = networkResponse.clone();
+    const freshText = await freshCloneForText.text();
+    if (isViteDevHtml(freshText)) return;
+
+    const freshSig = extractAssetsFromHtml(freshText).join('|');
+
+    let prevSig = '';
+    if (cachedHtmlResponse) {
+      try {
+        const prevText = await cachedHtmlResponse.text();
+        prevSig = extractAssetsFromHtml(prevText).join('|');
+      } catch (_) {}
+    }
+
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put('/index.html', networkResponse.clone());
+    await cache.put('/', networkResponse.clone());
+    await cacheAssetsFromHtml(cache, freshText);
+    await cacheAssetsFromPrecacheManifest(cache);
+
+    if (freshSig && prevSig !== freshSig) {
+      await notifyClientsUpdateReady();
+    }
+  } catch (_) {
+    // Offline or unreachable server — silent no-op; cached shell already served cleanly
+  }
+}
+
+// Install Event - Pre-cache core app shell, self-hosted fonts & bundled JS/CSS
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
       .then(async (cache) => {
-        console.log('[Service Worker] Pre-caching core app shell');
+        console.log('[Service Worker] Pre-caching core app shell & self-hosted fonts');
         let indexHtmlText = '';
         await Promise.allSettled(
           ASSETS_TO_CACHE.map(async (url) => {
             try {
-              const res = await fetch(url);
+              const res = await fetch(url, { cache: 'no-store' });
               if (res && res.status === 200) {
                 if (url === '/index.html' || url === '/') {
                   const cloned = res.clone();
-                  indexHtmlText = await cloned.text();
+                  const text = await cloned.text();
+                  if (isViteDevHtml(text)) return;
+                  indexHtmlText = text;
                 }
                 await cache.put(url, res);
               }
@@ -111,10 +175,10 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const requestUrl = new URL(event.request.url);
 
-  // Exclude API requests, uploads, WebSockets, precache manifest, dev tooling/modules, and non-GET methods from SW interception
+  // Exclude API requests, uploads, WebSockets, precache manifest, dev tooling/modules, and non-GET methods
   if (
-    requestUrl.pathname.startsWith('/api') || 
-    requestUrl.pathname.startsWith('/uploads') || 
+    requestUrl.pathname.startsWith('/api') ||
+    requestUrl.pathname.startsWith('/uploads') ||
     requestUrl.pathname.startsWith('/src/') ||
     requestUrl.pathname.startsWith('/@') ||
     requestUrl.pathname === '/precache-manifest.json' ||
@@ -128,33 +192,52 @@ self.addEventListener('fetch', (event) => {
     return; // Let browser handle natively
   }
 
-  // Network-First strategy for HTML navigation with offline fallback
+  // Option 2A: Instant Cache-First HTML Shell (<5ms) + Background Update Check
   if (event.request.mode === 'navigate' || requestUrl.pathname === '/' || requestUrl.pathname === '/index.html') {
     event.respondWith(
-      fetch(event.request)
-        .then((networkResponse) => {
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        let cached = (await cache.match('/index.html')) || (await cache.match('/'));
+        if (cached) {
+          try {
+            const cachedText = await cached.clone().text();
+            if (isViteDevHtml(cachedText)) {
+              await cache.delete('/index.html');
+              await cache.delete('/');
+              cached = null;
+            }
+          } catch (_) {}
+        }
+        if (cached) {
+          event.waitUntil(revalidateHtmlShell(cached.clone()));
+          return cached;
+        }
+
+        // First-ever launch before cache is warm: fetch from network and populate cache
+        try {
+          const networkResponse = await fetch(event.request);
           if (networkResponse && networkResponse.status === 200) {
-            const cloneForReq = networkResponse.clone();
             const cloneForIndex = networkResponse.clone();
             const cloneForRoot = networkResponse.clone();
             const cloneForText = networkResponse.clone();
-            caches.open(CACHE_NAME).then(async (cache) => {
-              cache.put(event.request, cloneForReq);
-              cache.put('/index.html', cloneForIndex);
-              cache.put('/', cloneForRoot);
-              try {
-                const text = await cloneForText.text();
-                await cacheAssetsFromHtml(cache, text);
-                await cacheAssetsFromPrecacheManifest(cache);
-              } catch (_) {}
-            });
+            event.waitUntil(
+              (async () => {
+                try {
+                  const text = await cloneForText.text();
+                  if (isViteDevHtml(text)) return;
+                  await cache.put('/index.html', cloneForIndex);
+                  await cache.put('/', cloneForRoot);
+                  await cacheAssetsFromHtml(cache, text);
+                  await cacheAssetsFromPrecacheManifest(cache);
+                } catch (_) {}
+              })()
+            );
           }
           return networkResponse;
-        })
-        .catch(() => {
-          // Offline navigation fallback: serve cached index.html or root
-          return caches.match('/index.html').then((response) => response || caches.match('/'));
-        })
+        } catch (_) {
+          return (await caches.match('/index.html')) || (await caches.match('/'));
+        }
+      })()
     );
     return;
   }
@@ -196,14 +279,13 @@ self.addEventListener('fetch', (event) => {
           if (cleanResponseToCache) {
             try {
               await cache.put(cleanUrl, cleanResponseToCache);
-            } catch (e) {
+            } catch (_) {
               // Ignore opaque put errors on synthetic paths
             }
           }
         }
         return networkResponse;
       } catch (err) {
-        // As a last-resort fallback for assets when offline, search across all caches
         try {
           const anyCacheMatch = await caches.match(event.request, { ignoreSearch: true });
           if (anyCacheMatch) return anyCacheMatch;
@@ -218,4 +300,3 @@ self.addEventListener('fetch', (event) => {
     })()
   );
 });
-
